@@ -1,0 +1,17 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "nx-sketch-mcp",
+  "version": "0.2.0",
+  "description": "UG-Modeling-plugins V5 local Siemens NX (NX2506 Full and UG11 UG11Direct, 47/47 tools) modeling workflow and MCP server.",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "UG-Modeling-plugins",
+        "shortDescription": "Model with local NX2506 or UG11",
+        "longDescription": "Use UG-Modeling-plugins V5 for local parametric modeling, inspection, STEP reconstruction, and standalone Python journal execution across Siemens NX2506 and UG11 (47/47 tools).",
+        "developerName": "UG-Modeling-plugins",
+        "category": "Productivity"
+      }
+    }
+  }
+}

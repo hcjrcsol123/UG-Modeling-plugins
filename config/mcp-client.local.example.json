@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "nx-sketch-mcp": {
+      "command": "pwsh.exe",
+      "args": [
+        "-NoProfile",
+        "-NonInteractive",
+        "-File",
+        "C:\\ABSOLUTE\\PATH\\TO\\nx-sketch-mcp\\app\\tools\\start-mcp.ps1"
+      ]
+    }
+  }
+}
+

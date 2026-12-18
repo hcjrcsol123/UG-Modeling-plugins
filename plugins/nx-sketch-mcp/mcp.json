@@ -1,0 +1,10 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "nx-sketch-mcp": {
+      "type": "stdio",
+      "command": "pwsh.exe",
+      "args": ["-NoProfile", "-NonInteractive", "-File", "__INSTALL_ENTRY__"]
+    }
+  }
+}
