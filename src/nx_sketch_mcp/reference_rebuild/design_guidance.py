@@ -13,10 +13,13 @@ SKETCH_PREFERENCE = (
     "features and advanced modeling methods whenever appropriate—including datums, holes, "
     "threads, helical grooves, spatial curves, sweeps, revolves, booleans, feature patterns "
     "and mirrors, chamfers, edge blends, parametric or block bindings, and authorized "
-    "nx_run_journal advanced modeling—and use native editable parametric sketches when planar "
-    "profile edits are genuinely beneficial. Organize a clean, logical, traceable feature "
-    "tree, coupling shared design intent while preserving independent regions when their "
-    "edits should remain independent."
+    "nx_run_journal advanced modeling—and use native editable sketches when planar "
+    "profile edits are genuinely beneficial. Default to plain numeric-constant native NX "
+    "expressions (p#=<num>) for sketch driving dimensions and feature parameters so users "
+    "can directly double-click dimensions to edit them in NX; create named expressions or "
+    "formula links only when parametric linkage is explicitly requested. Organize a clean, "
+    "logical, traceable feature tree, preserving independent regions when their edits should "
+    "remain independent and coupling shared design intent only when requested."
 )
 
 

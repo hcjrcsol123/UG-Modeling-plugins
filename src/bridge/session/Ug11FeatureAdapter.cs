@@ -1539,12 +1539,12 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
             plan.Primitives = new List<Ug11PrimitiveState>();
 
             bool geometryOnly = request.ConstraintMode == "geometry_only";
-            string prefixRoot = "m3_" + Guid.NewGuid().ToString("N");
+            HashSet<string> seenExprNames = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<Tag> seenExprTags = new HashSet<Tag>();
 
             foreach (M3SketchGeometryRequest geom in request.Geometries)
             {
                 if (geom.Type != "line" && geom.Type != "rectangle" && geom.Type != "circle") continue;
-                string prefix = prefixRoot + "_" + SanitizeExpressionSuffix(geom.Id);
                 Ug11PrimitiveState prim = new Ug11PrimitiveState
                 {
                     RequestId = geom.Id,
@@ -1557,13 +1557,14 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                         ? M3NxFeatureFactory.CreateLineGeometry(state.Part, sketch,
                             geom.StartMm[0], geom.StartMm[1], geom.EndMm[0], geom.EndMm[1])
                         : M3NxFeatureFactory.CreateLine(state.Part, sketch,
-                            geom.StartMm[0], geom.StartMm[1], geom.EndMm[0], geom.EndMm[1], prefix);
+                            geom.StartMm[0], geom.StartMm[1], geom.EndMm[0], geom.EndMm[1], null);
                     prim.Curves = new Curve[] { created.Geometry };
                     prim.LocalEndpointPairs = new double[][] {
                         new double[] { geom.StartMm[0], geom.StartMm[1], geom.EndMm[0], geom.EndMm[1] }
                     };
                     prim.ClosedCurves = new bool[] { false };
-                    RecordCreatedDimensions(prim, created.DrivingDimensions, prefix);
+                    RecordCreatedDimensions(prim, created.DrivingDimensions, created.DrivingDimensionRoles,
+                        null, seenExprNames, seenExprTags);
                 }
                 else if (geom.Type == "rectangle")
                 {
@@ -1571,7 +1572,7 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                         ? M3NxFeatureFactory.CreateRectangleGeometry(state.Part, sketch,
                             geom.CornerMm[0], geom.CornerMm[1], geom.WidthMm, geom.HeightMm)
                         : M3NxFeatureFactory.CreateRectangle(state.Part, sketch,
-                            geom.CornerMm[0], geom.CornerMm[1], geom.WidthMm, geom.HeightMm, prefix);
+                            geom.CornerMm[0], geom.CornerMm[1], geom.WidthMm, geom.HeightMm, null);
                     prim.Curves = new Curve[created.Geometry.Length];
                     for (int i = 0; i < created.Geometry.Length; i++) prim.Curves[i] = created.Geometry[i];
                     double x = geom.CornerMm[0];
@@ -1588,7 +1589,8 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                         new double[] { x, top, x, y }
                     };
                     prim.ClosedCurves = new bool[] { false, false, false, false };
-                    RecordCreatedDimensions(prim, created.DrivingDimensions, prefix);
+                    RecordCreatedDimensions(prim, created.DrivingDimensions, created.DrivingDimensionRoles,
+                        null, seenExprNames, seenExprTags);
                 }
                 else if (geom.Type == "circle")
                 {
@@ -1596,12 +1598,13 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                         ? M3NxFeatureFactory.CreateCircleGeometry(state.Part, sketch,
                             geom.CenterMm[0], geom.CenterMm[1], geom.DiameterMm)
                         : M3NxFeatureFactory.CreateCircle(state.Part, sketch,
-                            geom.CenterMm[0], geom.CenterMm[1], geom.DiameterMm, prefix);
+                            geom.CenterMm[0], geom.CenterMm[1], geom.DiameterMm, null);
                     prim.Curves = new Curve[] { created.Geometry };
                     prim.CenterMm = new double[] { geom.CenterMm[0], geom.CenterMm[1] };
                     prim.DiameterMm = geom.DiameterMm;
                     prim.ClosedCurves = new bool[] { true };
-                    RecordCreatedDimensions(prim, created.DrivingDimensions, prefix);
+                    RecordCreatedDimensions(prim, created.DrivingDimensions, created.DrivingDimensionRoles,
+                        null, seenExprNames, seenExprTags);
                 }
                 plan.Primitives.Add(prim);
             }
@@ -3346,23 +3349,34 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
         return allMatch;
     }
 
-    private static void RecordCreatedDimensions(Ug11PrimitiveState prim, SketchDimensionalConstraint[] dims, string prefix)
+    private static void RecordCreatedDimensions(Ug11PrimitiveState prim, SketchDimensionalConstraint[] dims,
+        string[] roles, string prefix, HashSet<string> seenExprNames, HashSet<Tag> seenExprTags)
     {
         if (dims == null)
             throw new M2ModelException("M3_DIMENSION_FAILED", "NX returned no Driving dimension list");
-        string marker = (prefix ?? String.Empty) + "_";
-        foreach (SketchDimensionalConstraint dim in dims)
+        if (roles != null && roles.Length != dims.Length)
+            throw new M2ModelException("M3_DIMENSION_FAILED", "NX driving dimension role count did not match created dimensions");
+        HashSet<string> names = seenExprNames ?? new HashSet<string>(StringComparer.Ordinal);
+        HashSet<Tag> tags = seenExprTags ?? new HashSet<Tag>();
+        bool enforcePrefix = !String.IsNullOrEmpty(prefix);
+        string marker = enforcePrefix ? prefix + "_" : null;
+        for (int i = 0; i < dims.Length; i++)
         {
+            SketchDimensionalConstraint dim = dims[i];
             if (dim == null || dim.AssociatedExpression == null ||
                 dim.DimensionState != SketchDimensionalConstraint.DimensionStateType.Driving)
                 throw new M2ModelException("M3_DIMENSION_FAILED", "NX returned a sketch dimension that is not Driving");
             Expression expr = dim.AssociatedExpression;
             string exprName = expr.Name ?? String.Empty;
-            if (!String.IsNullOrEmpty(prefix) && !exprName.StartsWith(marker, StringComparison.Ordinal))
+            if (String.IsNullOrWhiteSpace(exprName))
+                throw new M2ModelException("M3_DIMENSION_FAILED", "NX Driving dimension expression name is empty");
+            if (expr.Tag == Tag.Null || !names.Add(exprName) || !tags.Add(expr.Tag))
+                throw new M2ModelException("M3_DIMENSION_FAILED", "NX Driving dimension expressions must have distinct non-empty names and tags");
+            if (enforcePrefix && !exprName.StartsWith(marker, StringComparison.Ordinal))
                 throw new M2ModelException("M3_DIMENSION_FAILED", "NX Driving expression name did not match its M3 primitive");
-            string role = !String.IsNullOrEmpty(prefix) && exprName.StartsWith(marker, StringComparison.Ordinal)
-                ? exprName.Substring(marker.Length)
-                : "dimension";
+            string role = (roles != null && !String.IsNullOrEmpty(roles[i]))
+                ? roles[i]
+                : (enforcePrefix ? exprName.Substring(marker.Length) : "dimension");
             double expectedVal = expr.Value;
             Ug11P2ReadSupport.EnsureFinite(expectedVal, "M3 dimension value");
             prim.Dimensions.Add(new Ug11DimensionRecord
@@ -3384,6 +3398,8 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
         if (primitives == null) return list;
         HashSet<string> knownIds = new HashSet<string>(finalConstraintIds ?? new List<string>(), StringComparer.Ordinal);
         HashSet<string> seenDrivingIds = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string> seenExprNames = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<Tag> seenExprTags = new HashSet<Tag>();
         foreach (Ug11PrimitiveState prim in primitives)
         {
             if (prim.Dimensions == null) continue;
@@ -3394,6 +3410,11 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                     dim.DimensionState != SketchDimensionalConstraint.DimensionStateType.Driving)
                     throw new M2ModelException("M3_DIMENSION_FAILED", "created sketch dimension lost Driving state after deactivate");
                 Expression expr = dim.AssociatedExpression;
+                string exprName = expr.Name ?? String.Empty;
+                if (String.IsNullOrWhiteSpace(exprName) || expr.Tag == Tag.Null ||
+                    !seenExprNames.Add(exprName) || !seenExprTags.Add(expr.Tag))
+                    throw new M2ModelException("M3_DIMENSION_FAILED",
+                        "created sketch dimension expression is missing, unnamed, or duplicated after deactivate");
                 string cid = Ug11P2ReadSupport.RequiredJournalId(dim, "driving dimension");
                 if (!seenDrivingIds.Add(cid) || !knownIds.Contains(cid))
                     throw new M2ModelException("M3_SKETCH_READBACK_FAILED",
@@ -3412,7 +3433,7 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
 
                 d.ConstraintId = cid;
                 d.ConstraintType = dim.ConstraintType.ToString();
-                d.ExpressionName = expr.Name;
+                d.ExpressionName = exprName;
                 d.ExpressionRhs = expr.RightHandSide;
                 d.UnitSymbol = expr.Units == null ? null : expr.Units.Abbreviation;
                 d.GeometryRefs = refs;
@@ -3768,21 +3789,6 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
         xAxis = new double[] { 1.0, 0.0, 0.0 };
         yAxis = new double[] { 0.0, 1.0, 0.0 };
         normal = new double[] { 0.0, 0.0, 1.0 };
-    }
-
-    private static string SanitizeExpressionSuffix(string raw)
-    {
-        if (String.IsNullOrEmpty(raw)) return "item";
-        StringBuilder sb = new StringBuilder(raw.Length);
-        for (int i = 0; i < raw.Length; i++)
-        {
-            char c = raw[i];
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
-                sb.Append(c);
-            else
-                sb.Append('_');
-        }
-        return sb.Length == 0 ? "item" : sb.ToString();
     }
 
     private static Point3d ToPoint(double[] v)

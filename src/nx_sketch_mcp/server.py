@@ -929,7 +929,10 @@ TOOLS: list[dict[str, Any]] = [
             "ellipse parameter angle. Spline input contains 4 through 32 interpolation points, uses a nonperiodic "
             "degree-3 chord-length fit, and uses endpoint_condition='unconstrained' with no endpoint tangent or curvature condition. Multiple closed "
             "contours can select constraint_mode='geometry_only' to create native geometry without Sketch constraints; "
-            "the default 'legacy_driving' mode preserves existing Driving dimensions for lines, rectangles, and circles. "
+            "the default 'legacy_driving' mode creates Driving dimensions for lines, rectangles, and circles using native NX "
+            "numeric-constant system expressions (p#=<num>, without renaming to custom expression names or formula links) "
+            "so dimensions stay directly double-click editable in NX; named or formula expressions are opt-in only when "
+            "parametric linkage is explicitly requested. "
             "NX solver errors and OverConstrained sketches are always rejected. Multiple closed contours, holes, and "
             "open sketch geometry are checked against NX geometry and section behavior after "
             "execution; adding curves alone does not claim a valid region. This does not execute the plan."
@@ -1435,7 +1438,12 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_prepare_v3_composition",
         "title": "Prepare bounded V3 composition",
-        "description": "Prepare a bounded native composition on the currently owned work part; execution and fresh verification use the existing lifecycle.",
+        "description": (
+            "Prepare a bounded native composition on the currently owned work part; execution and fresh verification "
+            "use the existing lifecycle. Default modeling uses plain numeric-constant native NX expressions "
+            "(p#=<num>) for direct double-click editing in NX; include named 'expression' steps or formula links "
+            "only when parametric linkage is explicitly requested."
+        ),
         "inputSchema": {
             "type": "object", "properties": {
                 "operation_id": dict(_OPERATION_ID_SCHEMA), "ownership_id": dict(_NONEMPTY_STRING_SCHEMA),
@@ -1907,7 +1915,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "nx_run_journal",
-        "description": "Start an explicitly supplied local Python Journal in a separate NX batch session. A running NX or bridge helper blocks it; this does not attach to the bridge work part. It executes arbitrary user code with external side effects that NX Undo cannot guarantee. Poll nx_get_journal; UNKNOWN is never replayed or automatically cleared.",
+        "description": (
+            "Start an explicitly supplied local Python Journal in a separate NX batch session. A running NX or bridge helper blocks it; "
+            "this does not attach to the bridge work part. It executes arbitrary user code with external side effects that NX Undo cannot guarantee. "
+            "For default modeling, use plain numeric-constant native NX expressions (p#=<num>) without creating unnecessary named expressions, "
+            "formula links, or calling Expressions.Rename so dimensions remain directly double-click editable in NX; use named or formula expressions "
+            "only when parametric linkage is explicitly requested. Poll nx_get_journal; UNKNOWN is never replayed or automatically cleared."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -3348,7 +3362,7 @@ class McpServer:
                 },
                 "sketch": {
                     "constraint_modes": {
-                        "legacy_driving": "default; retains existing Driving dimensions for line, rectangle, and circle geometry",
+                        "legacy_driving": "default; creates Driving dimensions for line, rectangle, and circle geometry with native numeric-constant expressions (p#=<num>)",
                         "geometry_only": "creates requested native geometry without Driving dimensions or inferred Sketch constraints",
                     },
                     "frame_modes": {

@@ -40,12 +40,33 @@ $versionProperty = $release.families.PSObject.Properties[$family]
 if (-not $versionProperty -or [string]$versionProperty.Value -ne [string]$candidate.files.nxopen.file_version) { throw 'Selected NXOpen file version does not match this bridge build; no installation was changed.' }
 $sdkVersion = [string]$versionProperty.Value
 $selectedExe = [IO.Path]::GetFullPath([string]$candidate.files.ugraf.path)
-$python = (Get-Command python.exe -ErrorAction Stop | Select-Object -First 1).Source
-& $python -I -B -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 14) and sys.maxsize > 2**32 else 1)'
-if ($LASTEXITCODE -ne 0) { throw 'Python 64-bit 3.14 is required on PATH.' }
+function Resolve-SupportedPython {
+    $probe = 'import sys; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)'
+    $prevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        foreach ($cmd in @(Get-Command python.exe -CommandType Application -All -ErrorAction SilentlyContinue)) {
+            if (-not $cmd -or [string]::IsNullOrWhiteSpace($cmd.Source)) { continue }
+            $global:LASTEXITCODE = 1
+            try { $null = & $cmd.Source -I -B -c $probe 2>$null } catch { continue }
+            if ($LASTEXITCODE -eq 0) { return @{ Exe = $cmd.Source; Args = @() } }
+        }
+        $py = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($py -and -not [string]::IsNullOrWhiteSpace($py.Source)) {
+            $global:LASTEXITCODE = 1
+            try { $null = & $py.Source -3 -I -B -c $probe 2>$null } catch {}
+            if ($LASTEXITCODE -eq 0) { return @{ Exe = $py.Source; Args = @('-3') } }
+        }
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+    throw '64-bit Python >= 3.11 is required (via python.exe on PATH or py.exe -3).'
+}
+$python = Resolve-SupportedPython
+$pythonArgs = @($python.Args)
 $verifier = Join-Path $packageApp 'tools/verify-installed-package.py'
 function Verify-App([string]$path) {
-    $output = & $python -I -B $verifier $path
+    $output = & $python.Exe @pythonArgs -I -B $verifier $path
     if ($LASTEXITCODE -ne 0) { throw 'Offline MCP verification failed.' }
     $result = ($output | Out-String) | ConvertFrom-Json
     if ($result.installed_stdio -ne 'PASS' -or $result.native_execution -ne 'NOT_RUN' -or [string]$result.version -ne [string]$release.version) { throw 'Offline MCP verification or release version mismatch.' }

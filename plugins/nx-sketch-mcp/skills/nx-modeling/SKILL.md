@@ -1,6 +1,6 @@
 ---
 name: nx-modeling
-description: Set up the local Siemens NX (NX2506) or UG11 connection, inspect the work part or imported STEP, and build or reconstruct authorized NX models following flexible manual engineering habits with simplified, editable feature history, optional Chinese feature-tree naming, and verified parameters.
+description: Set up the local Siemens NX (NX2506) or UG11 connection, inspect the work part or imported STEP, and build or reconstruct authorized NX models following flexible manual engineering habits with simplified, editable feature history, default plain numeric constant dimensions, optional Chinese feature-tree naming, and verified parameters.
 ---
 
 # NX 建模与会话交还
@@ -21,7 +21,8 @@ description: Set up the local Siemens NX (NX2506) or UG11 connection, inspect th
 ## 建模规范
 
 - **灵活遵循工程师手工建模风格并简化步骤**：按清晰、可追溯的结构与工艺顺序组织特征树（如先建立基准与主体成形特征，再做孔、槽、特征阵列或镜像，最后加倒斜角与边倒圆），并在“手工风格清晰度”与“步骤简洁度”之间做好平衡，避免过度拆分或冗长构造，方便后续需求变更时局部修改。
-- **按几何性质与设计意图自由选用原生特征与高级建模方法**：不局限于草图——需要后续调整的平面轮廓按需使用可编辑的 NX 原生草图（同一轮廓的直线、圆弧等尽量放在同一张草图内完成闭合、基准定位、几何约束与驱动尺寸，共用尺寸可用有含义的表达式保持关联）；直接特征与高级方法如基准面、孔与标准螺纹孔、实体外螺纹、螺旋齿槽、空间曲线、扫掠、拉伸、旋转、布尔运算、特征阵列/镜像、倒斜角、边倒圆、参数/块绑定，以及在授权范围内使用 `nx_run_journal` 完成复杂高级建模均可直接使用。合理关联或拆分独立部位，避免意外耦合影响后续局部修改，并核对驱动参数与特征父项。
+- **按几何性质与设计意图自由选用原生特征与高级建模方法**：不局限于草图——需要后续调整的平面轮廓按需使用可编辑的 NX 原生草图（同一轮廓的直线、圆弧等尽量放在同一张草图内完成闭合、基准定位、几何约束与驱动尺寸），并默认全部采用纯数值常量尺寸（方便在 NX 中直接双击修改）；仅当用户明确要求参数化/公式关联时，才使用命名表达式或公式引用。直接特征与高级方法如基准面、孔与标准螺纹孔、实体外螺纹、螺旋齿槽、空间曲线、扫掠、拉伸、旋转、布尔运算、特征阵列/镜像、倒斜角、边倒圆、参数/块绑定，以及在授权范围内使用 `nx_run_journal` 完成复杂高级建模均可直接使用。合理关联或拆分独立部位，避免意外耦合影响后续局部修改，并核对驱动参数与特征父项。
+- **默认“设为常量”风格（纯数值常量尺寸）**：默认情况下，所有草图驱动尺寸与三维特征参数（如拉伸范围、基准面偏置、孔径/孔深、倒斜角、边倒圆、阵列间距/角度等）均必须创建为**纯数值常量**（保持 NX 原生系统表达式 `p#=<num>`，不调用 `Expressions.Rename` 改为自定义/用户表达式名，不使用 `p#=width` 等公式或变量引用），与 NX/UG11 手工建模一致，方便用户在 NX/UG11 中直接双击尺寸修改。仅当用户明确要求参数化/公式关联时，才使用命名表达式、公式引用或参数绑定。在 `nx_run_journal` 脚本或 `nx_prepare_v3_composition` 中，除非用户明确要求参数化关联，严禁创建不必要的用户命名表达式（如 `CreateWithUnits("W=...")`）、严禁建立公式右值（formula RHS）关联，也严禁对草图尺寸调用 `Expressions.Rename`。
 - **特征树命名优先使用中文**：创建基准面、草图、空间曲线及各类建模特征时，优先通过可选 `feature_name` 参数（UTF-8、不超过 128 字符，不可含 `\`、`:`、`*` 及控制字符；或在授权的 `nx_run_journal` 脚本中调用 `SetName`）赋予直观中文语义名（如 `顶面基准面`、`底座轮廓草图`、`主体底座拉伸`、`主安装孔`、`外缘倒斜角`、`边倒圆`），方便在 NX 部件导航器中一眼查阅与维护（不改内部 `journal_id` 对象绑定，后续绑定与查询仍使用当前返回的 `journal_id` 等标识）。
 - **STEP 重建与可编辑性验证**：从 STEP 重建时，结合实际导入几何和用户确认的设计意图，按常规人工建模与简化步骤思路分解主体与二次特征，标明确认值及估算项，按当前能力选择可编辑的原生曲线、尺寸和特征；需要补充步骤时在用户授权范围内明确入口并分开记录实测与补充结果。交付要求可编辑且用户授权验证时，在独立副本中改一项代表性驱动尺寸或特征参数，检查草图与下游关联特征重算再生，再保存、重开并读回；名义交付件使用约定的原尺寸。
 

@@ -8,7 +8,7 @@
 
 | 由谁提供 | 组件与用途 |
 | --- | --- |
-| 目标机预装 | 64 位 CPython 3.14.x（`python.exe` 在 PATH 中，服务只用标准库）；PowerShell 7.x（`pwsh.exe` 在客户端 PATH 中，用于安装和 STDIO）；Windows PowerShell 5.1（用于启动 NX 和读取系统策略）。 |
+| 目标机预装 | 64 位 CPython 3.11+（`python.exe` 在 `PATH` 中，找不到合格版本时回退 `py.exe -3`，安装器与启动器会跳过未配置的 WindowsApps 占位别名并保留 `-I -B`；服务只用标准库）；PowerShell 7.x（`pwsh.exe` 在客户端 PATH 中，用于安装和 STDIO）；Windows PowerShell 5.1（用于启动 NX 和读取系统策略）。 |
 | 目标机预装 | .NET Framework 4.8 / 4.8.1；所选 UG11 或 NX2506 的 `NXBIN`、`managed` 运行库、有效许可及对应 Windows 运行组件。 |
 | 发布包 | 根目录的 `install.ps1`、`release.json`、本指南；`app` 下包含 Python 服务、启动与诊断脚本、功能文档和 Codex 本地插件。 |
 | 发布包预编译 | 按 `NX2506` 与 `UG11` 双系列各自提供 `4 + 1` 共 5 项（合计 10 项二进制产物）：`app/native/<系列>/M2` 含 `M2Bridge.dll`、`M2Entry.dll`、`M2JsonlHelper.exe`、`ReferenceGeometryNative.dll` 4 项，`app/native/<系列>/nx-profile/startup/M2Startup.dll` 1 项。NXOpen 由目标机已安装的 NX 提供。 |
@@ -19,6 +19,7 @@
 
 ```powershell
 python.exe -I -B -c "import sys, struct; print(sys.version.split()[0], struct.calcsize('P') * 8)"
+# 若 PATH 中无可用 64 位 Python 3.11+（或命中 WindowsApps 占位别名），可改用：py.exe -3 -I -B -c "import sys, struct; print(sys.version.split()[0], struct.calcsize('P') * 8)"
 $PSVersionTable.PSVersion
 $report = & ./app/tools/diagnostics/find-nx-installations.ps1 | ConvertFrom-Json
 $report.candidates | Select-Object root, family, status
@@ -67,11 +68,51 @@ $server = @{ command = $shellExe; args = @('-NoProfile','-NonInteractive','-File
 @{ mcpServers = @{ 'nx-sketch-mcp' = $server } } | ConvertTo-Json -Depth 5
 ```
 
-启动脚本会自动定位同目录的 `installation.json` 和 `mcp_config`（默认 `mcp-config.json`），无需在客户端中传入令牌或 NX 路径。
+启动脚本会自动定位安装根目录的 `installation.json` 和 `mcp_config`（默认 `mcp-config.json`），无需在客户端中传入令牌或 NX 路径。
+
+## 通用 AI 客户端自适配配置引导（非 Codex / Antigravity 环境）
+
+本包核心运行时（`app\tools\start-mcp.ps1` → 纯标准库 Python STDIO MCP 服务 + `skills\nx-modeling\SKILL.md`）在 Windows 上与具体客户端无关；`app\codex-marketplace` 仅是随包提供的 Codex 默认包装。Claude Code、Claude Desktop、Cursor、VS Code / GitHub Copilot、Gemini CLI、Cline、Roo Code、Windsurf、OpenCode 或其他支持本机 STDIO MCP 的 Windows 客户端，均可由其 AI 助手按本机环境自适配接入，无需额外多清单安装包。
+
+可将以下引导清单直接交给当前客户端的 AI 助手执行（保留已有配置、不要未经确认自动启动或强关 NX）：
+
+```text
+请根据我的 Windows 本机环境，为当前 AI 客户端自适配配置已解压/已安装的 UG-Modeling-plugins：
+
+1. 检查本机环境（只读）：
+   - 运行 app/tools/diagnostics/find-nx-installations.ps1 识别 NX11 / NX2506 安装路径；多个候选时先向我确认目标版本。
+   - 运行 app/tools/diagnostics/find-nx-launch-entries.ps1 -NxExe "<NxRoot>\NXBIN\ugraf.exe" 查看日常建模快捷方式；若我直启则记录 -DirectLaunch（或 -DirectLaunch -NxMode），否则确认目标 .lnk。
+   - 检查 64 位 CPython >= 3.11（按顺序检测 PATH 中的 python.exe，跳过未配置的 WindowsApps 占位别名；无合格项时检查 py.exe -3）、pwsh.exe（PowerShell 7）、Windows PowerShell 5.1 和 .NET Framework 4.8 系列。
+   - 确认独立本地安装根（建议 %LOCALAPPDATA%\NX-Sketch-MCP；双版本共存请分目录）。
+
+2. 安装/更新运行时并离线自检：
+   - 用 PowerShell 7 在解压根目录运行 ./install.ps1（首装或更新均适用，按需传 -NxRoot、-InstallRoot 及启动入口参数）。
+   - 对已有源码关联安装（installation.json 含匹配的 source_root），更新请改用仓库的 tools/install/install-local.ps1。
+   - 使用检出的 64 位 Python >= 3.11 运行离线冒烟检查：
+     <python> -I -B "<InstallRoot>\app\tools\verify-installed-package.py" "<InstallRoot>\app"
+
+3. 探测当前客户端配置路径与 JSON Schema 并合入 MCP 条目（不要覆盖其他服务，同一客户端只保留一个提供者）：
+   - 统一入口命令：<pwsh.exe 绝对路径>，参数：["-NoProfile", "-NonInteractive", "-File", "<InstallRoot>\\app\\tools\\start-mcp.ps1"]。
+   - 无需配置令牌或 NX 路径，start-mcp.ps1 会自动读取安装根目录的 <InstallRoot>\installation.json。
+   - 常见 Schema 差异（修改前请先核实当前客户端实际读取的配置文件路径）：
+     * mcpServers（command 字符串 + args 数组）：Antigravity、Codex（仅插件 mcp.json；用户 config.toml 使用 [mcp_servers]）、Claude Code（.mcp.json）、Claude Desktop（%APPDATA%\Claude\claude_desktop_config.json）、Cursor、Cline、Roo Code、Windsurf、Gemini CLI（~/.gemini/settings.json）等。
+     * servers：VS Code / GitHub Copilot（用户 mcp.json 或工作区 .vscode/mcp.json）。
+     * mcp.servers（或 mcp.<name>，以当前版本 schema 为准；"type": "local"，command 为字符串数组）：OpenCode（~/.config/opencode/opencode.json）。
+
+4. 接入 SKILL.md 与安全/接管规则：
+   - Skill 位于 <InstallRoot>\app\codex-marketplace\plugins\nx-sketch-mcp\skills\nx-modeling\SKILL.md（源码仓库位于 plugins/nx-sketch-mcp/skills/nx-modeling/SKILL.md）。
+   - 边界与接管合同位于 <InstallRoot>\app\docs\installed-user-guide.md 与 <InstallRoot>\app\docs\session\session-epoch-takeover.md。
+   - 按当前客户端原生机制引用或安装：SKILL.md / .agents/skills/、AGENTS.md、CLAUDE.md、.cursor/rules/、.github/copilot-instructions.md、GEMINI.md 等；Claude Desktop 不自动注入 SKILL.md，请提示我将核心规则放入 Project instructions。
+   - 保留关键约束：先获授权再 nx_takeover、串行执行、UNKNOWN/停写立即停止且不重放不强关、收尾调用 nx_return。
+
+5. 重载与确认：
+   - 提示我重载/信任该 MCP 服务并核对 tools/list。
+   - 仅在我授权后调用 nx_ensure_ready 与 nx_get_capabilities；汇报已修改文件、自检结果和待人工确认项。
+```
 
 ## 从工具发现到最小建模
 
-1. 在客户端查看已发现的工具清单（参数以 `tools/list` 为准）。如需在启动 NX 前确认安装完整性，可运行 `python.exe -I -B "$installRoot/app/tools/verify-installed-package.py" "$installRoot/app"`。
+1. 在客户端查看已发现的工具清单（参数以 `tools/list` 为准）。如需在启动 NX 前确认安装完整性，可运行 `python.exe -I -B "$installRoot/app/tools/verify-installed-package.py" "$installRoot/app"`（若 `PATH` 中无可用 64 位 Python 3.11+，改用 `py.exe -3 -I -B`）。
 2. 检查启动所需的本机入站防火墙规则：`& "$installRoot/app/tools/verify-m2-local-network.ps1" -NxExe "$nxRoot/NXBIN/ugraf.exe"`。若缺少规则，由管理员按需运行 `& "$installRoot/app/tools/diagnostics/block-nx-inbound.ps1" -NxExe "$nxRoot/NXBIN/ugraf.exe"`，再切回客户端身份复查至 `confirmed`。
 3. 调用 `nx_ensure_ready`。返回 `STARTING` 时处理 NX 窗口中的许可或启动提示后重试；返回 `READY` 后，可用 `nx_get_capabilities` 和 `nx_bridge_status` 确认适配器与会话状态。在已连接的 NX 窗口打开独立的毫米 `.prt`（或导入 STEP 后另存为独立毫米 `.prt`）。
 4. 取得用户明确授权后调用 `nx_takeover`，传入当前 PID、`expected_session_epoch`、零件绝对路径、`artifact_scope=saved_independent_copy` 和 `authorize=true`，并用 `nx_inspect_part` 获取当前修订。每次操作使用独立的 `operation_id` 和当前会话凭据。

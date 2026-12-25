@@ -39,18 +39,21 @@ public sealed class M3LineResult
 {
     public Line Geometry;
     public SketchDimensionalConstraint[] DrivingDimensions;
+    public string[] DrivingDimensionRoles;
 }
 
 public sealed class M3RectangleResult
 {
     public Line[] Geometry;
     public SketchDimensionalConstraint[] DrivingDimensions;
+    public string[] DrivingDimensionRoles;
 }
 
 public sealed class M3CircleResult
 {
     public Arc Geometry;
     public SketchDimensionalConstraint[] DrivingDimensions;
+    public string[] DrivingDimensionRoles;
 }
 
 public static class M3NxFeatureFactory
@@ -330,6 +333,8 @@ public static class M3NxFeatureFactory
     /// <summary>
     /// Creates a line in sketch-local coordinates. Axis-aligned lines use one
     /// driving span dimension; diagonal lines use two driving projected spans.
+    /// Pass null/empty <paramref name="expressionPrefix"/> to preserve native NX
+    /// anonymous constant expressions (p#=&lt;num&gt;) without Expressions.Rename.
     /// </summary>
     public static M3LineResult CreateLine(Part part, Sketch sketch,
         double x1, double y1, double x2, double y2, string expressionPrefix)
@@ -359,6 +364,7 @@ public static class M3NxFeatureFactory
             sketch.CreateVerticalConstraint(Constraint(line, Sketch.ConstraintPointType.None));
 
         List<SketchDimensionalConstraint> dimensions = new List<SketchDimensionalConstraint>();
+        List<string> roles = new List<string>();
         if (NearZero(x1) && NearZero(y1))
             sketch.CreateCoincidentConstraint(Constraint(line, Sketch.ConstraintPointType.StartVertex),
                 new Sketch.ConstraintGeometry(GetSketchOriginPoint(part, sketch), Sketch.ConstraintPointType.None, 0));
@@ -366,8 +372,10 @@ public static class M3NxFeatureFactory
         {
             dimensions.Add(CreateCoordinateDimension(part, sketch, line, Sketch.AssocType.StartPoint,
                 true, x1, ToModelPoint(frame, x1, y1 - 1.0), expressionPrefix, "x"));
+            roles.Add("x");
             dimensions.Add(CreateCoordinateDimension(part, sketch, line, Sketch.AssocType.StartPoint,
                 false, y1, ToModelPoint(frame, x1 - 1.0, y1), expressionPrefix, "y"));
+            roles.Add("y");
         }
         if (horizontal || vertical)
         {
@@ -380,6 +388,7 @@ public static class M3NxFeatureFactory
                     (y1 + y2) / 2.0 + (horizontal ? -1.0 : 0.0)),
                 expressionPrefix, "length");
             dimensions.Add(length);
+            roles.Add("length");
         }
         else
         {
@@ -387,22 +396,26 @@ public static class M3NxFeatureFactory
             double middleY = (y1 + y2) / 2.0;
             dimensions.Add(CreateProjectedSpanDimension(part, sketch, line, true, dx,
                 ToModelPoint(frame, middleX, middleY - 1.0), expressionPrefix, "length_x"));
+            roles.Add("length_x");
             dimensions.Add(CreateProjectedSpanDimension(part, sketch, line, false, dy,
                 ToModelPoint(frame, middleX - 1.0, middleY), expressionPrefix, "length_y"));
+            roles.Add("length_y");
         }
 
         RequireFullyConstrained(sketch);
         return new M3LineResult
         {
             Geometry = line,
-            DrivingDimensions = dimensions.ToArray()
+            DrivingDimensions = dimensions.ToArray(),
+            DrivingDimensionRoles = roles.ToArray()
         };
     }
 
     /// <summary>
     /// Creates a closed rectangle from its lower-left local coordinate and
     /// positive width/height, with horizontal/vertical, coincident, and two
-    /// native driving size dimensions.
+    /// native driving size dimensions. Pass null/empty <paramref name="expressionPrefix"/>
+    /// to preserve native NX anonymous constant expressions (p#=&lt;num&gt;).
     /// </summary>
     public static M3RectangleResult CreateRectangle(Part part, Sketch sketch,
         double x, double y, double width, double height, string expressionPrefix)
@@ -440,6 +453,7 @@ public static class M3NxFeatureFactory
         sketch.CreateVerticalConstraint(Constraint(left, Sketch.ConstraintPointType.None));
 
         List<SketchDimensionalConstraint> dimensions = new List<SketchDimensionalConstraint>();
+        List<string> roles = new List<string>();
         if (NearZero(x) && NearZero(y))
             sketch.CreateCoincidentConstraint(Constraint(bottom, Sketch.ConstraintPointType.StartVertex),
                 new Sketch.ConstraintGeometry(GetSketchOriginPoint(part, sketch), Sketch.ConstraintPointType.None, 0));
@@ -447,8 +461,10 @@ public static class M3NxFeatureFactory
         {
             dimensions.Add(CreateCoordinateDimension(part, sketch, bottom, Sketch.AssocType.StartPoint,
                 true, x, ToModelPoint(frame, x + Math.Max(width * 0.2, 1.0), y - 1.0), expressionPrefix, "x"));
+            roles.Add("x");
             dimensions.Add(CreateCoordinateDimension(part, sketch, bottom, Sketch.AssocType.StartPoint,
                 false, y, ToModelPoint(frame, x - 1.0, y + Math.Max(height * 0.2, 1.0)), expressionPrefix, "y"));
+            roles.Add("y");
         }
         SketchDimensionalConstraint length = CreateSpanDimension(part, sketch, bottom,
             Sketch.ConstraintType.HorizontalDim, width,
@@ -459,17 +475,24 @@ public static class M3NxFeatureFactory
             ToModelPoint(frame, x - Math.Max(width * 0.2, 1.0), y + height / 2.0),
             expressionPrefix, "height");
         dimensions.Add(length);
+        roles.Add("width");
         dimensions.Add(heightDimension);
+        roles.Add("height");
 
         RequireFullyConstrained(sketch);
         return new M3RectangleResult
         {
             Geometry = new Line[] { bottom, rightSide, topSide, left },
-            DrivingDimensions = dimensions.ToArray()
+            DrivingDimensions = dimensions.ToArray(),
+            DrivingDimensionRoles = roles.ToArray()
         };
     }
 
-    /// <summary>Creates a full circle (0 through 2π) with a native driving diameter dimension.</summary>
+    /// <summary>
+    /// Creates a full circle (0 through 2π) with a native driving diameter dimension.
+    /// Pass null/empty <paramref name="expressionPrefix"/> to preserve native NX
+    /// anonymous constant expressions (p#=&lt;num&gt;).
+    /// </summary>
     public static M3CircleResult CreateCircle(Part part, Sketch sketch,
         double centerX, double centerY, double diameter, string expressionPrefix)
     {
@@ -482,6 +505,7 @@ public static class M3NxFeatureFactory
         Arc circle = part.Curves.CreateArc(center, frame.XAxis, frame.YAxis, diameter / 2.0, 0.0, 2.0 * Pi);
         sketch.AddGeometry(circle, Sketch.InferConstraintsOption.InferNoConstraints);
         List<SketchDimensionalConstraint> dimensions = new List<SketchDimensionalConstraint>();
+        List<string> roles = new List<string>();
         if (NearZero(centerX) && NearZero(centerY))
             sketch.CreateCoincidentConstraint(Constraint(circle, Sketch.ConstraintPointType.ArcCenter),
                 new Sketch.ConstraintGeometry(GetSketchOriginPoint(part, sketch), Sketch.ConstraintPointType.None, 0));
@@ -490,18 +514,26 @@ public static class M3NxFeatureFactory
             dimensions.Add(CreateCoordinateDimension(part, sketch, circle, Sketch.AssocType.ArcCenter,
                 true, centerX, ToModelPoint(frame, centerX + Math.Max(diameter, 1.0), centerY - 1.0),
                 expressionPrefix, "x"));
+            roles.Add("x");
             dimensions.Add(CreateCoordinateDimension(part, sketch, circle, Sketch.AssocType.ArcCenter,
                 false, centerY, ToModelPoint(frame, centerX - 1.0, centerY + Math.Max(diameter, 1.0)),
                 expressionPrefix, "y"));
+            roles.Add("y");
         }
         SketchDimensionalConstraint dimension = sketch.CreateDiameterDimension(
             new Sketch.DimensionGeometry { Geometry = circle, AssocType = Sketch.AssocType.None, AssocValue = 0 },
             ToModelPoint(frame, centerX + diameter, centerY + diameter), null);
         SetDimensionValue(part, dimension, diameter, expressionPrefix, "diameter");
         dimensions.Add(dimension);
+        roles.Add("diameter");
 
         RequireFullyConstrained(sketch);
-        return new M3CircleResult { Geometry = circle, DrivingDimensions = dimensions.ToArray() };
+        return new M3CircleResult
+        {
+            Geometry = circle,
+            DrivingDimensions = dimensions.ToArray(),
+            DrivingDimensionRoles = roles.ToArray()
+        };
     }
 
     /// <summary>Creates a native line without adding driving or inferred Sketch constraints.</summary>
@@ -516,7 +548,12 @@ public static class M3NxFeatureFactory
         SketchFrame frame = GetSketchFrame(sketch);
         Line line = part.Curves.CreateLine(ToModelPoint(frame, x1, y1), ToModelPoint(frame, x2, y2));
         sketch.AddGeometry(line, Sketch.InferConstraintsOption.InferNoConstraints);
-        return new M3LineResult { Geometry = line, DrivingDimensions = new SketchDimensionalConstraint[0] };
+        return new M3LineResult
+        {
+            Geometry = line,
+            DrivingDimensions = new SketchDimensionalConstraint[0],
+            DrivingDimensionRoles = new string[0]
+        };
     }
 
     /// <summary>Creates four native rectangle lines without adding Sketch constraints.</summary>
@@ -538,7 +575,12 @@ public static class M3NxFeatureFactory
         };
         for (int i = 0; i < lines.Length; i++)
             sketch.AddGeometry(lines[i], Sketch.InferConstraintsOption.InferNoConstraints);
-        return new M3RectangleResult { Geometry = lines, DrivingDimensions = new SketchDimensionalConstraint[0] };
+        return new M3RectangleResult
+        {
+            Geometry = lines,
+            DrivingDimensions = new SketchDimensionalConstraint[0],
+            DrivingDimensionRoles = new string[0]
+        };
     }
 
     /// <summary>Creates a native full-circle Arc without adding Sketch constraints.</summary>
@@ -552,7 +594,12 @@ public static class M3NxFeatureFactory
         Arc circle = part.Curves.CreateArc(ToModelPoint(frame, centerX, centerY), frame.XAxis, frame.YAxis,
             diameter / 2.0, 0.0, 2.0 * Pi);
         sketch.AddGeometry(circle, Sketch.InferConstraintsOption.InferNoConstraints);
-        return new M3CircleResult { Geometry = circle, DrivingDimensions = new SketchDimensionalConstraint[0] };
+        return new M3CircleResult
+        {
+            Geometry = circle,
+            DrivingDimensions = new SketchDimensionalConstraint[0],
+            DrivingDimensionRoles = new string[0]
+        };
     }
 
     /// <summary>
@@ -765,6 +812,9 @@ public static class M3NxFeatureFactory
         return dimension;
     }
 
+    // Sets a pure numeric literal on AssociatedExpression.RightHandSide.
+    // Skips part.Expressions.Rename when prefix is null/empty so NX retains
+    // native anonymous p#=<num> system expressions identical to manual modeling.
     private static void SetDimensionValue(Part part, SketchDimensionalConstraint dimension,
         double value, string prefix, string suffix)
     {

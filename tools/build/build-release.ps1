@@ -80,8 +80,31 @@ try {
     foreach ($doc in @('installed-user-guide.md','session/session-epoch-takeover.md')) {
         Add-File (Join-Path $project ('docs/' + $doc)) ('app/docs/' + $doc)
     }
-    $python = (Get-Command python.exe -ErrorAction Stop | Select-Object -First 1).Path
-    $result = & $python -I -B (Join-Path $stage 'app/tools/verify-installed-package.py') (Join-Path $stage 'app')
+    $probe = 'import sys; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)'
+    $python = $null
+    $pythonArgs = @()
+    $prevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        foreach ($cmd in @(Get-Command python.exe -CommandType Application -All -ErrorAction SilentlyContinue)) {
+            if (-not $cmd -or [string]::IsNullOrWhiteSpace($cmd.Source)) { continue }
+            $global:LASTEXITCODE = 1
+            try { $null = & $cmd.Source -I -B -c $probe 2>$null } catch { continue }
+            if ($LASTEXITCODE -eq 0) { $python = $cmd.Source; break }
+        }
+        if (-not $python) {
+            $py = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($py -and -not [string]::IsNullOrWhiteSpace($py.Source)) {
+                $global:LASTEXITCODE = 1
+                try { $null = & $py.Source -3 -I -B -c $probe 2>$null } catch {}
+                if ($LASTEXITCODE -eq 0) { $python = $py.Source; $pythonArgs = @('-3') }
+            }
+        }
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+    if (-not $python) { throw '64-bit Python >= 3.11 is required (via python.exe on PATH or py.exe -3).' }
+    $result = & $python @pythonArgs -I -B (Join-Path $stage 'app/tools/verify-installed-package.py') (Join-Path $stage 'app')
     if ($LASTEXITCODE -ne 0) { throw 'Staged offline MCP verification failed.' }
     $smoke = ($result | Out-String) | ConvertFrom-Json
     if ($smoke.installed_stdio -ne 'PASS' -or $smoke.native_execution -ne 'NOT_RUN' -or -not $smoke.version) { throw 'Invalid staged verification result.' }

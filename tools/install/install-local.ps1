@@ -38,7 +38,30 @@ foreach ($name in $nativeNames) {
         throw "BuildRoot must contain all five bridge artifacts (including optional reference geometry support); missing $name. Use -BuildRoot with a complete prepared build."
     }
 }
-$pythonExe = (Get-Command python.exe -ErrorAction Stop | Select-Object -First 1).Path
+function Resolve-SupportedPython {
+    $probe = 'import sys; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)'
+    $prevErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        foreach ($cmd in @(Get-Command python.exe -CommandType Application -All -ErrorAction SilentlyContinue)) {
+            if (-not $cmd -or [string]::IsNullOrWhiteSpace($cmd.Source)) { continue }
+            $global:LASTEXITCODE = 1
+            try { $null = & $cmd.Source -I -B -c $probe 2>$null } catch { continue }
+            if ($LASTEXITCODE -eq 0) { return @{ Exe = $cmd.Source; Args = @() } }
+        }
+        $py = Get-Command py.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($py -and -not [string]::IsNullOrWhiteSpace($py.Source)) {
+            $global:LASTEXITCODE = 1
+            try { $null = & $py.Source -3 -I -B -c $probe 2>$null } catch {}
+            if ($LASTEXITCODE -eq 0) { return @{ Exe = $py.Source; Args = @('-3') } }
+        }
+    } finally {
+        $ErrorActionPreference = $prevErrorAction
+    }
+    throw '64-bit Python >= 3.11 is required (via python.exe on PATH or py.exe -3).'
+}
+$python = Resolve-SupportedPython
+$pythonArgs = @($python.Args)
 $stage = Join-Path $install ('.nx-install-stage-' + [guid]::NewGuid().ToString('N'))
 if (Test-Path -LiteralPath $stage) { throw 'Unexpected staging path collision.' }
 $stageApp = Join-Path $stage 'app'
@@ -115,7 +138,7 @@ function Equal-FileBytes([string]$left,[string]$right) {
     } finally { if ($b) { $b.Dispose() }; $a.Dispose() }
 }
 function Verify-App([string]$path) {
-    $out = & $pythonExe -I -B (Join-Path $projectRoot 'tools/install/verify-installed-package.py') $path
+    $out = & $python.Exe @pythonArgs -I -B (Join-Path $projectRoot 'tools/install/verify-installed-package.py') $path
     if ($LASTEXITCODE -ne 0) { throw 'Offline MCP verification failed.' }
     $result = ($out | Out-String) | ConvertFrom-Json
     if ($result.installed_stdio -ne 'PASS' -or $result.native_execution -ne 'NOT_RUN') { throw 'Invalid offline MCP verification result.' }

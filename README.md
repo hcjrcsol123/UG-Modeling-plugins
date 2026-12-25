@@ -9,6 +9,7 @@ UG-Modeling-plugins 通过本机 STDIO 连接客户端，通过 NXOpen 桥接 Si
 | 在已有 NX 的 Windows 上首装或更新 | [V5 交付包](artifacts/releases/UG-Modeling-plugins-0.23.1-v5.zip) · [GitHub 发布](https://github.com/hcjrcsol123/UG-Modeling-plugins) · [Windows 安装指南](docs/installed-README.md) · [产物索引](artifacts/README.md) |
 | 查看功能范围、建模规范与会话合同 | [功能与使用边界](docs/installed-user-guide.md) · [会话接管合同](docs/session/session-epoch-takeover.md) |
 | 在 Codex 加载插件和建模规则 | [本地插件安装](docs/installed-README.md#在-codex-中安装本地插件) · [插件清单](plugins/nx-sketch-mcp/plugin.json) · [NX 建模 Skill](plugins/nx-sketch-mcp/skills/nx-modeling/SKILL.md) |
+| 在其他 AI 客户端中自适配配置 | [通用 AI 客户端自适配引导](#通用-ai-客户端自适配配置引导非-codex--antigravity-环境) · [安装版指南](docs/installed-README.md#通用-ai-客户端自适配配置引导非-codex--antigravity-环境) |
 | 了解或修改 MCP 服务与桥接 | [Python 服务](src/nx_sketch_mcp/server.py) · [NXOpen 桥接](src/bridge/README.md) |
 | 配置或启动服务 | [客户端配置示例](config/mcp-client.local.example.json) · [桥接配置示例](config/bridge.local.example.json) · [STDIO 入口](tools/runtime/mcp_stdio.py) |
 | 识别本机 NX 或排查连接故障 | [安装检测与故障定位](#安装检测与故障定位) · [安装与桥接诊断脚本](tools/diagnostics/) |
@@ -21,7 +22,7 @@ UG-Modeling-plugins 通过本机 STDIO 连接客户端，通过 NXOpen 桥接 Si
 
 ## 环境与构建
 
-以下是开发机的构建步骤。发布包用户直接使用预编译桥接，目标机需预装 64 位 Python 3.14.x、PowerShell 7.x、Windows PowerShell 5.1、.NET Framework 4.8 系列及所选的匹配 NX 和许可。开发机另需匹配的 NXOpen/UGOPEN SDK 和 C#、C++ 编译工具。
+以下是开发机的构建步骤。发布包用户直接使用预编译桥接，目标机需预装 64 位 Python 3.11 及以上（CPython 3.11+；安装器与启动器会按顺序检查 `PATH` 中可用的 `python.exe`，跳过未配置的 WindowsApps 占位别名，若未找到则回退 `py.exe -3`，并保留 `-I -B`）、PowerShell 7.x、Windows PowerShell 5.1、.NET Framework 4.8 系列及所选的匹配 NX 和许可。开发机另需匹配的 NXOpen/UGOPEN SDK 和 C#、C++ 编译工具。
 
 在仓库根目录，以本机 NX 根目录替换示例路径：
 
@@ -95,6 +96,47 @@ pwsh -NoProfile -File tools/install/install-local.ps1 -BuildRoot $BridgeBuild -V
 ```
 
 更新后重新连接 MCP 客户端以加载版本与工具 schema。新部署可从最终 ZIP 根目录运行 `install.ps1`。
+
+## 通用 AI 客户端自适配配置引导（非 Codex / Antigravity 环境）
+
+核心运行时（`app\tools\start-mcp.ps1` → 纯标准库 Python STDIO MCP 服务 + `plugins/nx-sketch-mcp/skills/nx-modeling/SKILL.md`）在 Windows 上与具体客户端解耦；`plugins/codex-marketplace` 仅是随包默认打包形式。因此无需重装专门的多客户端安装包，Claude Code、Claude Desktop、Cursor、VS Code / GitHub Copilot、Gemini CLI、Cline、Roo Code、Windsurf、OpenCode 及其他支持本机 STDIO MCP 的 Windows 客户端均可复用同一套运行时。
+
+可将以下引导说明直接发给用户正在使用的 AI 助手，由其先检查本机环境并按当前客户端格式完成自适配配置（未经用户确认不要覆盖已有配置、不要自动启动或强关 NX）：
+
+```text
+请根据我的 Windows 本机环境，为当前 AI 客户端自适配配置 UG-Modeling-plugins（NX 建模 MCP 服务）：
+
+1. 检查本机环境（只读）：
+   - 运行 tools/diagnostics/find-nx-installations.ps1（安装版位于 app/tools/diagnostics/）识别本机 NX11 / NX2506 目录；若检测到多版本，先向我确认目标版本。
+   - 运行 find-nx-launch-entries.ps1 -NxExe "<NxRoot>\NXBIN\ugraf.exe" 查看日常建模快捷方式；若我平时直启则记录 -DirectLaunch / -NxMode，否则确认目标 .lnk 路径。
+   - 检查 64 位 CPython >= 3.11（按顺序检测 PATH 中的 python.exe，跳过 WindowsApps 占位别名；无合格项时检查 py.exe -3）、PowerShell 7（pwsh.exe）、Windows PowerShell 5.1 与 .NET Framework 4.8 系列。
+   - 确认独立本地安装根（建议 %LOCALAPPDATA%\NX-Sketch-MCP；双版本共存请分目录，例如单独目录区分 UG11 与 NX2506）。
+
+2. 安装或更新独立运行时并做离线自检：
+   - 首装或从发布包更新：在 ZIP 根目录用 PowerShell 7 运行 install.ps1（即源码 tools/install/install-release.ps1），传入 -NxRoot、-InstallRoot 及选定的启动入口参数。
+   - 仅更新已有源码关联安装（installation.json 中 source_root 匹配当前仓库）：关闭 NX/客户端后运行 tools/install/install-local.ps1。
+   - 用检出的 64 位 Python >= 3.11 执行：
+     <python> -I -B "<InstallRoot>\app\tools\verify-installed-package.py" "<InstallRoot>\app"
+     确认离线 STDIO 冒烟通过（不启动 NX）。
+
+3. 探测当前 AI 客户端的实际配置路径与 JSON Schema 并合入 MCP 项（保留已有项，同一客户端只保留一个提供者）：
+   - 启动命令：<pwsh.exe 绝对路径>（若客户端 PATH 含 pwsh.exe 也可直接核实）
+   - 参数数组：["-NoProfile", "-NonInteractive", "-File", "<InstallRoot>\\app\\tools\\start-mcp.ps1"]
+   - 无需在客户端配置中写入令牌或 NX 路径（start-mcp.ps1 会自动读取安装根目录的 <InstallRoot>\installation.json）。
+   - 常见 Schema 差异（请先核实当前客户端实际生效的配置文件路径再编辑）：
+     * mcpServers（command 字符串 + args 数组）：Antigravity、Codex（仅插件 mcp.json；用户 config.toml 使用 [mcp_servers]）、Claude Code（.mcp.json）、Claude Desktop（%APPDATA%\Claude\claude_desktop_config.json）、Cursor、Cline、Roo Code、Windsurf、Gemini CLI（~/.gemini/settings.json）等。
+     * servers：VS Code / GitHub Copilot（用户 mcp.json 或工作区 .vscode/mcp.json）。
+     * mcp.servers（或 mcp.<name>，以当前版本 schema 为准；"type": "local"，且 command 为字符串数组）：OpenCode（~/.config/opencode/opencode.json）。
+
+4. 接入建模 Skill 与安全/接管规则：
+   - 源文件：仓库 plugins/nx-sketch-mcp/skills/nx-modeling/SKILL.md（安装版位于 <InstallRoot>\app\codex-marketplace\plugins\nx-sketch-mcp\skills\nx-modeling\SKILL.md）；规则参考 docs/installed-user-guide.md 与 docs/session/session-epoch-takeover.md（安装版位于 <InstallRoot>\app\docs\）。
+   - 按当前客户端原生机制接入：SKILL.md / .agents/skills/、AGENTS.md、CLAUDE.md、.cursor/rules/、.github/copilot-instructions.md、GEMINI.md 等；Claude Desktop 无自动 SKILL.md 注入，请提示我将其写入 Project instructions 或在会话中引用。
+   - 务必保留安全与接管约束：先授权再 nx_takeover、串行执行、UNKNOWN/停写立即停止且不重放不强关、完成后 nx_return。
+
+5. 重载与最小验证：
+   - 提醒我重载/信任客户端以加载工具清单（tools/list）。
+   - 仅在我明确同意后调用 nx_ensure_ready 与 nx_get_capabilities 确认版本和适配器；报告修改过的配置文件、已验证项及待我手动确认项。
+```
 
 ## 基本使用
 

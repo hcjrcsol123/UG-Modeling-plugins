@@ -1,6 +1,6 @@
 # UG-Modeling-plugins 功能与使用边界
 
-安装、客户端连接、最小建模和排障步骤见[安装指南](../../README.md)。工具参数以客户端 `tools/list` 为准；连接桥接后通过 `nx_get_capabilities` 查看所选 NX 版本、已加载适配器和当前支持的操作。
+安装、客户端连接（含非 Codex / Antigravity 客户端的[通用 AI 客户端自适配配置引导](../../README.md#通用-ai-客户端自适配配置引导非-codex--antigravity-环境)）、最小建模和排障步骤见[安装指南](../../README.md)。工具参数以客户端 `tools/list` 为准；连接桥接后通过 `nx_get_capabilities` 查看所选 NX 版本、已加载适配器和当前支持的操作。
 
 ## 建模与读取
 

@@ -7,6 +7,8 @@ import tempfile
 
 
 def main():
+    if sys.version_info < (3, 11) or sys.maxsize <= 2**32:
+        raise RuntimeError('64-bit Python >= 3.11 is required')
     if len(sys.argv) != 2:
         raise SystemExit('expected installed app path')
     app = Path(sys.argv[1]).resolve(strict=True)
