@@ -27,7 +27,7 @@ namespace M2NxBridge
         internal M7HelicalGrooveRequest Request;
         internal bool Consumed;
         internal string Key;
-        internal int Axis;
+        internal double[] AxisU, AxisV, AxisW;
         internal double[] Z, Radius;
         internal Map OutputGeometry;
         internal Ug11GrooveBaseline Before, After;
@@ -37,11 +37,15 @@ namespace M2NxBridge
             double turns = Request.LengthMm / Request.LeadMm;
             double theta = Request.PhaseDeg * Math.PI / 180.0 +
                 (Request.Handedness == "right" ? 1.0 : -1.0) * 2.0 * Math.PI * turns * u;
-            double[] p = (double[])Request.AxisOriginMm.Clone();
-            p[Axis] += Z[vertex] + Request.LengthMm * u;
-            p[(Axis + 1) % 3] += Radius[vertex] * Math.Cos(theta);
-            p[(Axis + 2) % 3] += Radius[vertex] * Math.Sin(theta);
-            return new Point3d(p[0], p[1], p[2]);
+            double[] origin = Request.AxisOriginMm;
+            double wOffset = Z[vertex] + Request.LengthMm * u;
+            double r = Radius[vertex];
+            double ru = r * Math.Cos(theta);
+            double rv = r * Math.Sin(theta);
+            return new Point3d(
+                origin[0] + wOffset * AxisW[0] + ru * AxisU[0] + rv * AxisV[0],
+                origin[1] + wOffset * AxisW[1] + ru * AxisU[1] + rv * AxisV[1],
+                origin[2] + wOffset * AxisW[2] + ru * AxisU[2] + rv * AxisV[2]);
         }
 
         internal int SampleCount
@@ -66,12 +70,156 @@ namespace M2NxBridge
                 Math.Tan(r.FlankAngleDeg * Math.PI / 180.0);
         }
 
+        private static double Dot(double[] a, double[] b)
+        {
+            return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        }
+
+        private static double[] Cross(double[] a, double[] b)
+        {
+            return new[] {
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0]
+            };
+        }
+
+        private static double CleanZero(double value)
+        {
+            return value == 0.0 ? 0.0 : value;
+        }
+
+        private static double[] NormalizeVector(double[] v, string field)
+        {
+            if (v == null || v.Length != 3)
+                throw new M2ModelException("INVALID_REQUEST", field + " requires three finite components.");
+            double maxAbs = 0.0;
+            for (int i = 0; i < 3; i++)
+            {
+                if (!Read.IsFinite(v[i]))
+                    throw new M2ModelException("INVALID_REQUEST", field + " must contain finite numbers.");
+                double a = Math.Abs(v[i]);
+                if (a > maxAbs) maxAbs = a;
+            }
+            if (maxAbs == 0.0)
+                throw new M2ModelException("INVALID_REQUEST", field + " must be non-zero.");
+            double s0 = v[0] / maxAbs;
+            double s1 = v[1] / maxAbs;
+            double s2 = v[2] / maxAbs;
+            double norm = Math.Sqrt(s0 * s0 + s1 * s1 + s2 * s2);
+            if (!Read.IsFinite(norm) || norm <= 0.0)
+                throw new M2ModelException("INVALID_REQUEST", field + " must be non-zero and finite.");
+            return new[] {
+                CleanZero(s0 / norm),
+                CleanZero(s1 / norm),
+                CleanZero(s2 / norm)
+            };
+        }
+
+        private static bool NearUnit(double[] a, double x, double y, double z)
+        {
+            double dx = a[0] - x;
+            double dy = a[1] - y;
+            double dz = a[2] - z;
+            return dx * dx + dy * dy + dz * dz <= 1e-24;
+        }
+
+        private static void BuildAxisFrame(M7HelicalGrooveRequest r, out double[] u, out double[] v, out double[] w)
+        {
+            if (r.Axis != null)
+            {
+                if (r.Axis == "X")
+                {
+                    w = new[] { 1.0, 0.0, 0.0 };
+                    u = new[] { 0.0, 1.0, 0.0 };
+                    v = new[] { 0.0, 0.0, 1.0 };
+                    return;
+                }
+                if (r.Axis == "Y")
+                {
+                    w = new[] { 0.0, 1.0, 0.0 };
+                    u = new[] { 0.0, 0.0, 1.0 };
+                    v = new[] { 1.0, 0.0, 0.0 };
+                    return;
+                }
+                if (r.Axis == "Z")
+                {
+                    w = new[] { 0.0, 0.0, 1.0 };
+                    u = new[] { 1.0, 0.0, 0.0 };
+                    v = new[] { 0.0, 1.0, 0.0 };
+                    return;
+                }
+                throw new M2ModelException("INVALID_REQUEST", "axis must be X, Y or Z.");
+            }
+            w = NormalizeVector(r.AxisDirection, "axis_direction");
+            if (NearUnit(w, 1.0, 0.0, 0.0))
+            {
+                w = new[] { 1.0, 0.0, 0.0 };
+                u = new[] { 0.0, 1.0, 0.0 };
+                v = new[] { 0.0, 0.0, 1.0 };
+                return;
+            }
+            if (NearUnit(w, 0.0, 1.0, 0.0))
+            {
+                w = new[] { 0.0, 1.0, 0.0 };
+                u = new[] { 0.0, 0.0, 1.0 };
+                v = new[] { 1.0, 0.0, 0.0 };
+                return;
+            }
+            if (NearUnit(w, 0.0, 0.0, 1.0))
+            {
+                w = new[] { 0.0, 0.0, 1.0 };
+                u = new[] { 1.0, 0.0, 0.0 };
+                v = new[] { 0.0, 1.0, 0.0 };
+                return;
+            }
+            double[] refAxis = Math.Abs(w[0]) < 0.8 ? new[] { 1.0, 0.0, 0.0 } : new[] { 0.0, 1.0, 0.0 };
+            u = NormalizeVector(Cross(w, refAxis), "axis_direction");
+            v = Cross(w, u);
+        }
+
+        private static void AxialBounds(UFSession uf, Tag tag, double[] origin, double[] u, double[] v, double[] w,
+            out double minW, out double maxW)
+        {
+            double[] negW = new[] { -w[0], -w[1], -w[2] };
+            Tag subMin, subMax;
+            double[] ptMin = new double[3];
+            double[] ptMax = new double[3];
+            uf.Modl.AskExtreme(tag, negW, v, u, out subMin, ptMin);
+            uf.Modl.AskExtreme(tag, w, u, v, out subMax, ptMax);
+            for (int i = 0; i < 3; i++)
+            {
+                if (!Read.IsFinite(ptMin[i]) || !Read.IsFinite(ptMax[i]))
+                    throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "Target body extreme returned non-finite coordinates.");
+            }
+            double[] relMin = new[] { ptMin[0] - origin[0], ptMin[1] - origin[1], ptMin[2] - origin[2] };
+            double[] relMax = new[] { ptMax[0] - origin[0], ptMax[1] - origin[1], ptMax[2] - origin[2] };
+            minW = Dot(relMin, w);
+            maxW = Dot(relMax, w);
+            if (!Read.IsFinite(minW) || !Read.IsFinite(maxW) || minW > maxW)
+                throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "Target body axial bounds are invalid.");
+        }
+
         internal static M7HelicalGrooveRequest Validate(M7HelicalGrooveRequest r)
         {
             if (r == null || String.IsNullOrWhiteSpace(r.RevisionId) || String.IsNullOrWhiteSpace(r.TargetBodyId))
                 throw new M2ModelException("INVALID_REQUEST", "Groove requires revision_id and target_body_id.");
-            if (r.Axis != "X" && r.Axis != "Y" && r.Axis != "Z")
-                throw new M2ModelException("INVALID_REQUEST", "axis must be X, Y or Z.");
+            bool hasAxis = r.Axis != null;
+            bool hasDirection = r.AxisDirection != null;
+            if (hasAxis == hasDirection)
+                throw new M2ModelException("INVALID_REQUEST", "Specify exactly one of axis or axis_direction.");
+            string axis = null;
+            double[] axisDirection = null;
+            if (hasAxis)
+            {
+                if (r.Axis != "X" && r.Axis != "Y" && r.Axis != "Z")
+                    throw new M2ModelException("INVALID_REQUEST", "axis must be X, Y or Z.");
+                axis = r.Axis;
+            }
+            else
+            {
+                axisDirection = NormalizeVector(r.AxisDirection, "axis_direction");
+            }
             if (r.AxisOriginMm == null || r.AxisOriginMm.Length != 3)
                 throw new M2ModelException("INVALID_REQUEST", "axis_origin_mm requires three coordinates.");
             foreach (double v in r.AxisOriginMm) Threads.CheckValue(v, "axis_origin_mm", false);
@@ -87,13 +235,14 @@ namespace M2NxBridge
             if (r.Handedness != "right" && r.Handedness != "left")
                 throw new M2ModelException("INVALID_REQUEST", "handedness must be right or left.");
             if (r.RootDiameterMm >= r.ReferenceDiameterMm || r.ReferenceDiameterMm >= r.OuterDiameterMm ||
-                r.FlankAngleDeg <= 0 || r.FlankAngleDeg >= 45 || r.PhaseDeg < -360 || r.PhaseDeg > 360 ||
+                r.FlankAngleDeg < 0 || r.FlankAngleDeg >= 45 || r.PhaseDeg < -360 || r.PhaseDeg > 360 ||
                 r.LengthMm / r.LeadMm > 50)
                 throw new M2ModelException("INVALID_REQUEST", "Invalid groove diameters, angle, phase or turn count.");
             if (HalfWidth(r, r.RootDiameterMm / 2) <= 0 || 2 * HalfWidth(r, r.OuterDiameterMm / 2) >= r.LeadMm)
                 throw new M2ModelException("INVALID_REQUEST", "Groove requires positive root width and outer width below lead.");
             return new M7HelicalGrooveRequest {
-                RevisionId = r.RevisionId, TargetBodyId = r.TargetBodyId, Axis = r.Axis,
+                RevisionId = r.RevisionId, TargetBodyId = r.TargetBodyId, Axis = axis,
+                AxisDirection = axisDirection == null ? null : (double[])axisDirection.Clone(),
                 AxisOriginMm = (double[])r.AxisOriginMm.Clone(), StartMm = r.StartMm, LengthMm = r.LengthMm,
                 Handedness = r.Handedness, LeadMm = r.LeadMm, RootDiameterMm = r.RootDiameterMm,
                 ReferenceDiameterMm = r.ReferenceDiameterMm, OuterDiameterMm = r.OuterDiameterMm,
@@ -107,15 +256,16 @@ namespace M2NxBridge
                 throw new M2ModelException("TARGET_BODY_UNSUPPORTED", "Groove requires a solid work-part body.");
             if (Threads.Faults(uf, target) != 0)
                 throw new M2ModelException("TARGET_BODY_INCONSISTENT", "Groove target has consistency faults.");
-            int axis = "XYZ".IndexOf(r.Axis, StringComparison.Ordinal);
+            double[] u, v, w;
+            BuildAxisFrame(r, out u, out v, out w);
             double root = r.RootDiameterMm / 2, outer = r.OuterDiameterMm / 2;
             double wRoot = HalfWidth(r, root), wOuter = HalfWidth(r, outer);
-            double start = r.AxisOriginMm[axis] + r.StartMm;
-            double[] box = Threads.ExactBox(uf, target.Tag);
-            if (start + wOuter < box[axis] || start + r.LengthMm - wOuter > box[axis + 3])
+            double minW, maxW;
+            AxialBounds(uf, target.Tag, r.AxisOriginMm, u, v, w, out minW, out maxW);
+            if (r.StartMm + wOuter < minW || r.StartMm + r.LengthMm - wOuter > maxW)
                 throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "Helical groove travel does not overlap target axial range.");
             return new Ug11HelicalGrooveState {
-                Request = r, Axis = axis, Radius = new[] { root, root, outer, outer },
+                Request = r, AxisU = u, AxisV = v, AxisW = w, Radius = new[] { root, root, outer, outer },
                 Z = new[] { r.StartMm - wRoot, r.StartMm + wRoot, r.StartMm + wOuter, r.StartMm - wOuter }
             };
         }
@@ -123,13 +273,16 @@ namespace M2NxBridge
         internal static Map Parameters(Ug11HelicalGrooveState t)
         {
             M7HelicalGrooveRequest r = t.Request;
-            return new Map {
-                { "axis", r.Axis }, { "axis_origin_mm", Read.NumberList(r.AxisOriginMm) },
+            Map map = new Map {
+                { "axis_origin_mm", Read.NumberList(r.AxisOriginMm) },
                 { "start_mm", r.StartMm }, { "length_mm", r.LengthMm }, { "handedness", r.Handedness },
                 { "lead_mm", r.LeadMm }, { "root_diameter_mm", r.RootDiameterMm },
                 { "reference_diameter_mm", r.ReferenceDiameterMm }, { "outer_diameter_mm", r.OuterDiameterMm },
                 { "space_width_mm", r.SpaceWidthMm }, { "flank_angle_deg", r.FlankAngleDeg }, { "phase_deg", r.PhaseDeg }
             };
+            if (r.Axis != null) map.Add("axis", r.Axis);
+            if (r.AxisDirection != null) map.Add("axis_direction", Read.NumberList(r.AxisDirection));
+            return map;
         }
 
         private static Tag MarkHelper(Curve curve, string key, string role, int vertex)
@@ -218,10 +371,15 @@ namespace M2NxBridge
                     double u = (double)i / (count - 1);
                     uf.Eval.Evaluate(eval, 1, limits[0] + (limits[1] - limits[0]) * u, p, derivative);
                     if (!Threads.Near(new Point3d(p[0], p[1], p[2]), t.Point(vertex, u))) return false;
-                    int x = (t.Axis + 1) % 3, y = (t.Axis + 2) % 3;
-                    double cross = (p[x] - t.Request.AxisOriginMm[x]) * derivative[y] -
-                        (p[y] - t.Request.AxisOriginMm[y]) * derivative[x];
-                    if (derivative[t.Axis] <= 0 || (t.Request.Handedness == "right" ? cross <= 0 : cross >= 0))
+                    double[] origin = t.Request.AxisOriginMm;
+                    double[] rel = new[] { p[0] - origin[0], p[1] - origin[1], p[2] - origin[2] };
+                    double rx = Dot(rel, t.AxisU);
+                    double ry = Dot(rel, t.AxisV);
+                    double dx = Dot(derivative, t.AxisU);
+                    double dy = Dot(derivative, t.AxisV);
+                    double dz = Dot(derivative, t.AxisW);
+                    double cross = rx * dy - ry * dx;
+                    if (dz <= 0 || (t.Request.Handedness == "right" ? cross <= 0 : cross >= 0))
                         return false;
                 }
                 return true;

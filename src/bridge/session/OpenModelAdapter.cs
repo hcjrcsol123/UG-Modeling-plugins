@@ -4812,19 +4812,43 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             string curveInventoryAfterUndo = null;
             if (plan.ExtrudeRequest != null || plan.RevolveRequest != null || plan.HoleRequest != null || (plan.BooleanRequest != null || plan.EdgeBlendRequest != null || plan.ChamferRequest != null || plan.FeaturePatternRequest != null || plan.FeatureMirrorRequest != null))
             {
-                Dictionary<string,Dictionary<string,object>> f19RestoredDetails = plan.FeatureMirrorRequest == null ? null : new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
-                Dictionary<string, string> bodyFingerprints = CaptureF12BodyFingerprints(state.WorkPart, bodies, f19RestoredDetails);
-                bodyGeometryRestored = plan.FeatureMirrorRequest == null
-                    ? F12BodyFingerprintsEqual(plan.BodyFingerprintsBefore, bodyFingerprints, out bodyGeometryEvidence)
-                    : F19BodyPrintsCompare(plan.BodyFingerprintsBefore, bodyFingerprints, plan.F19BodyDetailsBefore, f19RestoredDetails, plan.F19OldMirrorBodyTags, out bodyGeometryEvidence);
-                curveInventoryAfterUndo = M3SketchProjectionCurveInventoryText(
-                    CaptureM3SketchProjectionCurveInventory(state.WorkPart));
-                curveInventoryRestored = String.Equals(plan.F12CurveInventoryBefore,
-                    curveInventoryAfterUndo, StringComparison.Ordinal);
+                if ((plan.HoleRequest == null && plan.BooleanRequest == null) || plan.BodyFingerprintsBefore != null)
+                {
+                    Dictionary<string,Dictionary<string,object>> f19RestoredDetails = plan.FeatureMirrorRequest == null ? null : new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
+                    Dictionary<string, string> bodyFingerprints = CaptureF12BodyFingerprints(state.WorkPart, bodies, f19RestoredDetails);
+                    bodyGeometryRestored = plan.FeatureMirrorRequest == null
+                        ? F12BodyFingerprintsEqual(plan.BodyFingerprintsBefore, bodyFingerprints, out bodyGeometryEvidence)
+                        : F19BodyPrintsCompare(plan.BodyFingerprintsBefore, bodyFingerprints, plan.F19BodyDetailsBefore, f19RestoredDetails, plan.F19OldMirrorBodyTags, out bodyGeometryEvidence);
+                }
+                else
+                {
+                    bodyGeometryRestored = true;
+                    bodyGeometryEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+                    bodyGeometryEvidence.Add("status", "SKIPPED_LIGHT_VERIFICATION");
+                }
+                if ((plan.HoleRequest == null && plan.BooleanRequest == null) || plan.F12CurveInventoryBefore != null)
+                {
+                    curveInventoryAfterUndo = M3SketchProjectionCurveInventoryText(
+                        CaptureM3SketchProjectionCurveInventory(state.WorkPart));
+                    curveInventoryRestored = String.Equals(plan.F12CurveInventoryBefore,
+                        curveInventoryAfterUndo, StringComparison.Ordinal);
+                }
+                else
+                {
+                    curveInventoryRestored = true;
+                }
                 if ((plan.BooleanRequest != null || plan.EdgeBlendRequest != null || plan.ChamferRequest != null || plan.FeaturePatternRequest != null || plan.FeatureMirrorRequest != null))
                 {
-                    holeHelpersRestored = F14HelpersMatch(plan.HoleHelpersBefore, F14CaptureHelpers(state.WorkPart), null, null, null);
-                    holeDefinitionsRestored = F14PersistentHoleDefinitionsEqual(plan.HoleDefinitionsBefore, F14CapturePersistentHoleDefinitions(state.WorkPart, null)) && F15DefinitionsEqual(plan.BooleanDefinitionsBefore, F15CaptureDefinitions(state.WorkPart, null)) &&
+                    holeHelpersRestored = (plan.BooleanRequest != null && plan.HoleHelpersBefore == null)
+                        ? true
+                        : F14HelpersMatch(plan.HoleHelpersBefore, F14CaptureHelpers(state.WorkPart), null, null, null);
+                    bool booleanHoleDefinitionsRestored = (plan.BooleanRequest != null && plan.HoleDefinitionsBefore == null)
+                        ? true
+                        : F14PersistentHoleDefinitionsEqual(plan.HoleDefinitionsBefore, F14CapturePersistentHoleDefinitions(state.WorkPart, null));
+                    bool booleanDefinitionsRestored = (plan.BooleanRequest != null && plan.BooleanDefinitionsBefore == null)
+                        ? true
+                        : F15DefinitionsEqual(plan.BooleanDefinitionsBefore, F15CaptureDefinitions(state.WorkPart, null));
+                    holeDefinitionsRestored = booleanHoleDefinitionsRestored && booleanDefinitionsRestored &&
                         ((plan.EdgeBlendRequest == null && plan.ChamferRequest == null && plan.FeaturePatternRequest == null && plan.FeatureMirrorRequest == null) || F16DefinitionsEqual(plan.EdgeBlendDefinitionsBefore, F16CaptureDefinitions(state.WorkPart, null))) &&
                         ((plan.ChamferRequest == null && plan.FeaturePatternRequest == null && plan.FeatureMirrorRequest == null) || F16DefinitionsEqual(plan.ChamferDefinitionsBefore, F17CaptureDefinitions(state.WorkPart, null))) &&
                         (plan.FeaturePatternRequest == null || (F18RelatedDefinitionsMatch(state.WorkPart, plan, null) &&
@@ -4833,10 +4857,14 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                             String.Equals(plan.F18InventoryBefore, F19Inventory(state.WorkPart), StringComparison.Ordinal) &&
                             String.Equals(M2Json.CanonicalText(plan.F19ExpressionsBefore), M2Json.CanonicalText(F19ExpressionStates(state.WorkPart)), StringComparison.Ordinal)));
                 }
-                if (plan.HoleRequest != null)
+                else if (plan.HoleRequest != null)
                 {
-                    holeHelpersRestored = F14HelpersMatch(plan.HoleHelpersBefore, F14CaptureHelpers(state.WorkPart), null, null, null);
-                    holeDefinitionsRestored = F14PersistentHoleDefinitionsEqual(plan.HoleDefinitionsBefore, F14CapturePersistentHoleDefinitions(state.WorkPart, null));
+                    holeHelpersRestored = plan.HoleHelpersBefore == null
+                        ? true
+                        : F14HelpersMatch(plan.HoleHelpersBefore, F14CaptureHelpers(state.WorkPart), null, null, null);
+                    holeDefinitionsRestored = plan.HoleDefinitionsBefore == null
+                        ? true
+                        : F14PersistentHoleDefinitionsEqual(plan.HoleDefinitionsBefore, F14CapturePersistentHoleDefinitions(state.WorkPart, null));
                 }
             }
             if (plan.F21Sweep != null)

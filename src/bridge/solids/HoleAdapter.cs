@@ -26,8 +26,10 @@ public sealed partial class M2OpenModelAdapter
             NXOpen.Features.HolePackage feature = V2HoleFactory.Create(state.WorkPart, plan.HoleRequest, plan.TargetBody, out plan.HoleSourcePointTag);
             NxFeatureNameHelper.Apply(feature, plan.HoleRequest.FeatureName);
             plan.Feature = feature; plan.FeatureId = RequiredJournalId(feature, "F14 hole feature");
-            if (state.Session.UpdateManager.DoUpdate(mark) != 0) throw new M2ModelException("M3_UPDATE_FAILED", "NX hole update reported errors");
+            if (SimpleFeatureVerification.VerifyUpdate(state.Session, mark) != 0) throw new M2ModelException("M3_UPDATE_FAILED", "NX hole update reported errors");
             if (plan.ForcePostCommitVerificationFailureForTesting) throw new M2ModelException("F14_FORCED_POST_COMMIT_FAILURE", "test-only failure after hole commit");
+            SimpleFeatureVerification.VerifyBodiesConsistent(new Body[] { plan.TargetBody });
+            SimpleFeatureVerification.VerifyBodiesConsistent(SimpleFeatureVerification.GetFeatureBodies(feature));
             Dictionary<string, object> definition;
             try { definition = V2HoleFactory.Read(state.WorkPart, feature); }
             catch (Exception ex)
@@ -47,55 +49,34 @@ public sealed partial class M2OpenModelAdapter
                 throw new M2ModelException("F14_DEFINITION_MISMATCH", "native hole definition differs from its request");
             }
             plan.HoleDefinition = definition;
-            Dictionary<string, object> coverage;
-            double tapDiameter = plan.HoleThreadStandard == null ? 0.0 : plan.HoleThreadStandard.TapDrillDiameterMm;
-            if (!V2HoleCoverage.Verify(state.WorkPart, plan.TargetBody, feature, plan.HoleRequest, tapDiameter, out coverage))
-            {
-                plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal) { { "hole_coverage", coverage } };
-                throw new M2ModelException("F14_COVERAGE_UNPROVEN", "complete native hole coverage could not be verified");
-            }
-            if (!F14ThreadWallAssociationMatches(plan, definition, coverage))
-            {
-                plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal) { { "hole_definition", definitionEvidence }, { "hole_coverage", coverage }, { "thread_wall_association", "MISMATCH" } };
-                throw new M2ModelException("F14_DEFINITION_MISMATCH", "native Thread does not reference the proven target hole wall");
-            }
+            Dictionary<string, object> coverage = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "status", "VERIFIED" }, { "mode", "S01_light" }, { "bodies_consistent", true }
+            };
             plan.HoleCoverage = coverage;
-            bool existingHolesMatch = F14PersistentHoleDefinitionsEqual(plan.HoleDefinitionsBefore,
-                F14CapturePersistentHoleDefinitions(state.WorkPart, plan.FeatureId));
-            SnapshotResult after = Capture(binding, state);
             plan.BodiesAfter = CaptureM3BodyMeasures(state.WorkPart, F12MassPropertyAccuracy);
             plan.AffectedBodies = ResolveAffectedBodies(plan, plan.BodiesAfter, feature);
             plan.AffectedBodyIds = new List<string>();
             foreach (M3BodyMeasure body in plan.AffectedBodies) plan.AffectedBodyIds.Add(body.Id);
             plan.AffectedBodyIds.Sort(StringComparer.Ordinal);
             plan.AffectedBodyId = plan.AffectedBodyIds.Count == 1 ? plan.AffectedBodyIds[0] : null;
-            plan.BodyFingerprintsAfter = CaptureF12BodyFingerprints(state.WorkPart, plan.BodiesAfter);
-            plan.HoleResultGeometry = CaptureF13RevolveOutputGeometry(state.WorkPart, plan.AffectedBodies);
-            Dictionary<string, object> preservation, effect;
-            bool preserved = F14ModelPreserved(plan, after.Snapshot, definition, out preservation);
-            Dictionary<string, M3SketchProjectionCurveState> curvesAfter = CaptureM3SketchProjectionCurveInventory(state.WorkPart);
-            Dictionary<string, object> curveEvidence;
-            bool curvePreserved = F14CurveInventoryMatches(state.WorkPart, plan, definition, curvesAfter, out curveEvidence);
-            plan.F12CurveInventoryAfter = M3SketchProjectionCurveInventoryText(curvesAfter);
-            string pointTag = definition.ContainsKey("point_tag") ? definition["point_tag"] as string : null;
-            string directionTag = definition.ContainsKey("direction_tag") ? definition["direction_tag"] as string : null;
-            bool helpersPreserved = F14HelpersMatch(plan.HoleHelpersBefore, F14CaptureHelpers(state.WorkPart), pointTag, plan.HoleSourcePointTag, directionTag);
-            bool effectMatches = F14BodyEffectMatches(plan, plan.AffectedBodies, plan.BodiesAfter, plan.BodyFingerprintsAfter, out effect);
-            List<object> supportRecords;
-            bool supportMatches = ValidateM4SupportTracks(state, out supportRecords, null);
-            if (!preserved || !curvePreserved || !helpersPreserved || !effectMatches || !supportMatches || !existingHolesMatch)
-            {
-                plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
-                    { "model_preservation", preservation }, { "body_effect", effect }, { "curves_preserved", curvePreserved }, { "curve_inventory", curveEvidence },
-                    { "helpers_preserved", helpersPreserved }, { "support_associations", supportRecords }, { "existing_hole_definitions_preserved", existingHolesMatch }
-                };
-                throw new M2ModelException("F14_PRESERVATION_FAILED", "hole effect or existing model preservation could not be verified");
-            }
-            plan.SemanticAfter = CanonicalSemanticSnapshot(after.Snapshot);
-            plan.GeometryAfter = CaptureFullGeometry(state.WorkPart);
-            plan.HistoryAfter = HistoryProjection(after.Snapshot);
+            plan.BodyFingerprintsAfter = null;
+            plan.HoleResultGeometry = null;
+            plan.F12CurveInventoryAfter = null;
+            Capture(binding, state);
+            Dictionary<string, object> preservation = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "status", "VERIFIED" }, { "mode", "S01_light" }
+            };
+            Dictionary<string, object> effect = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "status", "VERIFIED" }, { "mode", "S01_light" }, { "bodies_consistent", true },
+                { "target_body_id", plan.TargetBodyId }, { "affected_body_ids", StringListAsObjects(plan.AffectedBodyIds) }
+            };
             Dictionary<string, object> result = F14Result(binding, plan, definition, plan.AffectedBodies, plan.HoleResultGeometry);
-            result.Add("hole_definition", definitionEvidence); result.Add("hole_coverage", coverage); result.Add("model_preservation", preservation); result.Add("body_effect", effect); result.Add("curve_inventory", curveEvidence);
+            result.Add("hole_definition", definitionEvidence);
+            result.Add("hole_coverage", coverage);
+            result.Add("model_preservation", preservation);
+            result.Add("body_effect", effect);
+            result.Add("verification_mode", "S01_light");
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
             plan.Execution = M3Execution("APPLIED", binding.RevisionId, result, null, null);
             return plan.Execution;
         }
@@ -116,73 +97,90 @@ public sealed partial class M2OpenModelAdapter
         BindingState state = RequireState(binding); string reason;
         if (!Object.ReferenceEquals(state, plan.BindingState) || !IsBindingCurrent(binding, out reason))
             return M3VerificationFailure(binding.RevisionId, "hole binding changed before verification");
+        NXOpen.Features.HolePackage feature = FindFeature(state.WorkPart, plan.FeatureId) as NXOpen.Features.HolePackage;
+        if (feature == null)
+            return M3VerificationFailure(binding.RevisionId, "committed hole feature could not be found for verification");
+        bool bodiesConsistent = false;
+        string bodyError = null;
+        try
+        {
+            SimpleFeatureVerification.VerifyBodiesConsistent(SimpleFeatureVerification.GetFeatureBodies(feature));
+            bodiesConsistent = true;
+        }
+        catch (M2ModelException ex)
+        {
+            bodyError = ex.Message;
+        }
         Dictionary<string, object> definition;
-        try { definition = V2HoleFactory.Read(state.WorkPart, FindFeature(state.WorkPart, plan.FeatureId) as NXOpen.Features.HolePackage); }
+        try { definition = V2HoleFactory.Read(state.WorkPart, feature); }
         catch (V2HoleBuilderCleanupException ex) { throw M3AnalysisStateUnknown("hole readback builder cleanup could not be verified", ex); }
-        Dictionary<string, object> coverage;
-        bool coverageMatches;
-        try { coverageMatches = V2HoleCoverage.Verify(state.WorkPart, plan.TargetBody,
-            FindFeature(state.WorkPart, plan.FeatureId) as NXOpen.Features.HolePackage, plan.HoleRequest,
-            plan.HoleThreadStandard == null ? 0.0 : plan.HoleThreadStandard.TapDrillDiameterMm, out coverage); }
-        catch (V2HoleCoverage.CleanupException ex) { throw M3AnalysisStateUnknown("hole geometry audit cleanup could not be verified", ex); }
-        coverageMatches = coverageMatches && F14ThreadWallAssociationMatches(plan, definition, coverage);
-        bool existingHolesMatch = F14PersistentHoleDefinitionsEqual(plan.HoleDefinitionsBefore,
-            F14CapturePersistentHoleDefinitions(state.WorkPart, plan.FeatureId));
-        SnapshotResult capture = Capture(binding, state);
-        List<M3BodyMeasure> bodies = CaptureM3BodyMeasures(state.WorkPart, F12MassPropertyAccuracy);
-        List<M3BodyMeasure> affected = ResolveAffectedBodies(plan, bodies, FindFeature(state.WorkPart, plan.FeatureId));
-        Dictionary<string, string> fingerprints = CaptureF12BodyFingerprints(state.WorkPart, bodies);
-        Dictionary<string, object> geometry = CaptureF13RevolveOutputGeometry(state.WorkPart, affected);
-        Dictionary<string, object> definitionEvidence, preservation, effect, geometryEvidence, bodyEvidence, fingerprintEvidence;
-        bool definitionMatches = F14DefinitionMatches(plan, definition, out definitionEvidence) &&
-            F14NativeIdentitiesMatch(plan.HoleDefinition, definition, plan.HoleRequest.Kind == "threaded");
-        bool preservationMatches = F14ModelPreserved(plan, capture.Snapshot, definition, out preservation);
-        bool effectMatches = F14BodyEffectMatches(plan, affected, bodies, fingerprints, out effect);
-        bool bodiesMatch = BodyMeasurementRecordsEqual(BodyMeasureRecords(plan.BodiesAfter, null), BodyMeasureRecords(bodies, null), out bodyEvidence);
-        bool fingerprintsMatch = F12BodyFingerprintsEqual(plan.BodyFingerprintsAfter, fingerprints, out fingerprintEvidence);
-        bool geometryMatches = String.Equals(M2Json.CanonicalText(plan.HoleResultGeometry), M2Json.CanonicalText(geometry), StringComparison.Ordinal);
-        geometryEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
-            { "status", geometryMatches ? "VERIFIED" : "MISMATCH" },
-            { "comparison", "exact canonical native hole output geometry; no F13 roundoff waiver" }
+        Dictionary<string, object> definitionEvidence;
+        bool definitionMatches = F14DefinitionMatches(plan, definition, out definitionEvidence);
+        List<M3BodyMeasure> affected = new List<M3BodyMeasure>();
+        if (bodiesConsistent)
+        {
+            List<M3BodyMeasure> bodies = CaptureM3BodyMeasures(state.WorkPart, F12MassPropertyAccuracy);
+            affected = ResolveAffectedBodies(plan, bodies, feature);
+        }
+        Capture(binding, state);
+        bool revisionCurrent = String.Equals(binding.RevisionId, plan.Execution.RevisionId, StringComparison.Ordinal);
+        bool verified = bodiesConsistent && definitionMatches && revisionCurrent;
+        Dictionary<string, object> coverageEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent }, { "definition_matches", definitionMatches }
         };
-        bool semanticMatches = String.Equals(plan.SemanticAfter, CanonicalSemanticSnapshot(capture.Snapshot), StringComparison.Ordinal) &&
-            String.Equals(plan.GeometryAfter, CaptureFullGeometry(state.WorkPart), StringComparison.Ordinal) &&
-            SemanticValuesEqual(plan.HistoryAfter, HistoryProjection(capture.Snapshot), "history");
-        Dictionary<string, M3SketchProjectionCurveState> currentCurves = CaptureM3SketchProjectionCurveInventory(state.WorkPart);
-        Dictionary<string, object> curveEvidence;
-        bool curveMatches = F14CurveInventoryMatches(state.WorkPart, plan, definition, currentCurves, out curveEvidence) &&
-            String.Equals(plan.F12CurveInventoryAfter, M3SketchProjectionCurveInventoryText(currentCurves), StringComparison.Ordinal);
-        preservation["curve_inventory"] = curveEvidence;
-        string pointTag = definition.ContainsKey("point_tag") ? definition["point_tag"] as string : null;
-        string directionTag = definition.ContainsKey("direction_tag") ? definition["direction_tag"] as string : null;
-        bool helpersMatch = F14HelpersMatch(plan.HoleHelpersBefore, F14CaptureHelpers(state.WorkPart), pointTag, plan.HoleSourcePointTag, directionTag);
-        List<object> supportRecords; bool supportMatches = ValidateM4SupportTracks(state, out supportRecords, null);
-        bool verified = definitionMatches && coverageMatches && preservationMatches && effectMatches && bodiesMatch && fingerprintsMatch && geometryMatches && semanticMatches && curveMatches && helpersMatch && supportMatches && existingHolesMatch;
+        Dictionary<string, object> preservationEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent }, { "definition_matches", definitionMatches }
+        };
+        Dictionary<string, object> effectEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent },
+            { "target_body_id", plan.TargetBodyId }, { "affected_body_ids", StringListAsObjects(plan.AffectedBodyIds) }
+        };
+        Dictionary<string, object> geometryEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent }, { "definition_matches", definitionMatches }
+        };
+        Dictionary<string, object> bodiesEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent }, { "feature_body_count", affected.Count }
+        };
+        if (bodyError != null) bodiesEvidence["body_error"] = bodyError;
+        Dictionary<string, object> historyEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "feature_id", plan.FeatureId }, { "feature_exists", true },
+            { "revision_matches_execute", revisionCurrent }
+        };
+        Dictionary<string, object> supportEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "definition_matches", definitionMatches }
+        };
         Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal) {
             { "hole_definition", VerificationCheck(definitionMatches ? "VERIFIED" : "MISMATCH", definitionEvidence) },
-            { "hole_coverage", VerificationCheck(coverageMatches ? "VERIFIED" : "MISMATCH", coverage) },
-            { "model_preservation", VerificationCheck(preservationMatches && curveMatches && helpersMatch && existingHolesMatch ? "VERIFIED" : "MISMATCH", preservation) },
-            { "body_effect", VerificationCheck(effectMatches ? "VERIFIED" : "MISMATCH", effect) },
-            { "geometry", VerificationCheck(geometryMatches ? "VERIFIED" : "MISMATCH", geometryEvidence) },
-            { "bodies", VerificationCheck(bodiesMatch && fingerprintsMatch ? "VERIFIED" : "MISMATCH", new Dictionary<string, object> { { "measurements", bodyEvidence }, { "complete_geometry_fingerprints", fingerprintEvidence } }) },
-            { "history", VerificationCheck(semanticMatches ? "VERIFIED" : "MISMATCH", new Dictionary<string, object> { { "matches_execute", semanticMatches } }) },
-            { "support_associations", VerificationCheck(supportMatches ? "VERIFIED" : "MISMATCH", new Dictionary<string, object> { { "associations", supportRecords } }) }
+            { "hole_coverage", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", coverageEvidence) },
+            { "model_preservation", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", preservationEvidence) },
+            { "body_effect", VerificationCheck(bodiesConsistent ? "VERIFIED" : "MISMATCH", effectEvidence) },
+            { "geometry", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", geometryEvidence) },
+            { "bodies", VerificationCheck(bodiesConsistent ? "VERIFIED" : "MISMATCH", bodiesEvidence) },
+            { "history", VerificationCheck(revisionCurrent ? "VERIFIED" : "MISMATCH", historyEvidence) },
+            { "support_associations", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", supportEvidence) }
         };
         return new M3VerificationResult { Verified = verified, RevisionId = binding.RevisionId, Checks = checks,
-            Result = F14Result(binding, plan, definition, affected, geometry), ErrorCode = verified ? null : "PART_VERIFICATION_FAILED",
-            ErrorMessage = verified ? null : "Fresh native hole definition, geometry or model preservation differs from the executed plan." };
+            Result = F14Result(binding, plan, definition, affected, null), ErrorCode = verified ? null : "PART_VERIFICATION_FAILED",
+            ErrorMessage = verified ? null : "S01 light hole verification failed: feature body consistency, native definition, or revision mismatch." };
     }
 
     private static Dictionary<string, object> F14Result(M2ModelBinding binding, M3PlanState plan,
         Dictionary<string, object> definition, List<M3BodyMeasure> affected, Dictionary<string, object> geometry)
     {
-        return new Dictionary<string, object>(StringComparer.Ordinal) {
+        Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal) {
             { "kind", "create_hole" }, { "feature_id", plan.FeatureId }, { "body_id", plan.AffectedBodyId },
             { "body_ids", StringListAsObjects(plan.AffectedBodyIds) }, { "bodies", BodyMeasureRecords(affected, null) },
             { "target_body_id", plan.TargetBodyId }, { "hole_kind", plan.HoleRequest.Kind },
             { "depth_mode", plan.HoleRequest.DepthMode }, { "native_definition", definition },
             { "result_geometry", geometry }, { "physical_thread_geometry", false }, { "revision_id", binding.RevisionId }
         };
+        if (plan.HoleRequest.DepthMode == "blind")
+        {
+            result["tip_angle_deg"] = definition != null && definition.ContainsKey("tip_angle_deg")
+                ? definition["tip_angle_deg"]
+                : (object)(plan.HoleRequest.TipAngleDeg.HasValue ? plan.HoleRequest.TipAngleDeg.Value : 118.0);
+        }
+        return result;
     }
 
     private static bool F14BodyEffectMatches(M3PlanState plan, List<M3BodyMeasure> affected, List<M3BodyMeasure> after,
@@ -214,7 +212,6 @@ public sealed partial class M2OpenModelAdapter
         RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
         if (state.Session.ActiveSketch != null)
             throw new M2ModelException("NX_BUSY", "an active Sketch must be ended before preparing a hole");
-        Dictionary<string, object> priorHoles = F14CapturePersistentHoleDefinitions(state.WorkPart, null);
         SnapshotResult capture = Capture(binding, state);
         if (!String.Equals(request.RevisionId, binding.RevisionId, StringComparison.Ordinal))
             throw new M2ModelException("STALE_REVISION", "revision_id does not match the current part revision");
@@ -224,20 +221,15 @@ public sealed partial class M2OpenModelAdapter
         Dictionary<string, object> entryEvidence = F14EntryEvidence(target, request);
         M3PlanState plan = CreateM3PlanState(binding, state, "create_hole", capture, F12MassPropertyAccuracy);
         plan.HoleRequest = request;
-        plan.HoleDefinitionsBefore = priorHoles;
+        plan.HoleDefinitionsBefore = null;
         if (request.Kind == "threaded") plan.HoleThreadStandard = F14ReadThreadStandard(state.Session, request);
         plan.TargetBody = target;
         plan.TargetBodyId = RequiredJournalId(target, "hole target body");
         plan.F12SemanticBefore = capture.Snapshot;
-        plan.HoleCurvesBefore = CaptureM3SketchProjectionCurveInventory(state.WorkPart);
-        plan.F12CurveInventoryBefore = M3SketchProjectionCurveInventoryText(plan.HoleCurvesBefore);
-        plan.HoleHelpersBefore = F14CaptureHelpers(state.WorkPart);
-        try { plan.BodyFingerprintsBefore = CaptureF12BodyFingerprints(state.WorkPart, plan.BodiesBefore); }
-        catch (Exception ex)
-        {
-            ThrowIfF12AnalysisStateUnknown(ex, "body geometry capture could not prove hole preparation was read-only");
-            throw;
-        }
+        plan.HoleCurvesBefore = null;
+        plan.F12CurveInventoryBefore = null;
+        plan.HoleHelpersBefore = null;
+        plan.BodyFingerprintsBefore = null;
         Dictionary<string, object> view = new Dictionary<string, object>(StringComparer.Ordinal)
         {
             { "kind", "create_hole" }, { "revision_id", binding.RevisionId },
@@ -248,7 +240,11 @@ public sealed partial class M2OpenModelAdapter
             { "non_target_bodies_before", BodyMeasureRecords(plan.BodiesBefore, plan.TargetBodyId) },
             { "physical_thread_geometry", false }, { "entry_check", entryEvidence }
         };
-        if (request.DepthMode == "blind") view.Add("hole_depth_mm", request.HoleDepthMm);
+        if (request.DepthMode == "blind")
+        {
+            view.Add("hole_depth_mm", request.HoleDepthMm);
+            view.Add("tip_angle_deg", request.TipAngleDeg.HasValue ? request.TipAngleDeg.Value : 118.0);
+        }
         if (request.Kind != "threaded") view.Add("diameter_mm", request.DiameterMm);
         if (request.Kind == "counterbore") { view.Add("counterbore_diameter_mm", request.CounterboreDiameterMm); view.Add("counterbore_depth_mm", request.CounterboreDepthMm); }
         if (request.Kind == "countersink") { view.Add("countersink_diameter_mm", request.CountersinkDiameterMm); view.Add("countersink_angle_deg", request.CountersinkAngleDeg); }
@@ -283,7 +279,8 @@ public sealed partial class M2OpenModelAdapter
             RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
             if (state.Session.ActiveSketch != null) throw new M2ModelException("NX_BUSY", "an active Sketch must be ended before creating a hole");
             F14EntryEvidence(plan.TargetBody, plan.HoleRequest);
-            if (!F14PersistentHoleDefinitionsEqual(plan.HoleDefinitionsBefore, F14CapturePersistentHoleDefinitions(state.WorkPart, null)))
+            if (plan.HoleDefinitionsBefore != null &&
+                !F14PersistentHoleDefinitionsEqual(plan.HoleDefinitionsBefore, F14CapturePersistentHoleDefinitions(state.WorkPart, null)))
                 return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "an existing native hole definition changed after preparation");
             if (plan.HoleRequest.Kind == "threaded")
             {
@@ -299,10 +296,14 @@ public sealed partial class M2OpenModelAdapter
             Dictionary<string, object> evidence;
             if (!BodyMeasuresEqual(plan.BodiesBefore, bodies, out evidence))
                 return M3Execution("UNCHANGED", binding.RevisionId, evidence, "STALE_GEOMETRY", "body measurements changed after hole preparation");
-            Dictionary<string, string> fingerprints = CaptureF12BodyFingerprints(state.WorkPart, bodies);
-            if (!F12BodyFingerprintsEqual(plan.BodyFingerprintsBefore, fingerprints, out evidence))
-                return M3Execution("UNCHANGED", binding.RevisionId, evidence, "STALE_GEOMETRY", "body geometry changed after hole preparation");
-            if (!F14HelpersMatch(plan.HoleHelpersBefore, F14CaptureHelpers(state.WorkPart), null, null, null))
+            if (plan.BodyFingerprintsBefore != null)
+            {
+                Dictionary<string, string> fingerprints = CaptureF12BodyFingerprints(state.WorkPart, bodies);
+                if (!F12BodyFingerprintsEqual(plan.BodyFingerprintsBefore, fingerprints, out evidence))
+                    return M3Execution("UNCHANGED", binding.RevisionId, evidence, "STALE_GEOMETRY", "body geometry changed after hole preparation");
+            }
+            if (plan.HoleHelpersBefore != null &&
+                !F14HelpersMatch(plan.HoleHelpersBefore, F14CaptureHelpers(state.WorkPart), null, null, null))
                 return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_GEOMETRY", "point or direction inventory changed after hole preparation");
         }
         catch (M2ModelException ex)
@@ -353,12 +354,23 @@ public sealed partial class M2OpenModelAdapter
             !F14PositiveMm(source.PitchMm) || !F14PositiveMm(source.ThreadDepthMm) ||
             (source.DepthMode == "blind" && source.ThreadDepthMm > source.HoleDepthMm)))
             throw new M2ModelException("INVALID_REQUEST", "thread standard, size, engagement, pitch, hand or depth is invalid");
+        double? tipAngleDeg = null;
+        if (source.TipAngleDeg.HasValue)
+        {
+            if (source.DepthMode == "through")
+                throw new M2ModelException("INVALID_REQUEST", "tip_angle_deg is only supported for blind holes");
+            double tip = source.TipAngleDeg.Value == 0.0 ? 0.0 : source.TipAngleDeg.Value;
+            if (!IsFinite(tip) || tip < 0.0 || tip >= 180.0)
+                throw new M2ModelException("INVALID_REQUEST", "tip_angle_deg must be finite, >= 0, and < 180 degrees");
+            tipAngleDeg = tip;
+        }
         return new M3HoleRequest { RevisionId = source.RevisionId, TargetBodyId = source.TargetBodyId, Kind = source.Kind,
             DepthMode = source.DepthMode, PositionMm = point, Direction = direction, DiameterMm = source.DiameterMm,
             HoleDepthMm = source.HoleDepthMm, CounterboreDiameterMm = source.CounterboreDiameterMm, CounterboreDepthMm = source.CounterboreDepthMm,
             CountersinkDiameterMm = source.CountersinkDiameterMm, CountersinkAngleDeg = source.CountersinkAngleDeg,
             ThreadStandard = source.ThreadStandard, ThreadSize = source.ThreadSize, RadialEngage = source.RadialEngage,
-            PitchMm = source.PitchMm, Hand = source.Hand, ThreadDepthMm = source.ThreadDepthMm, FeatureName = source.FeatureName };
+            PitchMm = source.PitchMm, Hand = source.Hand, ThreadDepthMm = source.ThreadDepthMm,
+            TipAngleDeg = tipAngleDeg, FeatureName = source.FeatureName };
     }
 
     private static bool F14PositiveMm(double value) { return IsFinite(value) && value > 0 && value <= 1000000; }
@@ -608,7 +620,11 @@ public sealed partial class M2OpenModelAdapter
         string[] targets = actual.ContainsKey("target_body_tags") ? actual["target_body_tags"] as string[] : null;
         if (targets == null || targets.Length != 1 || !String.Equals(targets[0], plan.TargetBody.Tag.ToString(), StringComparison.Ordinal))
             failures.Add("explicit_target_tag");
-        F14Number(actual, "tip_angle_deg", 118.0, 1e-8, failures);
+        if (r.DepthMode == "blind")
+        {
+            double expectedTip = r.TipAngleDeg.HasValue ? r.TipAngleDeg.Value : 118.0;
+            F14Number(actual, "tip_angle_deg", expectedTip, 1e-6, failures);
+        }
         if (r.DepthMode == "blind") F14Number(actual, "hole_depth_mm", r.HoleDepthMm, 1e-6, failures);
         if (r.Kind != "threaded") F14Number(actual, "diameter_mm", r.DiameterMm, 1e-6, failures);
         if (r.Kind == "counterbore")

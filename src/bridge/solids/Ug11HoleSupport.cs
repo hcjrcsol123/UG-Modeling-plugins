@@ -27,28 +27,9 @@ namespace M2NxBridge
         internal Map EntryCheck;
         internal Map TargetBodyBefore;
         internal List<object> NonTargetBodiesBefore;
-        internal List<Ug11BodyMeasure> BodiesBefore;
-        internal Dictionary<string, string> BodyPrintsBefore;
-        internal Dictionary<string, Map> BodyDetailsBefore;
-        internal Map ExpressionsBefore;
-        internal Map BooleansBefore;
-        internal Map ChamfersBefore;
-        internal Map BlendsBefore;
-        internal SortedDictionary<string, Ug11TagIndependentMirrorDefinition> MirrorsBefore;
-        internal SortedDictionary<string, Ug11TagIndependentPatternDefinition> PatternsBefore;
-        internal Ug11HoleBaseline HolesBefore;
-        internal List<Map> CurveInventoryBefore;
-        internal Dictionary<string, double[]> PointsBefore;
-        internal HashSet<string> DirectionTagsBefore;
-        internal List<object> AssociationsBefore;
-        internal bool SelectorsValidBefore;
         internal Tag CreatedFeatureTag;
         internal string CreatedFeatureId;
         internal Map NativeDefinition;
-        internal Map ResultGeometry;
-        internal Map HoleCoverage;
-        internal List<Map> CurveInventoryAfter;
-        internal Map ExpressionsAfter;
         internal Map Failure;
         internal string RollbackRevision;
     }
@@ -132,6 +113,21 @@ namespace M2NxBridge
                 throw new M2ModelException("INVALID_REQUEST", "hole depth or diameter is invalid");
             }
 
+            if (request.TipAngleDeg.HasValue)
+            {
+                if (request.DepthMode == "through")
+                {
+                    throw new M2ModelException("INVALID_REQUEST",
+                        "tip_angle_deg is only supported for blind holes");
+                }
+                double tip = request.TipAngleDeg.Value;
+                if (!ReadSupport.IsFinite(tip) || tip < 0.0 || tip >= 180.0)
+                {
+                    throw new M2ModelException("INVALID_REQUEST",
+                        "hole tip_angle_deg must be finite and in [0, 180)");
+                }
+            }
+
             if (request.Kind == "counterbore" &&
                 (!PositiveMm(request.CounterboreDiameterMm) || !PositiveMm(request.CounterboreDepthMm) ||
                  request.CounterboreDiameterMm <= request.DiameterMm ||
@@ -168,6 +164,10 @@ namespace M2NxBridge
                     "thread standard, size, engagement, pitch, hand or depth is invalid");
             }
 
+            double? tipAngleDeg = request.TipAngleDeg.HasValue
+                ? (double?)ReadSupport.CleanZero(request.TipAngleDeg.Value)
+                : null;
+
             return new M3HoleRequest
             {
                 RevisionId = request.RevisionId,
@@ -178,6 +178,7 @@ namespace M2NxBridge
                 Direction = direction,
                 DiameterMm = request.DiameterMm,
                 HoleDepthMm = request.HoleDepthMm,
+                TipAngleDeg = tipAngleDeg,
                 CounterboreDiameterMm = request.CounterboreDiameterMm,
                 CounterboreDepthMm = request.CounterboreDepthMm,
                 CountersinkDiameterMm = request.CountersinkDiameterMm,
@@ -187,7 +188,8 @@ namespace M2NxBridge
                 RadialEngage = request.RadialEngage,
                 PitchMm = request.PitchMm,
                 Hand = request.Hand,
-                ThreadDepthMm = request.ThreadDepthMm
+                ThreadDepthMm = request.ThreadDepthMm,
+                FeatureName = request.FeatureName
             };
         }
 
@@ -396,7 +398,9 @@ namespace M2NxBridge
 
             if (request.DepthMode == "blind")
             {
-                RequireNumber(nativeDef, "tip_angle_deg", DefaultTipAngleDeg, VectorAndAngleTolerance, failedFields);
+                double expectedTipAngleDeg = request.TipAngleDeg.HasValue
+                    ? request.TipAngleDeg.Value : DefaultTipAngleDeg;
+                RequireNumber(nativeDef, "tip_angle_deg", expectedTipAngleDeg, VectorAndAngleTolerance, failedFields);
                 RequireNumber(nativeDef, "hole_depth_mm", request.HoleDepthMm, LinearToleranceMm, failedFields);
             }
             if (request.Kind != "threaded")

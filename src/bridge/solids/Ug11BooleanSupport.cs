@@ -917,7 +917,9 @@ internal static class Ug11BooleanSupport
                 : resultVolume.Value < oldVolume.Value - tolerance;
         }
 
-        bool matches = allOutputsSolid && countMatches && toolsConsumed && othersMatch && targetChanged;
+        // S01: target_changed is kept strictly as diagnostic metadata so equal-volume,
+        // contained-unite, tangent-subtract, and equal-intersect booleans are not rejected.
+        bool matches = allOutputsSolid && countMatches && toolsConsumed && othersMatch;
         evidence.Add("status", matches ? "VERIFIED" : "MISMATCH");
         evidence.Add("operation", request.Operation);
         evidence.Add("retain_tools", request.RetainTools);

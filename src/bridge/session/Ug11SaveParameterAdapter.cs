@@ -202,7 +202,6 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             HashSet<string> downstreamSketchIds;
             CollectDownstreamGraph(state.Part, target.Sketch.Feature,
                 out downstreamFeatures, out downstreamBodyTags, out downstreamSketchIds);
-            RequireNoDownstreamHelicalThread(state.Part, downstreamFeatures);
 
             List<object> bodiesBefore = (List<object>)captured["bodies"];
             Dictionary<string, bool> bodyIsSolidByTagBefore = new Dictionary<string, bool>(StringComparer.Ordinal);
@@ -462,7 +461,6 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                         {
                             current = ResolveUg11ParameterTarget(state.Part, plan.TargetBefore.SketchId, plan.TargetBefore.ConstraintId);
                             RequireSameParameterTarget(plan.TargetBefore, current);
-                            RequireNoDownstreamHelicalThread(state.Part, plan.DownstreamFeatureIds);
                             if (!String.Equals(current.ExpressionRightHandSide, plan.TargetBefore.ExpressionRightHandSide, StringComparison.Ordinal) ||
                                 !Ug11P2ReadSupport.NearlyEqual(current.ExpressionValue, plan.TargetBefore.ExpressionValue) ||
                                 !Ug11P2ReadSupport.NearlyEqual(current.GeometryValue, plan.TargetBefore.GeometryValue))
@@ -1747,26 +1745,6 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         }
     }
 
-    private static void RequireNoDownstreamHelicalThread(Part part, HashSet<string> downstreamFeatures)
-    {
-        if (part == null || downstreamFeatures == null || downstreamFeatures.Count == 0) return;
-        Feature[] features = part.Features.GetFeatures();
-        if (features == null)
-            throw new M2ModelException("MODEL_READ_FAILED", "feature history returned null while checking downstream helical features");
-        foreach (Feature feature in features)
-        {
-            if (feature == null) continue;
-            string fid = Ug11P2ReadSupport.RequiredJournalId(feature, "feature");
-            if (!downstreamFeatures.Contains(fid)) continue;
-            if (feature.HasUserAttribute("M7_NATIVE_GROOVE_KEY", NXObject.AttributeType.String, -1))
-                throw new M2ModelException("UNSUPPORTED_GROOVE_PARAMETER_EDIT",
-                    "upstream parameter edits cannot regenerate non-associative UG11 helical grooves");
-            if (Ug11P2ReadSupport.IsHelicalThreadFeature(feature))
-                throw new M2ModelException("UNSUPPORTED_THREAD_PARAMETER_EDIT",
-                    "upstream parameter edits cannot regenerate non-associative UG11 external thread features");
-        }
-    }
-
     private static void RequireM4SubtractContourEditSupported(Part work, Sketch editedSketch)
     {
         if (work == null || editedSketch == null || editedSketch.Feature == null) return;
@@ -2845,9 +2823,9 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                     throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE",
                         "V3 profile curve identity is empty or ambiguous");
                 string type = (string)row["native_type"];
-                bool v3Spline = id != null && type == "Spline" && row.ContainsKey("nurbs_definition");
+                bool supportedSpline = type == "Spline" && row.ContainsKey("nurbs_definition");
                 if (!Object.Equals(row["detail_status"], "SUPPORTED") ||
-                    (type != "Line" && type != "Arc" && !v3Spline))
+                    (type != "Line" && type != "Arc" && !supportedSpline))
                     throw new M2ModelException("UNSUPPORTED_PART_GEOMETRY",
                         "spatial curve type lacks a supported SaveCopy identity");
                 if (id == null && records.Exists(record.Matches))

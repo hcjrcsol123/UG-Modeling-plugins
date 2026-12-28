@@ -271,6 +271,7 @@ def _helical_groove_support() -> dict[str, Any]:
         "operation": "operation.prepare_helical_groove",
         "availability_requires": ["model_helical_adapter_available", "model_helical_write_enabled"],
         "axis_choices": ["X", "Y", "Z"],
+        "custom_axis_direction": "optional non-zero 3D world vector axis_direction (mutually exclusive with axis; normalized to unit vector)",
         "start_mm_definition": "signed axial offset from axis_origin_mm",
         "explicit_inputs": [
             "root_diameter_mm", "reference_diameter_mm", "outer_diameter_mm", "space_width_mm",
@@ -278,7 +279,8 @@ def _helical_groove_support() -> dict[str, Any]:
         "diameter_order": "0 < root_diameter_mm < reference_diameter_mm < outer_diameter_mm",
         "space_width_definition": "axial groove width at reference_diameter_mm",
         "half_width_profile": "w(r)=space_width_mm/2+(r-reference_diameter_mm/2)*tan(flank_angle_deg)",
-        "axis_direction": "positive selected axis; handedness determines angular travel sign",
+        "flank_angle_range_deg": "[0, 45); 0 produces a straight-walled rectangular groove",
+        "axis_direction": "positive selected axis or custom axis_direction; handedness determines angular travel sign",
         "maximum_length_to_lead_ratio": 50,
         "linear_dimensions_absolute_limit_mm": 1000000,
         "samples_per_turn": 96,
@@ -289,6 +291,7 @@ def _helical_groove_support() -> dict[str, Any]:
             "2*w(outer_diameter_mm/2) < lead_mm",
         ],
         "phase_range_deg": [-360, 360],
+        "compatibility": "no NX2506 M4 exclusion and no UG11 upstream parameter-edit lockout",
     }
 
 
@@ -319,6 +322,10 @@ def _hole_schema() -> dict[str, Any]:
             if depth_mode == "blind":
                 properties["hole_depth_mm"] = positive
             required = list(properties)
+            if depth_mode == "blind":
+                properties["tip_angle_deg"] = {
+                    "anyOf": [{"type": "number", "minimum": 0, "exclusiveMaximum": 180}, {"type": "null"}]
+                }
             properties["feature_name"] = dict(_FEATURE_NAME_SCHEMA)
             variants.append({"type": "object", "properties": properties,
                              "required": required, "additionalProperties": False})
@@ -1596,7 +1603,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_prepare_boolean",
         "title": "Prepare solid Boolean",
-        "description": "Prepare a native Boolean on one explicit target and 1 to 32 distinct tool solid bodies. Intersect computes the target intersected with the union of all tools. retain_tools is mandatory; unchanged or empty results and results whose preservation cannot be proven are rejected. Execute with nx_execute_plan and verify with nx_verify_part.",
+        "description": "Prepare a native Boolean on one explicit target and 1 to 32 distinct tool solid bodies. Intersect computes the target intersected with the union of all tools. retain_tools is mandatory; empty results are rejected, while equal-volume or zero-net-volume results are accepted when NX update succeeds and bodies are consistent. Execute with nx_execute_plan and verify with nx_verify_part.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1616,26 +1623,43 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_prepare_spatial_curve",
         "title": "Prepare spatial curve",
-        "description": "Prepare a native world XYZ spatial line, circular arc or full circle, independent of any sketch. Coordinates and radius are mm; angles are degrees, with signed sweep end minus start in the right-handed normal/x_axis frame. normal and x_axis must be unit and perpendicular within 1e-9. Execute using nx_execute_plan.",
+        "description": (
+            "Prepare a native world XYZ spatial line, circular arc, full circle, 3D spline, or helix, "
+            "independent of any sketch. Coordinates, radius, and pitch are mm; angles are degrees, with "
+            "signed sweep end minus start in the right-handed normal/x_axis frame. Non-zero normal is "
+            "auto-normalized and non-collinear x_axis is auto-orthogonalized via Gram-Schmidt; x_axis is "
+            "optional on circle and helix. Spline interpolates 2 to 256 3D points (optional degree 1 to 5, "
+            "clamped by point count minus one). Helix takes center_mm, normal, radius_mm, pitch_mm, turns "
+            "(0 < turns <= 200), and optional x_axis and handedness ('right' default or 'left'). "
+            "Execute using nx_execute_plan."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "operation_id": dict(_OPERATION_ID_SCHEMA), "ownership_id": dict(_HELICAL_IDENTIFIER_SCHEMA),
                 "binding_epoch": dict(_POSITIVE_INTEGER_SCHEMA), "revision_id": dict(_HELICAL_IDENTIFIER_SCHEMA),
-                "curve_type": {"type": "string", "enum": ["line", "arc", "circle"]},
+                "curve_type": {"type": "string", "enum": ["line", "arc", "circle", "spline", "helix"]},
                 "definition_mode": {"type": "string", "enum": ["center", "three_points"]},
                 "start_mm": dict(_VECTOR_3_SCHEMA), "through_mm": dict(_VECTOR_3_SCHEMA), "end_mm": dict(_VECTOR_3_SCHEMA),
-                "center_mm": dict(_VECTOR_3_SCHEMA), "normal": dict(_VECTOR_3_SCHEMA), "x_axis": dict(_VECTOR_3_SCHEMA),
+                "center_mm": dict(_VECTOR_3_SCHEMA), "normal": dict(_VECTOR_3_SCHEMA),
+                "x_axis": {"anyOf": [dict(_VECTOR_3_SCHEMA), {"type": "null"}]},
                 "radius_mm": {"type": "number", "exclusiveMinimum": 0},
                 "start_angle_deg": {"type": "number"}, "end_angle_deg": {"type": "number"},
+                "points_mm": {"type": "array", "minItems": 2, "maxItems": 256, "items": dict(_VECTOR_3_SCHEMA)},
+                "degree": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 5}, {"type": "null"}]},
+                "pitch_mm": {"type": "number", "exclusiveMinimum": 0},
+                "turns": {"type": "number", "exclusiveMinimum": 0, "maximum": 200},
+                "handedness": {"anyOf": [{"type": "string", "enum": ["right", "left"]}, {"type": "null"}]},
                 "feature_name": dict(_FEATURE_NAME_SCHEMA),
             },
             "required": ["operation_id", "ownership_id", "binding_epoch", "revision_id", "curve_type"],
             "oneOf": [
-                {"properties": {"curve_type": {"const": "line"}}, "required": ["start_mm", "end_mm"], "not": {"anyOf": [{"required": [k]} for k in ("definition_mode", "through_mm", "center_mm", "normal", "x_axis", "radius_mm", "start_angle_deg", "end_angle_deg")]}},
-                {"properties": {"curve_type": {"const": "arc"}, "definition_mode": {"const": "three_points"}}, "required": ["definition_mode", "start_mm", "through_mm", "end_mm"], "not": {"anyOf": [{"required": [k]} for k in ("center_mm", "normal", "x_axis", "radius_mm", "start_angle_deg", "end_angle_deg")]}},
-                {"properties": {"curve_type": {"const": "arc"}, "definition_mode": {"const": "center"}}, "required": ["definition_mode", "center_mm", "normal", "x_axis", "radius_mm", "start_angle_deg", "end_angle_deg"], "not": {"anyOf": [{"required": [k]} for k in ("start_mm", "through_mm", "end_mm")]}},
-                {"properties": {"curve_type": {"const": "circle"}}, "required": ["center_mm", "normal", "x_axis", "radius_mm"], "not": {"anyOf": [{"required": [k]} for k in ("definition_mode", "start_mm", "through_mm", "end_mm", "start_angle_deg", "end_angle_deg")]}},
+                {"properties": {"curve_type": {"const": "line"}}, "required": ["start_mm", "end_mm"], "not": {"anyOf": [{"required": [k]} for k in ("definition_mode", "through_mm", "center_mm", "normal", "x_axis", "radius_mm", "start_angle_deg", "end_angle_deg", "points_mm", "degree", "pitch_mm", "turns", "handedness")]}},
+                {"properties": {"curve_type": {"const": "arc"}, "definition_mode": {"const": "three_points"}}, "required": ["definition_mode", "start_mm", "through_mm", "end_mm"], "not": {"anyOf": [{"required": [k]} for k in ("center_mm", "normal", "x_axis", "radius_mm", "start_angle_deg", "end_angle_deg", "points_mm", "degree", "pitch_mm", "turns", "handedness")]}},
+                {"properties": {"curve_type": {"const": "arc"}, "definition_mode": {"const": "center"}, "x_axis": dict(_VECTOR_3_SCHEMA)}, "required": ["definition_mode", "center_mm", "normal", "x_axis", "radius_mm", "start_angle_deg", "end_angle_deg"], "not": {"anyOf": [{"required": [k]} for k in ("start_mm", "through_mm", "end_mm", "points_mm", "degree", "pitch_mm", "turns", "handedness")]}},
+                {"properties": {"curve_type": {"const": "circle"}}, "required": ["center_mm", "normal", "radius_mm"], "not": {"anyOf": [{"required": [k]} for k in ("definition_mode", "start_mm", "through_mm", "end_mm", "start_angle_deg", "end_angle_deg", "points_mm", "degree", "pitch_mm", "turns", "handedness")]}},
+                {"properties": {"curve_type": {"const": "spline"}}, "required": ["points_mm"], "not": {"anyOf": [{"required": [k]} for k in ("definition_mode", "start_mm", "through_mm", "end_mm", "center_mm", "normal", "x_axis", "radius_mm", "start_angle_deg", "end_angle_deg", "pitch_mm", "turns", "handedness")]}},
+                {"properties": {"curve_type": {"const": "helix"}}, "required": ["center_mm", "normal", "radius_mm", "pitch_mm", "turns"], "not": {"anyOf": [{"required": [k]} for k in ("definition_mode", "start_mm", "through_mm", "end_mm", "start_angle_deg", "end_angle_deg", "points_mm", "degree")]}},
             ], "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
@@ -1789,19 +1813,18 @@ TOOLS: list[dict[str, Any]] = [
             "and writes are enabled. position_mm is a world XYZ point; direction is a nonzero "
             "world vector pointing into the target body and is normalized. The position must lie "
             "inside one planar face, and direction must be normal to that face. "
-            "The 0.01 mm inward/outward entry witness can reject thin or locally complex bodies; "
-            "holes whose complete wall geometry cannot be proven are rejected. "
-            "Coverage currently requires a single analytic face per wall segment, radius at least "
-            "0.05 mm and wall segments at least 0.1 mm; split or intersected walls are rejected. "
-            "For through holes, the target must not extend past the verified exit plane along the axis. "
+            "Exit-plane overhang, split-wall, and intersecting-hole proof restrictions have been "
+            "removed; hole commits are verified via NX update and body consistency. "
             "Position coordinates are limited to +/-1000000 mm and positive linear dimensions to 1000000 mm. "
-            "Blind hole_depth_mm measures to the cylindrical bottom; through holes "
-            "exclude it. Counterbore and countersink diameters must exceed diameter_mm; their "
+            "Blind hole_depth_mm measures to the cylindrical bottom; through holes exclude it. "
+            "Blind holes also accept optional tip_angle_deg in [0, 180) degrees (0 = flat-bottom blind hole, "
+            "default 118 degrees); through holes forbid tip_angle_deg. "
+            "Counterbore and countersink diameters must exceed diameter_mm; their "
             "depth must be less than the blind hole depth. Countersink angle is included angle "
             "in degrees, strictly between 0 and 180. Threaded holes specify thread metadata, "
             "including the required radial_engage string, and "
             "thread_depth_mm, which must not exceed blind hole depth; no physical thread geometry "
-            "is created or promised. All numbers must be finite and all dimensions positive."
+            "is created or promised. All numbers must be finite and all linear dimensions positive."
         ),
         "inputSchema": _hole_schema(),
         "annotations": {"readOnlyHint": True, "destructiveHint": False,
@@ -1815,10 +1838,12 @@ TOOLS: list[dict[str, Any]] = [
             "existing target body when model_helical_adapter_available and "
             "model_helical_write_enabled are true; it does not execute the plan. The caller must provide the "
             "major diameter, minor diameter, and pitch explicitly because no drawing or model "
-            "assumptions are made. Axis is X, Y, or Z; axis_origin_mm is a world XYZ point and "
-            "start_mm is the signed axial offset from it. direction selects the positive or negative "
-            "axis, and handedness selects the helix sense. Linear inputs are limited to an absolute "
-            "value of 1,000,000 mm. length_mm / pitch_mm must not exceed 500."
+            "assumptions are made. Provide either axis ('X', 'Y', or 'Z') OR custom nonzero 3D "
+            "axis_direction (normalized to a unit vector; mutually exclusive with axis); axis_origin_mm "
+            "is a world XYZ point and start_mm is the signed axial offset from it. direction selects "
+            "the positive or negative axis, and handedness selects the helix sense. Linear inputs are "
+            "limited to an absolute value of 1,000,000 mm. length_mm / pitch_mm must not exceed 500. "
+            "NX2506 M4 exclusion and UG11 upstream parameter-edit lockout have been removed."
         ),
         "inputSchema": {
             "type": "object",
@@ -1829,6 +1854,7 @@ TOOLS: list[dict[str, Any]] = [
                 "revision_id": dict(_HELICAL_IDENTIFIER_SCHEMA),
                 "target_body_id": dict(_HELICAL_TARGET_BODY_SCHEMA),
                 "axis": dict(_AXIS_SCHEMA),
+                "axis_direction": {**_VECTOR_3_SCHEMA, "not": {"const": [0, 0, 0]}},
                 "axis_origin_mm": dict(_HELICAL_ORIGIN_3_SCHEMA),
                 "start_mm": dict(_HELICAL_COORDINATE_SCHEMA),
                 "length_mm": dict(_HELICAL_POSITIVE_MM_SCHEMA),
@@ -1841,8 +1867,12 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": [
                 "operation_id", "ownership_id", "binding_epoch", "revision_id", "target_body_id",
-                "axis", "axis_origin_mm", "start_mm", "length_mm", "handedness", "direction",
+                "axis_origin_mm", "start_mm", "length_mm", "handedness", "direction",
                 "major_diameter_mm", "minor_diameter_mm", "pitch_mm",
+            ],
+            "oneOf": [
+                {"required": ["axis"], "not": {"required": ["axis_direction"]}},
+                {"required": ["axis_direction"], "not": {"required": ["axis"]}},
             ],
             "additionalProperties": False,
         },
@@ -1857,18 +1887,20 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_helical_groove",
         "title": "Prepare helical groove",
         "description": (
-            "Prepares a subtractive helical groove whose axis advances along the positive selected "
-            "axis; axis_origin_mm is a world XYZ point and start_mm is its signed axial offset. "
-            "handedness determines the sign of angular travel. The operation requires "
-            "model_helical_adapter_available and model_helical_write_enabled to be true. The caller must provide the "
-            "root, reference, and outer diameters and the groove space width explicitly; no drawing "
-            "assumptions are made. space_width_mm is the axial groove width at the reference "
-            "diameter. The flank half-width varies linearly with radius using flank_angle_deg. "
+            "Prepares a subtractive helical groove whose axis advances along either the positive "
+            "selected axis ('X', 'Y', or 'Z') OR a custom nonzero 3D axis_direction (normalized to "
+            "a unit vector; mutually exclusive with axis); axis_origin_mm is a world XYZ point and "
+            "start_mm is its signed axial offset. handedness determines the sign of angular travel. "
+            "The operation requires model_helical_adapter_available and model_helical_write_enabled "
+            "to be true. The caller must provide the root, reference, and outer diameters and the "
+            "groove space width explicitly; no drawing assumptions are made. space_width_mm is the "
+            "axial groove width at the reference diameter. The flank half-width varies linearly with "
+            "radius using flank_angle_deg in [0, 45) degrees (0 = straight-walled rectangular groove). "
             "length_mm / lead_mm must not exceed 50. The prepared profile uses a fixed 96-point-per- "
             "turn interpolated spline and 0.001 mm distance tolerance; linear inputs are limited to "
-            "an absolute value of 1,000,000 mm. The profile must remain "
-            "positive at the root and avoid overlap between adjacent turns. This only prepares a "
-            "plan and does not execute it."
+            "an absolute value of 1,000,000 mm. The profile must remain positive at the root and avoid "
+            "overlap between adjacent turns. NX2506 M4 exclusion and UG11 upstream parameter-edit "
+            "lockout have been removed. This only prepares a plan and does not execute it."
         ),
         "inputSchema": {
             "type": "object",
@@ -1879,6 +1911,7 @@ TOOLS: list[dict[str, Any]] = [
                 "revision_id": dict(_HELICAL_IDENTIFIER_SCHEMA),
                 "target_body_id": dict(_HELICAL_TARGET_BODY_SCHEMA),
                 "axis": dict(_AXIS_SCHEMA),
+                "axis_direction": {**_VECTOR_3_SCHEMA, "not": {"const": [0, 0, 0]}},
                 "axis_origin_mm": dict(_HELICAL_ORIGIN_3_SCHEMA),
                 "start_mm": dict(_HELICAL_COORDINATE_SCHEMA),
                 "length_mm": dict(_HELICAL_POSITIVE_MM_SCHEMA),
@@ -1888,15 +1921,19 @@ TOOLS: list[dict[str, Any]] = [
                 "reference_diameter_mm": dict(_HELICAL_POSITIVE_MM_SCHEMA),
                 "outer_diameter_mm": dict(_HELICAL_POSITIVE_MM_SCHEMA),
                 "space_width_mm": dict(_HELICAL_POSITIVE_MM_SCHEMA),
-                "flank_angle_deg": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 45},
+                "flank_angle_deg": {"type": "number", "minimum": 0, "exclusiveMaximum": 45},
                 "phase_deg": {"type": "number", "minimum": -360, "maximum": 360},
                 "feature_name": dict(_FEATURE_NAME_SCHEMA),
             },
             "required": [
                 "operation_id", "ownership_id", "binding_epoch", "revision_id", "target_body_id",
-                "axis", "axis_origin_mm", "start_mm", "length_mm", "handedness", "lead_mm",
+                "axis_origin_mm", "start_mm", "length_mm", "handedness", "lead_mm",
                 "root_diameter_mm", "reference_diameter_mm", "outer_diameter_mm", "space_width_mm",
                 "flank_angle_deg", "phase_deg",
+            ],
+            "oneOf": [
+                {"required": ["axis"], "not": {"required": ["axis_direction"]}},
+                {"required": ["axis_direction"], "not": {"required": ["axis"]}},
             ],
             "additionalProperties": False,
         },
@@ -3449,7 +3486,7 @@ class McpServer:
                     "operations": ["unite", "subtract", "intersect"],
                     "intersect_semantics": "target intersected with the union of all tools",
                     "tool_count": "1 to 32 distinct solid bodies; explicit retain_tools boolean",
-                    "unchanged_or_empty_result": "rejected and rolled back",
+                    "unchanged_or_empty_result": "empty results are rejected and rolled back; equal-volume or zero-net-volume results are accepted when NX update succeeds and bodies are consistent",
                 },
                 "feature_mirror": {
                     "prepare_operation": "operation.prepare_feature_mirror",
@@ -3461,8 +3498,8 @@ class McpServer:
                     "prepare_operation": "operation.prepare_spatial_curve",
                     "adapter_available": spatial_curve_adapter_available,
                     "write_enabled": spatial_curve_write_enabled,
-                    "types": ["line", "arc", "circle"],
-                    "frame": "world XYZ; mm; arc angles in degrees; right-handed normal/x_axis frame",
+                    "types": ["line", "arc", "circle", "spline", "helix"],
+                    "frame": "world XYZ; mm; arc angles in degrees; auto-normalized normal and Gram-Schmidt auto-orthogonalized x_axis (optional on circle and helix); spline interpolates 2..256 points (optional degree 1..5); helix supports pitch_mm, turns <= 200, and optional handedness",
                 },
                 "feature_pattern": {
                     "prepare_operation": "operation.prepare_feature_pattern",
@@ -3494,8 +3531,9 @@ class McpServer:
                     "prepare_operation": "operation.prepare_hole",
                     "adapter_available": hole_adapter_available,
                     "write_enabled": hole_write_enabled,
-                    "entry_scope": "one planar face interior with an inward normal world direction; 0.01 mm containment witness",
-                    "coverage_scope": "operations must prove complete native hole wall coverage; intersections or other unproved geometry are rejected",
+                    "entry_scope": "one planar face interior with an inward normal world direction",
+                    "tip_angle_deg": "optional on blind holes in [0, 180) degrees (0 = flat-bottom, default 118)",
+                    "coverage_scope": "verified via NX update and body consistency; exit-plane overhang, split-wall, and intersecting-hole restrictions removed",
                     "thread_geometry": "thread metadata only; no physical thread geometry",
                 },
                 "sketch_corner": {
@@ -3828,13 +3866,15 @@ class McpServer:
                     "availability_requires": ["model_helical_adapter_available", "model_helical_write_enabled"],
                     "supported_profile": "external solid, single-start, 60-degree thread",
                     "axis_choices": ["X", "Y", "Z"],
+                    "custom_axis_direction": "optional non-zero 3D world vector axis_direction (mutually exclusive with axis; normalized to unit vector)",
                     "start_mm_definition": "signed axial offset from axis_origin_mm",
                     "explicit_inputs": ["major_diameter_mm", "minor_diameter_mm", "pitch_mm"],
                     "minor_diameter_requirement": "positive and less than major_diameter_mm",
                     "maximum_length_to_pitch_ratio": 500,
                     "linear_dimensions_absolute_limit_mm": 1000000,
-                    "axis_direction": "positive or negative selected axis",
+                    "axis_direction": "positive or negative selected axis (or custom axis_direction)",
                     "handedness": ["right", "left"],
+                    "compatibility": "no NX2506 M4 exclusion and no UG11 upstream parameter-edit lockout",
                 },
                 "helical_groove": _helical_groove_support(),
                 "limitations": [
@@ -4304,7 +4344,7 @@ class McpServer:
                     "operations": ["unite", "subtract", "intersect"],
                     "intersect_semantics": "target intersected with the union of all tools",
                     "tool_count": "1 to 32 distinct solid bodies; explicit retain_tools boolean",
-                    "unchanged_or_empty_result": "rejected and rolled back",
+                    "unchanged_or_empty_result": "empty results are rejected and rolled back; equal-volume or zero-net-volume results are accepted when NX update succeeds and bodies are consistent",
                     "execution": {
                         "prepare": "read-only preview; execute with nx_execute_plan",
                         "verify": "call nx_verify_part for a fresh native BooleanBuilder definition, output body geometry, retained/consumed tool and non-participating body preservation, feature history, and M4 support associations",
@@ -4372,12 +4412,13 @@ class McpServer:
                     "prepare_operation": "operation.prepare_hole",
                     "adapter_available": hole,
                     "write_enabled": hole_write_enabled,
-                    "entry_scope": "one planar face interior with an inward normal world direction; 0.01 mm containment witness",
-                    "coverage_scope": "operations must prove complete native hole wall coverage; intersections or other unproved geometry are rejected",
+                    "entry_scope": "one planar face interior with an inward normal world direction",
+                    "tip_angle_deg": "optional on blind holes in [0, 180) degrees (0 = flat-bottom, default 118)",
+                    "coverage_scope": "verified via NX update and body consistency; exit-plane overhang, split-wall, and intersecting-hole restrictions removed",
                     "thread_geometry": "thread metadata only; no physical thread geometry",
                     "execution": {
                         "prepare": "read-only preview; execute with nx_execute_plan",
-                        "verify": "call nx_verify_part for a fresh native HolePackage and symbolic thread readback, hole wall coverage, body volume effect, non-target body preservation, and feature history",
+                        "verify": "call nx_verify_part for a fresh native HolePackage and symbolic thread readback, body consistency, non-target body preservation, and feature history",
                         "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
                     },
                 }
@@ -4390,13 +4431,15 @@ class McpServer:
                     "availability_requires": ["model_helical_adapter_available", "model_helical_write_enabled"],
                     "supported_profile": "external solid, single-start, 60-degree thread",
                     "axis_choices": ["X", "Y", "Z"],
+                    "custom_axis_direction": "optional non-zero 3D world vector axis_direction (mutually exclusive with axis; normalized to unit vector)",
                     "start_mm_definition": "signed axial offset from axis_origin_mm",
                     "explicit_inputs": ["major_diameter_mm", "minor_diameter_mm", "pitch_mm"],
                     "minor_diameter_requirement": "positive and less than major_diameter_mm",
                     "maximum_length_to_pitch_ratio": 500,
                     "linear_dimensions_absolute_limit_mm": 1000000,
-                    "axis_direction": "positive or negative selected axis",
+                    "axis_direction": "positive or negative selected axis (or custom axis_direction)",
                     "handedness": ["right", "left"],
+                    "compatibility": "no NX2506 M4 exclusion and no UG11 upstream parameter-edit lockout",
                     "ug11_native_construction": "three-guide helical spline sweep and explicit target subtraction (UG11 lacks ThreadBuilder)",
                     "helical_groove_status": "nx_prepare_helical_groove is supported",
                     "execution": {
@@ -4424,8 +4467,8 @@ class McpServer:
                     "prepare_operation": "operation.prepare_spatial_curve",
                     "adapter_available": spatial_curve,
                     "write_enabled": spatial_curve_write_enabled,
-                    "types": ["line", "arc", "circle"],
-                    "frame": "world XYZ; mm; arc angles in degrees; right-handed normal/x_axis frame",
+                    "types": ["line", "arc", "circle", "spline", "helix"],
+                    "frame": "world XYZ; mm; arc angles in degrees; auto-normalized normal and Gram-Schmidt auto-orthogonalized x_axis (optional on circle and helix); spline interpolates 2..256 points (optional degree 1..5); helix supports pitch_mm, turns <= 200, and optional handedness",
                     "execution": {
                         "prepare": "read-only preview, execute with nx_execute_plan",
                         "verify": "call nx_verify_part to read back the new curve and confirm prior curves are preserved",
@@ -5498,54 +5541,152 @@ class McpServer:
         kind, mode = arguments.get("curve_type"), arguments.get("definition_mode")
         common = {"operation_id", "ownership_id", "binding_epoch", "revision_id", "curve_type"}
         if kind == "line":
-            fields = {"start_mm", "end_mm"}
+            required_fields = {"start_mm", "end_mm"}
+            optional_fields: set[str] = set()
         elif kind == "arc" and mode == "three_points":
-            fields = {"definition_mode", "start_mm", "through_mm", "end_mm"}
+            required_fields = {"definition_mode", "start_mm", "through_mm", "end_mm"}
+            optional_fields = set()
         elif kind == "arc" and mode == "center":
-            fields = {"definition_mode", "center_mm", "normal", "x_axis", "radius_mm", "start_angle_deg", "end_angle_deg"}
+            required_fields = {"definition_mode", "center_mm", "normal", "x_axis", "radius_mm", "start_angle_deg", "end_angle_deg"}
+            optional_fields = set()
         elif kind == "circle":
-            fields = {"center_mm", "normal", "x_axis", "radius_mm"}
+            required_fields = {"center_mm", "normal", "radius_mm"}
+            optional_fields = {"x_axis"}
+        elif kind == "spline":
+            required_fields = {"points_mm"}
+            optional_fields = {"degree"}
+        elif kind == "helix":
+            required_fields = {"center_mm", "normal", "radius_mm", "pitch_mm", "turns"}
+            optional_fields = {"x_axis", "handedness"}
         else:
             raise _InvalidToolArguments("unsupported spatial curve type or definition mode")
-        if set(arguments) - {"feature_name"} != common | fields:
+
+        provided = set(arguments) - {"feature_name"}
+        if not (common | required_fields) <= provided <= (common | required_fields | optional_fields):
             raise _InvalidToolArguments("spatial curve received missing, conflicting or unsupported fields")
-        request = {"operation_id": cls._validated_operation_id(arguments["operation_id"]),
-                   "ownership_id": cls._validated_bounded_nonempty_string(arguments["ownership_id"], "ownership_id", 128),
-                   "binding_epoch": cls._validated_positive_int(arguments["binding_epoch"], "binding_epoch"),
-                   "revision_id": cls._validated_bounded_nonempty_string(arguments["revision_id"], "revision_id", 128),
-                   "curve_type": kind}
-        if "definition_mode" in fields:
+
+        request: dict[str, Any] = {
+            "operation_id": cls._validated_operation_id(arguments["operation_id"]),
+            "ownership_id": cls._validated_bounded_nonempty_string(arguments["ownership_id"], "ownership_id", 128),
+            "binding_epoch": cls._validated_positive_int(arguments["binding_epoch"], "binding_epoch"),
+            "revision_id": cls._validated_bounded_nonempty_string(arguments["revision_id"], "revision_id", 128),
+            "curve_type": kind,
+        }
+        if "definition_mode" in required_fields:
             request["definition_mode"] = mode
-        for key in fields & {"start_mm", "through_mm", "end_mm", "center_mm", "normal", "x_axis"}:
-            request[key] = cls._validated_number_array(arguments[key], 3, key)
-        for key in fields & {"radius_mm", "start_angle_deg", "end_angle_deg"}:
-            request[key] = cls._validated_finite_number(arguments[key], key)
-        for key in fields & {"start_mm", "through_mm", "end_mm", "center_mm"}:
-            if any(abs(v) > 1e9 for v in request[key]):
+
+        for key in required_fields & {"start_mm", "through_mm", "end_mm", "center_mm"}:
+            coord = cls._validated_number_array(arguments[key], 3, key)
+            if any(abs(v) > 1e9 for v in coord):
                 raise _InvalidToolArguments("coordinates must be within +/-1e9 mm")
-        if "radius_mm" in fields:
-            if not 1e-6 < request["radius_mm"] <= 1e9:
+            request[key] = coord
+
+        if "normal" in required_fields:
+            n_raw = cls._validated_number_array(arguments["normal"], 3, "normal")
+            n_max = max(abs(v) for v in n_raw)
+            if n_max == 0.0:
+                raise _InvalidToolArguments("normal must be a nonzero vector with norm > 1e-9")
+            n_scaled = [v / n_max for v in n_raw]
+            n_scaled_norm = math.sqrt(sum(v * v for v in n_scaled))
+            n_norm = n_max * n_scaled_norm
+            if math.isnan(n_norm) or not n_norm > 1e-9:
+                raise _InvalidToolArguments("normal must be a nonzero vector with norm > 1e-9")
+            normal = n_raw if math.isfinite(n_norm) and abs(n_norm - 1.0) <= 1e-12 else [v / n_scaled_norm for v in n_scaled]
+            request["normal"] = normal
+
+            x_present = "x_axis" in arguments and arguments["x_axis"] is not None
+            if "x_axis" in required_fields or x_present:
+                x_raw = cls._validated_number_array(arguments["x_axis"], 3, "x_axis")
+                x_max = max(abs(v) for v in x_raw)
+                if x_max == 0.0:
+                    raise _InvalidToolArguments("x_axis must be a nonzero vector with norm > 1e-9")
+                x_scaled = [v / x_max for v in x_raw]
+                x_scaled_norm = math.sqrt(sum(v * v for v in x_scaled))
+                x_norm = x_max * x_scaled_norm
+                if math.isnan(x_norm) or not x_norm > 1e-9:
+                    raise _InvalidToolArguments("x_axis must be a nonzero vector with norm > 1e-9")
+                n_dot_n = sum(v * v for v in normal)
+                scaled_dot = sum(a * b for a, b in zip(x_scaled, normal))
+                coeff = scaled_dot / n_dot_n
+                xp = [a - coeff * b for a, b in zip(x_scaled, normal)]
+                xp_norm = math.sqrt(sum(v * v for v in xp))
+                if math.isnan(xp_norm) or not xp_norm > 1e-9 * x_scaled_norm:
+                    raise _InvalidToolArguments("x_axis must not be collinear with normal")
+                raw_dot = x_max * scaled_dot
+                if math.isfinite(x_norm) and math.isfinite(raw_dot) and abs(x_norm - 1.0) <= 1e-12 and abs(raw_dot) <= 1e-12:
+                    request["x_axis"] = x_raw
+                else:
+                    re_coeff = sum(a * b for a, b in zip(xp, normal)) / n_dot_n
+                    xp = [a - re_coeff * b for a, b in zip(xp, normal)]
+                    xp_norm = math.sqrt(sum(v * v for v in xp))
+                    if math.isnan(xp_norm) or not xp_norm > 1e-9 * x_scaled_norm:
+                        raise _InvalidToolArguments("x_axis must not be collinear with normal")
+                    request["x_axis"] = [v / xp_norm for v in xp]
+
+        if "radius_mm" in required_fields:
+            radius = cls._validated_finite_number(arguments["radius_mm"], "radius_mm")
+            if not 1e-6 < radius <= 1e9:
                 raise _InvalidToolArguments("radius_mm must be greater than 1e-6 and at most 1e9 mm")
-            for key in ("normal", "x_axis"):
-                if abs(math.hypot(*request[key]) - 1) > 1e-9:
-                    raise _InvalidToolArguments(f"{key} must be unit within 1e-9")
-            if abs(sum(a*b for a,b in zip(request["normal"], request["x_axis"]))) > 1e-9:
-                raise _InvalidToolArguments("normal and x_axis must be perpendicular within 1e-9")
-        if "start_angle_deg" in fields:
-            start, end = request["start_angle_deg"], request["end_angle_deg"]
-            if abs(start) > 1e9 or abs(end) > 1e9 or not 1e-7 < abs(end-start) < 360:
+            request["radius_mm"] = radius
+
+        if "start_angle_deg" in required_fields:
+            start = cls._validated_finite_number(arguments["start_angle_deg"], "start_angle_deg")
+            end = cls._validated_finite_number(arguments["end_angle_deg"], "end_angle_deg")
+            if abs(start) > 1e9 or abs(end) > 1e9 or not 1e-7 < abs(end - start) < 360:
                 raise _InvalidToolArguments("angles must be within +/-1e9 degrees and sweep magnitude greater than 1e-7 and less than 360 degrees")
-        if "start_mm" in fields:
+            request["start_angle_deg"] = start
+            request["end_angle_deg"] = end
+
+        if "start_mm" in required_fields:
             p, q = request["start_mm"], request["end_mm"]
             if math.dist(p, q) <= 1e-6:
                 raise _InvalidToolArguments("curve endpoints must be more than 1e-6 mm apart")
-            if "through_mm" in fields:
+            if "through_mm" in required_fields:
                 m = request["through_mm"]
-                a = [m[i]-p[i] for i in range(3)]
-                b = [q[i]-p[i] for i in range(3)]
-                cross = [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]]
+                a = [m[i] - p[i] for i in range(3)]
+                b = [q[i] - p[i] for i in range(3)]
+                cross = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
                 if math.dist(m, p) <= 1e-6 or math.dist(m, q) <= 1e-6 or math.hypot(*cross) <= 1e-8 * math.hypot(*a) * math.hypot(*b):
                     raise _InvalidToolArguments("three points must be distinct and not nearly collinear")
+
+        if kind == "spline":
+            raw_points = arguments["points_mm"]
+            if not isinstance(raw_points, list) or not 2 <= len(raw_points) <= 256:
+                raise _InvalidToolArguments("points_mm must contain between 2 and 256 3D points")
+            points: list[list[int | float]] = []
+            for idx, pt in enumerate(raw_points):
+                coord = cls._validated_number_array(pt, 3, f"points_mm[{idx}]")
+                if any(abs(v) > 1e9 for v in coord):
+                    raise _InvalidToolArguments("coordinates must be within +/-1e9 mm")
+                if points and math.dist(points[-1], coord) <= 1e-6:
+                    raise _InvalidToolArguments("consecutive spline points must be more than 1e-6 mm apart")
+                points.append(coord)
+            request["points_mm"] = points
+            if "degree" in arguments and arguments["degree"] is not None:
+                deg = arguments["degree"]
+                max_deg = min(5, len(points) - 1)
+                if isinstance(deg, bool) or not isinstance(deg, int) or not 1 <= deg <= max_deg:
+                    raise _InvalidToolArguments(f"degree must be an integer in [1, {max_deg}]")
+                request["degree"] = deg
+
+        if kind == "helix":
+            pitch = cls._validated_finite_number(arguments["pitch_mm"], "pitch_mm")
+            if not 1e-6 < pitch <= 1e9:
+                raise _InvalidToolArguments("pitch_mm must be greater than 1e-6 and at most 1e9 mm")
+            turns = cls._validated_finite_number(arguments["turns"], "turns")
+            if not 0 < turns <= 200:
+                raise _InvalidToolArguments("turns must be greater than 0 and at most 200")
+            total_height = pitch * turns
+            if not math.isfinite(total_height) or total_height > 1e9:
+                raise _InvalidToolArguments("pitch_mm * turns must not exceed 1e9 mm")
+            request["pitch_mm"] = pitch
+            request["turns"] = turns
+            if "handedness" in arguments and arguments["handedness"] is not None:
+                handedness = arguments["handedness"]
+                if not isinstance(handedness, str) or handedness not in {"right", "left"}:
+                    raise _InvalidToolArguments("handedness must be right or left")
+                request["handedness"] = handedness
+
         if feature_name is not None:
             request["feature_name"] = feature_name
         return request
@@ -5786,7 +5927,8 @@ class McpServer:
         if not isinstance(depth_mode, str) or depth_mode not in {"blind", "through"}:
             raise _InvalidToolArguments("depth_mode must be blind or through")
         expected = common | fields[kind] | ({"hole_depth_mm"} if depth_mode == "blind" else set())
-        if set(arguments) - {"feature_name"} != expected:
+        optional = {"feature_name"} | ({"tip_angle_deg"} if depth_mode == "blind" else set())
+        if set(arguments) - optional != expected:
             raise _InvalidToolArguments("nx_prepare_hole received missing or unsupported fields for kind and depth_mode")
 
         vector = cls._validated_number_array(arguments["direction"], 3, "direction")
@@ -5811,6 +5953,11 @@ class McpServer:
             request[field] = (cls._validated_positive_number(arguments[field], field)
                               if field == "countersink_angle_deg"
                               else cls._validated_bounded_positive_mm(arguments[field], field))
+        if depth_mode == "blind" and "tip_angle_deg" in arguments and arguments["tip_angle_deg"] is not None:
+            tip_angle = cls._validated_finite_number(arguments["tip_angle_deg"], "tip_angle_deg")
+            if not 0 <= tip_angle < 180:
+                raise _InvalidToolArguments("tip_angle_deg must be in [0, 180)")
+            request["tip_angle_deg"] = tip_angle
         if kind == "threaded":
             for field in ("thread_standard", "thread_size", "radial_engage"):
                 request[field] = cls._validated_bounded_nonempty_string(arguments[field], field, 128)
@@ -5844,19 +5991,39 @@ class McpServer:
     @classmethod
     def _validate_prepare_thread(cls, arguments: dict[str, Any]) -> dict[str, Any]:
         feature_name = _optional_feature_name(arguments)
-        expected = {
+        base = {
             "operation_id", "ownership_id", "binding_epoch", "revision_id", "target_body_id",
-            "axis", "axis_origin_mm", "start_mm", "length_mm", "handedness", "direction",
+            "axis_origin_mm", "start_mm", "length_mm", "handedness", "direction",
             "major_diameter_mm", "minor_diameter_mm", "pitch_mm",
         }
-        if set(arguments) - {"feature_name"} != expected:
+        keys = set(arguments) - {"feature_name"}
+        has_axis = "axis" in keys
+        has_axis_dir = "axis_direction" in keys
+        if has_axis == has_axis_dir:
+            raise _InvalidToolArguments("nx_prepare_thread requires exactly one of axis or axis_direction")
+        expected = base | ({"axis"} if has_axis else {"axis_direction"})
+        if keys != expected:
             raise _InvalidToolArguments("nx_prepare_thread requires exactly its documented fields")
 
-        axis = arguments["axis"]
+        if has_axis:
+            axis = arguments["axis"]
+            if not isinstance(axis, str) or axis not in {"X", "Y", "Z"}:
+                raise _InvalidToolArguments("axis must be X, Y, or Z")
+            axis_direction = None
+        else:
+            axis = None
+            vector = cls._validated_number_array(arguments["axis_direction"], 3, "axis_direction")
+            scale = max(abs(value) for value in vector)
+            if scale == 0:
+                raise _InvalidToolArguments("axis_direction must be nonzero")
+            scaled = [value / scale for value in vector]
+            length_vec = math.sqrt(sum(value * value for value in scaled))
+            if not math.isfinite(length_vec) or length_vec <= 0:
+                raise _InvalidToolArguments("axis_direction must be a finite nonzero world vector")
+            axis_direction = [0.0 if v == 0.0 else v for v in (value / length_vec for value in scaled)]
+
         handedness = arguments["handedness"]
         direction = arguments["direction"]
-        if not isinstance(axis, str) or axis not in {"X", "Y", "Z"}:
-            raise _InvalidToolArguments("axis must be X, Y, or Z")
         if not isinstance(handedness, str) or handedness not in {"right", "left"}:
             raise _InvalidToolArguments("handedness must be right or left")
         if not isinstance(direction, str) or direction not in {"positive", "negative"}:
@@ -5871,13 +6038,12 @@ class McpServer:
         if length > 500 * pitch:
             raise _InvalidToolArguments("length_mm / pitch_mm must not exceed 500")
 
-        request = {
+        request: dict[str, Any] = {
             "operation_id": cls._validated_operation_id(arguments["operation_id"]),
             "ownership_id": cls._validated_bounded_nonempty_string(arguments["ownership_id"], "ownership_id", 128),
             "binding_epoch": cls._validated_positive_int(arguments["binding_epoch"], "binding_epoch"),
             "revision_id": cls._validated_bounded_nonempty_string(arguments["revision_id"], "revision_id", 128),
             "target_body_id": cls._validated_bounded_nonempty_string(arguments["target_body_id"], "target_body_id", 4096),
-            "axis": axis,
             "axis_origin_mm": cls._validated_bounded_number_array(arguments["axis_origin_mm"], 3, "axis_origin_mm"),
             "start_mm": cls._validated_bounded_finite_mm(arguments["start_mm"], "start_mm"),
             "length_mm": length,
@@ -5887,6 +6053,10 @@ class McpServer:
             "minor_diameter_mm": minor_diameter,
             "pitch_mm": pitch,
         }
+        if axis is not None:
+            request["axis"] = axis
+        else:
+            request["axis_direction"] = axis_direction
         if feature_name is not None:
             request["feature_name"] = feature_name
         return request
@@ -5894,19 +6064,39 @@ class McpServer:
     @classmethod
     def _validate_prepare_helical_groove(cls, arguments: dict[str, Any]) -> dict[str, Any]:
         feature_name = _optional_feature_name(arguments)
-        expected = {
+        base = {
             "operation_id", "ownership_id", "binding_epoch", "revision_id", "target_body_id",
-            "axis", "axis_origin_mm", "start_mm", "length_mm", "handedness", "lead_mm",
+            "axis_origin_mm", "start_mm", "length_mm", "handedness", "lead_mm",
             "root_diameter_mm", "reference_diameter_mm", "outer_diameter_mm", "space_width_mm",
             "flank_angle_deg", "phase_deg",
         }
-        if set(arguments) - {"feature_name"} != expected:
+        keys = set(arguments) - {"feature_name"}
+        has_axis = "axis" in keys
+        has_axis_dir = "axis_direction" in keys
+        if has_axis == has_axis_dir:
+            raise _InvalidToolArguments("nx_prepare_helical_groove requires exactly one of axis or axis_direction")
+        expected = base | ({"axis"} if has_axis else {"axis_direction"})
+        if keys != expected:
             raise _InvalidToolArguments("nx_prepare_helical_groove requires exactly its documented fields")
 
-        axis = arguments["axis"]
+        if has_axis:
+            axis = arguments["axis"]
+            if not isinstance(axis, str) or axis not in {"X", "Y", "Z"}:
+                raise _InvalidToolArguments("axis must be X, Y, or Z")
+            axis_direction = None
+        else:
+            axis = None
+            vector = cls._validated_number_array(arguments["axis_direction"], 3, "axis_direction")
+            scale = max(abs(value) for value in vector)
+            if scale == 0:
+                raise _InvalidToolArguments("axis_direction must be nonzero")
+            scaled = [value / scale for value in vector]
+            length_vec = math.sqrt(sum(value * value for value in scaled))
+            if not math.isfinite(length_vec) or length_vec <= 0:
+                raise _InvalidToolArguments("axis_direction must be a finite nonzero world vector")
+            axis_direction = [0.0 if v == 0.0 else v for v in (value / length_vec for value in scaled)]
+
         handedness = arguments["handedness"]
-        if not isinstance(axis, str) or axis not in {"X", "Y", "Z"}:
-            raise _InvalidToolArguments("axis must be X, Y, or Z")
         if not isinstance(handedness, str) or handedness not in {"right", "left"}:
             raise _InvalidToolArguments("handedness must be right or left")
 
@@ -5924,9 +6114,9 @@ class McpServer:
                 "diameters must satisfy root_diameter_mm < reference_diameter_mm < outer_diameter_mm"
             )
         space_width = cls._validated_bounded_positive_mm(arguments["space_width_mm"], "space_width_mm")
-        flank_angle = cls._validated_positive_number(arguments["flank_angle_deg"], "flank_angle_deg")
-        if flank_angle >= 45:
-            raise _InvalidToolArguments("flank_angle_deg must be less than 45 degrees")
+        flank_angle = cls._validated_finite_number(arguments["flank_angle_deg"], "flank_angle_deg")
+        if not 0 <= flank_angle < 45:
+            raise _InvalidToolArguments("flank_angle_deg must be in [0, 45) degrees")
         phase = cls._validated_finite_number(arguments["phase_deg"], "phase_deg")
         if not -360 <= phase <= 360:
             raise _InvalidToolArguments("phase_deg must be between -360 and 360 degrees")
@@ -5940,13 +6130,12 @@ class McpServer:
         if not math.isfinite(outer_half_width) or 2 * outer_half_width >= lead:
             raise _InvalidToolArguments("groove width at outer_diameter_mm must be less than lead_mm")
 
-        request = {
+        request: dict[str, Any] = {
             "operation_id": cls._validated_operation_id(arguments["operation_id"]),
             "ownership_id": cls._validated_bounded_nonempty_string(arguments["ownership_id"], "ownership_id", 128),
             "binding_epoch": cls._validated_positive_int(arguments["binding_epoch"], "binding_epoch"),
             "revision_id": cls._validated_bounded_nonempty_string(arguments["revision_id"], "revision_id", 128),
             "target_body_id": cls._validated_bounded_nonempty_string(arguments["target_body_id"], "target_body_id", 4096),
-            "axis": axis,
             "axis_origin_mm": cls._validated_bounded_number_array(arguments["axis_origin_mm"], 3, "axis_origin_mm"),
             "start_mm": cls._validated_bounded_finite_mm(arguments["start_mm"], "start_mm"),
             "length_mm": length,
@@ -5959,6 +6148,10 @@ class McpServer:
             "flank_angle_deg": flank_angle,
             "phase_deg": phase,
         }
+        if axis is not None:
+            request["axis"] = axis
+        else:
+            request["axis_direction"] = axis_direction
         if feature_name is not None:
             request["feature_name"] = feature_name
         return request

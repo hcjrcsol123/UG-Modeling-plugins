@@ -92,6 +92,24 @@ public sealed partial class M2OpenModelAdapter : IM3SpatialCurveOperationAdapter
                 { "normal", F20Copy(geometry.Normal) }, { "x_axis", F20Copy(geometry.X) },
                 { "radius_mm", geometry.Radius }, { "signed_sweep_rad", geometry.SweepRadians }
             };
+            if (geometry.Type == "spline")
+            {
+                view["degree"] = geometry.Degree;
+                view["point_count"] = geometry.Points == null ? 0 : geometry.Points.Length;
+                view["points_mm"] = F20CopyPoints(geometry.Points);
+            }
+            else if (geometry.Type == "helix")
+            {
+                view["center_mm"] = F20Copy(geometry.Center);
+                view["normal"] = F20Copy(geometry.Normal);
+                view["x_axis"] = F20Copy(geometry.X);
+                view["radius_mm"] = geometry.Radius;
+                view["pitch_mm"] = geometry.Pitch;
+                view["turns"] = geometry.Turns;
+                view["handedness"] = geometry.Handedness;
+                view["expected_length_mm"] = geometry.ExpectedLength;
+                view["point_count"] = geometry.Points == null ? 0 : geometry.Points.Length;
+            }
             return new M3PlanSnapshot { Kind = plan.Kind, RevisionId = plan.RevisionId, PublicView = view, AdapterState = plan };
         });
     }
@@ -168,7 +186,7 @@ public sealed partial class M2OpenModelAdapter : IM3SpatialCurveOperationAdapter
                 Curve created;
                 if (g.Type == "line")
                     created = part.Curves.CreateLine(F20Point(g.Start), F20Point(g.End));
-                else
+                else if (g.Type == "arc" || g.Type == "circle")
                 {
                     double sign = g.SweepRadians < 0 ? -1 : 1;
                     Vector3d y = new Vector3d(sign * g.Y[0], sign * g.Y[1], sign * g.Y[2]);
@@ -177,6 +195,31 @@ public sealed partial class M2OpenModelAdapter : IM3SpatialCurveOperationAdapter
                     while (start >= 2 * Math.PI) start -= 2 * Math.PI;
                     created = part.Curves.CreateArc(F20Point(g.Center), F20Vector(g.X), y,
                         g.Radius, start, start + Math.Abs(g.SweepRadians));
+                }
+                else if (g.Type == "spline" || g.Type == "helix")
+                {
+                    if (g.Points == null || g.Points.Length < 2 ||
+                        (g.Parameters != null && g.Parameters.Length != g.Points.Length))
+                        throw new M2ModelException("INVALID_REQUEST", "Spatial spline/helix points or parameters are invalid.");
+                    UFCurve.PtSlopeCrvatr[] pts = new UFCurve.PtSlopeCrvatr[g.Points.Length];
+                    for (int i = 0; i < g.Points.Length; i++)
+                    {
+                        pts[i] = new UFCurve.PtSlopeCrvatr {
+                            point = (double[])g.Points[i].Clone(),
+                            slope_type = -1,
+                            slope = new double[3],
+                            crvatr_type = -1,
+                            crvatr = new double[3]
+                        };
+                    }
+                    Tag splineTag;
+                    UFSession.GetUFSession().Curve.CreateSplineThruPts(
+                        g.Degree, 0, pts.Length, pts, g.Parameters, 1, out splineTag);
+                    created = NXOpen.Utilities.NXObjectManager.Get(splineTag) as Curve;
+                }
+                else
+                {
+                    throw new M2ModelException("INVALID_REQUEST", "Unsupported spatial curve type: " + g.Type);
                 }
                 if (created == null) throw new M2ModelException("F20_CREATE_FAILED", "NX returned no curve.");
                 NxFeatureNameHelper.Apply(created, plan.SpatialCurve.FeatureName);
@@ -213,6 +256,7 @@ public sealed partial class M2OpenModelAdapter : IM3SpatialCurveOperationAdapter
 
         if (outcome.State == "APPLIED")
         {
+            SimpleFeatureVerification.RefreshViews(part);
             plan.Applied = true;
             plan.ExecutionResult = outcome;
             return outcome;
@@ -246,6 +290,13 @@ public sealed partial class M2OpenModelAdapter : IM3SpatialCurveOperationAdapter
 
     private static Point3d F20Point(double[] p){return new Point3d(p[0],p[1],p[2]);}
     private static double[] F20Copy(double[] p){return p==null?null:(double[])p.Clone();}
+    private static double[][] F20CopyPoints(double[][] points)
+    {
+        if (points == null) return null;
+        double[][] copy = new double[points.Length][];
+        for (int i = 0; i < points.Length; i++) copy[i] = F20Copy(points[i]);
+        return copy;
+    }
     private static Vector3d F20Vector(double[] p){return new Vector3d(p[0],p[1],p[2]);}
     private static double F20Distance(Point3d p,double[] q){double x=p.X-q[0],y=p.Y-q[1],z=p.Z-q[2];return Math.Sqrt(x*x+y*y+z*z);}
     private static double F20VectorDistance(Vector3d p,double[] q){double x=p.X-q[0],y=p.Y-q[1],z=p.Z-q[2];return Math.Sqrt(x*x+y*y+z*z);}
@@ -253,13 +304,13 @@ public sealed partial class M2OpenModelAdapter : IM3SpatialCurveOperationAdapter
     {
         bool ok=false; evidence=new Dictionary<string,object>{{"curve_id",curve==null?null:curve.JournalIdentifier},{"native_curve_type",curve==null?null:curve.GetType().Name}};
         if(curve!=null)evidence["native_length_mm"]=curve.GetLength();
-        Line line=curve as Line;Arc arc=curve as Arc;
+        Line line=curve as Line;Arc arc=curve as Arc;Spline spline=curve as Spline;
         if(expected.Type=="line" && line!=null)
         {
             ok=F20Distance(line.StartPoint,expected.Start)<=1e-6 && F20Distance(line.EndPoint,expected.End)<=1e-6;
             evidence["start_mm"]=Read.PointList(line.StartPoint);evidence["end_mm"]=Read.PointList(line.EndPoint);
         }
-        else if(expected.Type!="line" && arc!=null)
+        else if((expected.Type=="arc" || expected.Type=="circle") && arc!=null)
         {
             Point3d center;Vector3d x,y;arc.GetOrientation(out center,out x,out y);
             Vector3d normal=Read.Cross(x,y); double sign=expected.SweepRadians<0?-1:1;
@@ -286,6 +337,94 @@ public sealed partial class M2OpenModelAdapter : IM3SpatialCurveOperationAdapter
             evidence["native_sweep_rad"]=sweep;evidence["requested_signed_sweep_rad"]=expected.SweepRadians;
             evidence["native_direction_mapping"]=sign<0?"reversed_native_normal_for_negative_sweep":"same_normal";
             evidence["curve_type"]=expected.Type;
+        }
+        else if((expected.Type=="spline" || expected.Type=="helix") && spline!=null)
+        {
+            evidence["curve_type"] = expected.Type;
+            try
+            {
+                int deg, periodic, count;
+                UFCurve.PtSlopeCrvatr[] pts;
+                double[] parameters;
+                UFSession uf = UFSession.GetUFSession();
+                uf.Curve.AskSplineThruPts(spline.Tag, out deg, out periodic, out count, out pts, out parameters);
+                evidence["degree"] = deg;
+                evidence["point_count"] = count;
+                bool metaOk = periodic == 0 && deg == expected.Degree &&
+                    expected.Points != null && expected.Points.Length >= 2 &&
+                    count == expected.Points.Length && pts != null && pts.Length == count &&
+                    parameters != null && parameters.Length == count;
+                ok = metaOk;
+                if (metaOk)
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        if (pts[i].point == null || pts[i].point.Length < 3 ||
+                            !(F20Distance(new Point3d(pts[i].point[0], pts[i].point[1], pts[i].point[2]), expected.Points[i]) <= 1e-6))
+                        {
+                            ok = false;
+                        }
+                    }
+                }
+                if (parameters != null && parameters.Length == count && count >= 2)
+                {
+                    double[] startEval = new double[3];
+                    double[] endEval = new double[3];
+                    uf.Curve.EvaluateCurve(spline.Tag, parameters[0], 0, startEval);
+                    uf.Curve.EvaluateCurve(spline.Tag, parameters[count - 1], 0, endEval);
+                    Point3d startPt = new Point3d(startEval[0], startEval[1], startEval[2]);
+                    Point3d endPt = new Point3d(endEval[0], endEval[1], endEval[2]);
+                    if (expected.Start == null || !(F20Distance(startPt, expected.Start) <= 1e-6) ||
+                        expected.End == null || !(F20Distance(endPt, expected.End) <= 1e-6))
+                    {
+                        ok = false;
+                    }
+                    evidence["start_mm"] = Read.PointList(startPt);
+                    evidence["end_mm"] = Read.PointList(endPt);
+                }
+                else
+                {
+                    ok = false;
+                }
+                if (expected.Type == "helix")
+                {
+                    double tol = Math.Max(1e-2, 1e-3 * expected.Radius);
+                    double[] sampleUs = new double[] { 0.25, 0.5, 0.75 };
+                    double maxSampleError = 0.0;
+                    bool helixSamplesOk = parameters != null && parameters.Length == count && count >= 2;
+                    if (helixSamplesOk)
+                    {
+                        double t0 = parameters[0];
+                        double t1 = parameters[count - 1];
+                        for (int i = 0; i < sampleUs.Length; i++)
+                        {
+                            double u = sampleUs[i];
+                            double[] eval = new double[3];
+                            uf.Curve.EvaluateCurve(spline.Tag, t0 + (t1 - t0) * u, 0, eval);
+                            double[] expectedPt = expected.HelixPoint(u);
+                            double err = F20Distance(new Point3d(eval[0], eval[1], eval[2]), expectedPt);
+                            if (err > maxSampleError) maxSampleError = err;
+                            if (!(err <= tol)) helixSamplesOk = false;
+                        }
+                    }
+                    if (!helixSamplesOk) ok = false;
+                    evidence["pitch_mm"] = expected.Pitch;
+                    evidence["turns"] = expected.Turns;
+                    evidence["handedness"] = expected.Handedness;
+                    evidence["radius_mm"] = expected.Radius;
+                    evidence["center_mm"] = expected.Center == null ? null : Read.PointList(F20Point(expected.Center));
+                    evidence["normal"] = expected.Normal == null ? null : Read.VectorList(expected.Normal[0], expected.Normal[1], expected.Normal[2]);
+                    evidence["x_axis"] = expected.X == null ? null : Read.VectorList(expected.X[0], expected.X[1], expected.X[2]);
+                    evidence["expected_length_mm"] = expected.ExpectedLength;
+                    evidence["helix_sample_max_error_mm"] = maxSampleError;
+                    evidence["helix_sample_tolerance_mm"] = tol;
+                }
+            }
+            catch (NXException ex)
+            {
+                ok = false;
+                evidence["read_error"] = ex.Message;
+            }
         }
         evidence["status"]=ok?"VERIFIED":"MISMATCH";return ok;
     }

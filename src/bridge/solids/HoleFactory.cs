@@ -37,6 +37,15 @@ public static class V2HoleFactory
         if (!threaded && request.Kind != "simple" && request.Kind != "counterbore" && request.Kind != "countersink") throw new ArgumentException("Unsupported hole kind.");
         if (request.DepthMode != "blind" && request.DepthMode != "through") throw new ArgumentException("Unsupported hole depth mode.");
         if (request.DepthMode == "blind") Positive(request.HoleDepthMm, "hole depth");
+        if (request.TipAngleDeg.HasValue)
+        {
+            if (request.DepthMode != "blind") throw new ArgumentException("Tip angle applies only to blind holes.");
+            if (Double.IsNaN(request.TipAngleDeg.Value) || Double.IsInfinity(request.TipAngleDeg.Value) || request.TipAngleDeg.Value < 0.0 || request.TipAngleDeg.Value >= 180.0)
+                throw new ArgumentException("Tip angle must be finite, >= 0, and < 180 degrees.");
+        }
+        double tipAngleDeg = request.TipAngleDeg.HasValue
+            ? (request.TipAngleDeg.Value == 0.0 ? 0.0 : request.TipAngleDeg.Value)
+            : 118.0;
         if (threaded)
         {
             if (String.IsNullOrWhiteSpace(request.ThreadStandard) || String.IsNullOrWhiteSpace(request.ThreadSize) || String.IsNullOrWhiteSpace(request.RadialEngage)) throw new ArgumentException("Thread standard, size, and radial engagement are required.");
@@ -80,7 +89,9 @@ public static class V2HoleFactory
                 if (millimeter == null) throw new InvalidOperationException("NX millimetre unit is unavailable.");
                 builder.ThreadDepth.SetNumberValueWithUnits(request.ThreadDepthMm, millimeter);
                 if (request.DepthMode == "blind") builder.ThreadedHoleDepth.SetNumberValueWithUnits(request.HoleDepthMm, millimeter);
-                builder.ThreadedTipAngle.RightHandSide = "118";
+                builder.ThreadedTipAngle.RightHandSide = request.DepthMode == "blind"
+                    ? Number(tipAngleDeg)
+                    : "118";
                 builder.ThreadedStartChamferEnabled = false;
                 builder.ThreadedEndChamferEnabled = false;
                 builder.ThreadedReliefEnabled = false;
@@ -95,7 +106,9 @@ public static class V2HoleFactory
                 Expression depth = request.Kind == "simple" ? builder.GeneralSimpleHoleDepth : request.Kind == "counterbore" ? builder.GeneralCounterboreHoleDepth : builder.GeneralCountersinkHoleDepth;
                 dia.RightHandSide = Number(request.DiameterMm);
                 if (request.DepthMode == "blind") depth.RightHandSide = Number(request.HoleDepthMm);
-                builder.GeneralTipAngle.RightHandSide = "118";
+                builder.GeneralTipAngle.RightHandSide = request.DepthMode == "blind"
+                    ? Number(tipAngleDeg)
+                    : "118";
                 if (request.Kind == "counterbore") { builder.GeneralCounterboreDiameter.RightHandSide = Number(request.CounterboreDiameterMm); builder.GeneralCounterboreDepth.RightHandSide = Number(request.CounterboreDepthMm); }
                 if (request.Kind == "countersink") { builder.GeneralCountersinkDiameter.RightHandSide = Number(request.CountersinkDiameterMm); builder.GeneralCountersinkAngle.RightHandSide = Number(request.CountersinkAngleDeg); }
             }
@@ -390,7 +403,7 @@ public static class V2HoleFactory
             count++;
             if (candidate.Tag.Equals(selected.Tag)) { chosenPoint=point; chosenAxis=dir; chosenBox=box; chosenRadius=radius; }
         }
-        if (count != 1 || chosenPoint == null) throw new InvalidOperationException("Thread cylinder is not the unique coaxial tap-diameter face.");
+        if (chosenPoint == null) throw new InvalidOperationException("Thread cylinder is not a coaxial tap-diameter face of the internal hole.");
         double chosenLength = Math.Sqrt(chosenAxis[0]*chosenAxis[0]+chosenAxis[1]*chosenAxis[1]+chosenAxis[2]*chosenAxis[2]);
         double sign = chosenAxis[0]*axis[0] + chosenAxis[1]*axis[1] + chosenAxis[2]*axis[2] < 0 ? -1.0 : 1.0;
         for (int i=0;i<3;i++) chosenAxis[i] = sign*chosenAxis[i]/chosenLength;

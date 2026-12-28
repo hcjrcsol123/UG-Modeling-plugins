@@ -15,6 +15,7 @@ namespace NxSketchMcp.M2
         public string TargetBodyId;
         public string Axis;
         public double[] AxisOriginMm;
+        public double[] AxisDirection;
         public double StartMm;
         public double LengthMm;
         public string Handedness;
@@ -31,6 +32,7 @@ namespace NxSketchMcp.M2
         public string TargetBodyId;
         public string Axis;
         public double[] AxisOriginMm;
+        public double[] AxisDirection;
         public double StartMm;
         public double LengthMm;
         public string Handedness;
@@ -143,6 +145,10 @@ namespace NxSketchMcp.M2
         public string RevisionId, CurveType, DefinitionMode;
         public double[] StartMm, ThroughMm, EndMm, CenterMm, Normal, XAxis;
         public double RadiusMm, StartAngleDeg, EndAngleDeg;
+        public double[][] PointsMm;
+        public int Degree;
+        public double PitchMm, Turns;
+        public string Handedness;
         public string FeatureName { get; set; }
     }
 
@@ -391,6 +397,7 @@ namespace NxSketchMcp.M2
         public double[] PositionMm, Direction;
         public double DiameterMm, HoleDepthMm, CounterboreDiameterMm, CounterboreDepthMm;
         public double CountersinkDiameterMm, CountersinkAngleDeg;
+        public double? TipAngleDeg;
         public string ThreadStandard, ThreadSize, RadialEngage, Hand;
         public double PitchMm, ThreadDepthMm;
         public string FeatureName { get; set; }

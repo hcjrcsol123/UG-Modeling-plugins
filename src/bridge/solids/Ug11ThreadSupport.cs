@@ -24,22 +24,26 @@ namespace M2NxBridge
         internal M7ThreadRequest Request;
         internal bool Consumed;
         internal string Key;
-        internal int Axis;
+        internal double[] AxisU, AxisV, AxisW;
         internal double LeadIn, StartInset, EndInset, ZLow, ZHigh, WOut, SweepLength;
         internal double[] Z, Radius;
         internal Map Selection, OutputGeometry;
         internal Ug11ThreadBaseline Before, After;
 
-        // Z is absolute along the requested axis. The radial frame is right-handed.
+        // Z is origin-relative along AxisW. (AxisU, AxisV, AxisW) is a unit right-handed frame.
         internal Point3d Point(int vertex, double u)
         {
             double theta = (Request.Handedness == "right" ? 1 : -1) *
                 2 * Math.PI * (SweepLength / Request.PitchMm) * u;
-            double[] p = (double[])Request.AxisOriginMm.Clone();
-            p[Axis] = Z[vertex] + SweepLength * u;
-            p[(Axis + 1) % 3] += Radius[vertex] * Math.Cos(theta);
-            p[(Axis + 2) % 3] += Radius[vertex] * Math.Sin(theta);
-            return new Point3d(p[0], p[1], p[2]);
+            double cos = Math.Cos(theta);
+            double sin = Math.Sin(theta);
+            double axial = Z[vertex] + SweepLength * u;
+            double radius = Radius[vertex];
+            double[] origin = Request.AxisOriginMm;
+            return new Point3d(
+                origin[0] + axial * AxisW[0] + radius * (cos * AxisU[0] + sin * AxisV[0]),
+                origin[1] + axial * AxisW[1] + radius * (cos * AxisU[1] + sin * AxisV[1]),
+                origin[2] + axial * AxisW[2] + radius * (cos * AxisU[2] + sin * AxisV[2]));
         }
 
         internal int SampleCount
@@ -65,8 +69,22 @@ namespace M2NxBridge
         {
             if (r == null || String.IsNullOrWhiteSpace(r.RevisionId) || String.IsNullOrWhiteSpace(r.TargetBodyId))
                 throw new M2ModelException("INVALID_REQUEST", "Thread requires revision_id and target_body_id.");
-            if (r.Axis != "X" && r.Axis != "Y" && r.Axis != "Z")
-                throw new M2ModelException("INVALID_REQUEST", "axis must be X, Y or Z.");
+            bool hasAxis = r.Axis != null;
+            bool hasDirection = r.AxisDirection != null;
+            if (hasAxis == hasDirection)
+                throw new M2ModelException("INVALID_REQUEST", "Provide exactly one of axis or axis_direction.");
+            string axis = null;
+            double[] axisDirection = null;
+            if (hasAxis)
+            {
+                if (r.Axis != "X" && r.Axis != "Y" && r.Axis != "Z")
+                    throw new M2ModelException("INVALID_REQUEST", "axis must be X, Y or Z.");
+                axis = r.Axis;
+            }
+            else
+            {
+                axisDirection = NormalizeDirection(r.AxisDirection, "axis_direction");
+            }
             if (r.AxisOriginMm == null || r.AxisOriginMm.Length != 3)
                 throw new M2ModelException("INVALID_REQUEST", "axis_origin_mm requires three coordinates.");
             foreach (double v in r.AxisOriginMm) CheckValue(v, "axis_origin_mm", false);
@@ -84,11 +102,152 @@ namespace M2NxBridge
             if ((r.MajorDiameterMm - r.MinorDiameterMm) * Tan30 >= 0.96 * r.PitchMm)
                 throw new M2ModelException("INVALID_REQUEST", "Adjacent 60-degree thread turns overlap.");
             return new M7ThreadRequest {
-                RevisionId = r.RevisionId, TargetBodyId = r.TargetBodyId, Axis = r.Axis,
+                RevisionId = r.RevisionId, TargetBodyId = r.TargetBodyId, Axis = axis,
+                AxisDirection = axisDirection == null ? null : (double[])axisDirection.Clone(),
                 AxisOriginMm = (double[])r.AxisOriginMm.Clone(), StartMm = r.StartMm, LengthMm = r.LengthMm,
                 Direction = r.Direction, Handedness = r.Handedness, MajorDiameterMm = r.MajorDiameterMm,
                 MinorDiameterMm = r.MinorDiameterMm, PitchMm = r.PitchMm
             };
+        }
+
+        private static double Dot(double[] a, double[] b)
+        {
+            return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        }
+
+        private static double[] Sub(double[] a, double[] b)
+        {
+            return new double[] { a[0] - b[0], a[1] - b[1], a[2] - b[2] };
+        }
+
+        private static double[] Cross(double[] a, double[] b)
+        {
+            return new double[] {
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0]
+            };
+        }
+
+        private static double Norm(double[] v)
+        {
+            return Math.Sqrt(Dot(v, v));
+        }
+
+        private static double CleanZero(double value)
+        {
+            return value == 0.0 ? 0.0 : value;
+        }
+
+        private static double[] NormalizeDirection(double[] raw, string field)
+        {
+            if (raw == null || raw.Length != 3)
+                throw new M2ModelException("INVALID_REQUEST", field + " requires three coordinates.");
+            double maxAbs = 0.0;
+            for (int i = 0; i < 3; i++)
+            {
+                if (!Read.IsFinite(raw[i]))
+                    throw new M2ModelException("INVALID_REQUEST", field + " must be finite and non-zero.");
+                double abs = Math.Abs(raw[i]);
+                if (abs > maxAbs) maxAbs = abs;
+            }
+            if (maxAbs <= 0.0)
+                throw new M2ModelException("INVALID_REQUEST", field + " must be finite and non-zero.");
+            double sx = raw[0] / maxAbs;
+            double sy = raw[1] / maxAbs;
+            double sz = raw[2] / maxAbs;
+            double scaledNorm = Math.Sqrt(sx * sx + sy * sy + sz * sz);
+            if (!Read.IsFinite(scaledNorm) || scaledNorm <= 0.0)
+                throw new M2ModelException("INVALID_REQUEST", field + " must be finite and non-zero.");
+            return new double[] {
+                CleanZero(sx / scaledNorm),
+                CleanZero(sy / scaledNorm),
+                CleanZero(sz / scaledNorm)
+            };
+        }
+
+        private static bool NearUnit(double[] w, double x, double y, double z)
+        {
+            double dx = w[0] - x;
+            double dy = w[1] - y;
+            double dz = w[2] - z;
+            return Math.Sqrt(dx * dx + dy * dy + dz * dz) <= 1e-12;
+        }
+
+        internal static void BuildAxisFrame(string axis, double[] axisDirection,
+            out double[] u, out double[] v, out double[] w)
+        {
+            bool hasAxis = axis != null;
+            bool hasDirection = axisDirection != null;
+            if (hasAxis == hasDirection)
+                throw new M2ModelException("INVALID_REQUEST", "Provide exactly one of axis or axis_direction.");
+            if (hasAxis)
+            {
+                if (axis == "X")
+                {
+                    w = new double[] { 1.0, 0.0, 0.0 };
+                    u = new double[] { 0.0, 1.0, 0.0 };
+                    v = new double[] { 0.0, 0.0, 1.0 };
+                    return;
+                }
+                if (axis == "Y")
+                {
+                    w = new double[] { 0.0, 1.0, 0.0 };
+                    u = new double[] { 0.0, 0.0, 1.0 };
+                    v = new double[] { 1.0, 0.0, 0.0 };
+                    return;
+                }
+                if (axis == "Z")
+                {
+                    w = new double[] { 0.0, 0.0, 1.0 };
+                    u = new double[] { 1.0, 0.0, 0.0 };
+                    v = new double[] { 0.0, 1.0, 0.0 };
+                    return;
+                }
+                throw new M2ModelException("INVALID_REQUEST", "axis must be X, Y or Z.");
+            }
+            w = NormalizeDirection(axisDirection, "axis_direction");
+            if (NearUnit(w, 1.0, 0.0, 0.0))
+            {
+                w = new double[] { 1.0, 0.0, 0.0 };
+                u = new double[] { 0.0, 1.0, 0.0 };
+                v = new double[] { 0.0, 0.0, 1.0 };
+                return;
+            }
+            if (NearUnit(w, 0.0, 1.0, 0.0))
+            {
+                w = new double[] { 0.0, 1.0, 0.0 };
+                u = new double[] { 0.0, 0.0, 1.0 };
+                v = new double[] { 1.0, 0.0, 0.0 };
+                return;
+            }
+            if (NearUnit(w, 0.0, 0.0, 1.0))
+            {
+                w = new double[] { 0.0, 0.0, 1.0 };
+                u = new double[] { 1.0, 0.0, 0.0 };
+                v = new double[] { 0.0, 1.0, 0.0 };
+                return;
+            }
+            double[] refAxis = Math.Abs(w[0]) < 0.8
+                ? new double[] { 1.0, 0.0, 0.0 }
+                : new double[] { 0.0, 1.0, 0.0 };
+            u = NormalizeDirection(Cross(w, refAxis), "axis_direction");
+            v = Cross(w, u);
+        }
+
+        private static void AxialBounds(UFSession uf, Tag tag, double[] origin,
+            double[] u, double[] v, double[] w, out double minW, out double maxW)
+        {
+            Tag maxEntity, minEntity;
+            double[] maxPt = new double[3];
+            double[] minPt = new double[3];
+            double[] negW = new double[] { -w[0], -w[1], -w[2] };
+            uf.Modl.AskExtreme(tag, w, u, v, out maxEntity, maxPt);
+            uf.Modl.AskExtreme(tag, negW, v, u, out minEntity, minPt);
+            minW = Dot(Sub(minPt, origin), w);
+            maxW = Dot(Sub(maxPt, origin), w);
+            if (!Read.IsFinite(minW) || !Read.IsFinite(maxW))
+                throw new M2ModelException("MODEL_READ_FAILED", "Non-finite axial bounds along thread axis.");
         }
 
         internal static void CheckValue(double v, string field, bool positive)
@@ -135,9 +294,11 @@ namespace M2NxBridge
             if (Faults(uf, target) != 0)
                 throw new M2ModelException("TARGET_BODY_INCONSISTENT", "Thread target has consistency faults.");
 
-            int axis = "XYZ".IndexOf(r.Axis, StringComparison.Ordinal);
+            double[] u, v, w;
+            BuildAxisFrame(r.Axis, r.AxisDirection, out u, out v, out w);
+            double[] origin = r.AxisOriginMm;
             bool positive = r.Direction == "positive";
-            double start = r.AxisOriginMm[axis] + r.StartMm;
+            double start = r.StartMm;
             double end = start + (positive ? r.LengthMm : -r.LengthMm);
             double low = Math.Min(start, end), high = Math.Max(start, end);
             List<Face> cylinders = new List<Face>(), caps = new List<Face>(), cones = new List<Face>();
@@ -147,30 +308,40 @@ namespace M2NxBridge
                 int type, sense; double radius, angle;
                 double[] p = new double[3], d = new double[3], box = new double[6];
                 uf.Modl.AskFaceData(face.Tag, out type, p, d, box, out radius, out angle, out sense);
-                double norm = Math.Sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
-                if (norm < 1e-12 || Math.Abs(d[axis] / norm) < 0.999999) continue;
-                if (type == UFConstants.UF_MODL_PLANAR_FACE && Math.Abs(p[axis] - start) <= Tol)
+                double norm = Norm(d);
+                double dotDW = Dot(d, w);
+                if (norm < 1e-12 || Math.Abs(dotDW / norm) < 0.999999) continue;
+                double[] rel = Sub(p, origin);
+                double axialP = Dot(rel, w);
+                if (type == UFConstants.UF_MODL_PLANAR_FACE && Math.Abs(axialP - start) <= Tol)
                 {
                     caps.Add(face);
                     double sign = sense < 0 ? -1.0 : 1.0;
-                    startNormal = (d[axis] / norm) * sign;
+                    startNormal = (dotDW / norm) * sign;
                 }
-                bool coaxial = true;
-                for (int i = 0; i < 3; i++)
-                    if (i != axis && Math.Abs(p[i] - r.AxisOriginMm[i]) > Tol) coaxial = false;
-                if (!coaxial) continue;
+                double[] perp = new double[] {
+                    rel[0] - axialP * w[0],
+                    rel[1] - axialP * w[1],
+                    rel[2] - axialP * w[2]
+                };
+                if (Norm(perp) > Tol) continue;
                 if (type == UFConstants.UF_MODL_CONICAL_FACE) cones.Add(face);
-                if (type == UFConstants.UF_MODL_CYLINDRICAL_FACE && Math.Abs(2 * radius - r.MajorDiameterMm) <= Tol &&
-                    low < box[axis + 3] + Tol && high > box[axis] - Tol)
-                    cylinders.Add(face);
+                if (type == UFConstants.UF_MODL_CYLINDRICAL_FACE && Math.Abs(2 * radius - r.MajorDiameterMm) <= Tol)
+                {
+                    double faceMin, faceMax;
+                    AxialBounds(uf, face.Tag, origin, u, v, w, out faceMin, out faceMax);
+                    if (low < faceMax + Tol && high > faceMin - Tol)
+                        cylinders.Add(face);
+                }
             }
             if (cylinders.Count != 1 || caps.Count != 1)
                 throw new M2ModelException("AMBIGUOUS_THREAD_FACES", "Expected one coaxial cylinder and one planar start face.");
-            double[] bodyBox = ExactBox(uf, target.Tag);
-            if (low < bodyBox[axis] - Tol || high > bodyBox[axis + 3] + Tol)
+            double bodyMin, bodyMax;
+            AxialBounds(uf, target.Tag, origin, u, v, w, out bodyMin, out bodyMax);
+            if (low < bodyMin - Tol || high > bodyMax + Tol)
                 throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "Thread extends outside the target.");
-            double[] cylinder = ExactBox(uf, cylinders[0].Tag);
-            double min = cylinder[axis], max = cylinder[axis + 3];
+            double min, max;
+            AxialBounds(uf, cylinders[0].Tag, origin, u, v, w, out min, out max);
             bool covers = low >= min - Tol && high <= max + Tol;
             Face lead = null;
             if (!covers)
@@ -179,9 +350,10 @@ namespace M2NxBridge
                     throw new M2ModelException("THREAD_COVERAGE_MISMATCH", "Thread far end is outside the cylinder.");
                 double boundary = positive ? min : max;
                 cones.RemoveAll(delegate(Face cone) {
-                    double[] box = ExactBox(uf, cone.Tag);
-                    return Math.Abs(box[axis] - Math.Min(start, boundary)) > Tol ||
-                        Math.Abs(box[axis + 3] - Math.Max(start, boundary)) > Tol ||
+                    double coneMin, coneMax;
+                    AxialBounds(uf, cone.Tag, origin, u, v, w, out coneMin, out coneMax);
+                    return Math.Abs(coneMin - Math.Min(start, boundary)) > Tol ||
+                        Math.Abs(coneMax - Math.Max(start, boundary)) > Tol ||
                         !Adjacent(cone, caps[0]) || !Adjacent(cone, cylinders[0]);
                 });
                 if (cones.Count != 1)
@@ -189,19 +361,20 @@ namespace M2NxBridge
                 lead = cones[0];
             }
 
-            bool openStart = (r.Direction == "negative" && start >= bodyBox[axis + 3] - Tol) ||
-                (r.Direction == "positive" && start <= bodyBox[axis] + Tol);
-            bool openEnd = (r.Direction == "positive" && end >= bodyBox[axis + 3] - Tol) ||
-                (r.Direction == "negative" && end <= bodyBox[axis] + Tol);
-            Ug11ThreadState t = new Ug11ThreadState { Request = r, Axis = axis };
+            bool openStart = (r.Direction == "negative" && start >= bodyMax - Tol) ||
+                (r.Direction == "positive" && start <= bodyMin + Tol);
+            bool openEnd = (r.Direction == "positive" && end >= bodyMax - Tol) ||
+                (r.Direction == "negative" && end <= bodyMin + Tol);
+            Ug11ThreadState t = new Ug11ThreadState { Request = r, AxisU = u, AxisV = v, AxisW = w };
             SetProfile(t, start, end, openStart, openEnd);
+            double originOffset = Dot(origin, w);
             t.Selection = new Map {
                 { "cylindrical_face_id", Read.RequiredJournalId(cylinders[0], "thread cylinder") },
                 { "start_face_id", Read.RequiredJournalId(caps[0], "thread start") },
                 { "native_reverse_thread_direction", (positive ? 1 : -1) * startNormal > 0 },
                 { "axial_coverage", new Map {
-                    { "start_coordinate_mm", start }, { "end_coordinate_mm", end },
-                    { "cylinder_axial_min_mm", min }, { "cylinder_axial_max_mm", max },
+                    { "start_coordinate_mm", start + originOffset }, { "end_coordinate_mm", end + originOffset },
+                    { "cylinder_axial_min_mm", min + originOffset }, { "cylinder_axial_max_mm", max + originOffset },
                     { "cylinder_covers_full_interval", covers },
                     { "conical_start_lead_id", lead == null ? null : Read.RequiredJournalId(lead, "thread lead") }
                 } }
@@ -253,15 +426,26 @@ namespace M2NxBridge
         internal static Map Parameters(Ug11ThreadState t)
         {
             M7ThreadRequest r = t.Request;
-            return new Map {
-                { "axis", r.Axis }, { "axis_origin_mm", Read.NumberList(r.AxisOriginMm) },
-                { "start_mm", r.StartMm }, { "length_mm", r.LengthMm }, { "direction", r.Direction },
-                { "major_diameter_mm", r.MajorDiameterMm }, { "minor_diameter_mm", r.MinorDiameterMm },
-                { "pitch_mm", r.PitchMm }, { "handedness", r.Handedness },
-                { "lead_in_mm", t.LeadIn }, { "start_inset_mm", t.StartInset }, { "end_inset_mm", t.EndInset },
-                { "sweep_length_mm", t.SweepLength },
-                { "actual_cut_span_mm", Read.NumberList(new[] { t.ZLow - t.WOut / 2.0, t.ZHigh + t.WOut / 2.0 }) }
-            };
+            Map map = new Map();
+            if (r.Axis != null)
+                map.Add("axis", r.Axis);
+            if (r.AxisDirection != null)
+                map.Add("axis_direction", Read.NumberList(r.AxisDirection));
+            map.Add("axis_origin_mm", Read.NumberList(r.AxisOriginMm));
+            map.Add("start_mm", r.StartMm);
+            map.Add("length_mm", r.LengthMm);
+            map.Add("direction", r.Direction);
+            map.Add("major_diameter_mm", r.MajorDiameterMm);
+            map.Add("minor_diameter_mm", r.MinorDiameterMm);
+            map.Add("pitch_mm", r.PitchMm);
+            map.Add("handedness", r.Handedness);
+            map.Add("lead_in_mm", t.LeadIn);
+            map.Add("start_inset_mm", t.StartInset);
+            map.Add("end_inset_mm", t.EndInset);
+            map.Add("sweep_length_mm", t.SweepLength);
+            double originOffset = Dot(r.AxisOriginMm, t.AxisW);
+            map.Add("actual_cut_span_mm", Read.NumberList(new[] { originOffset + t.ZLow - t.WOut / 2.0, originOffset + t.ZHigh + t.WOut / 2.0 }));
+            return map;
         }
 
         private static Tag MarkHelper(Curve curve, string key, string role, int vertex)
@@ -365,15 +549,22 @@ namespace M2NxBridge
                 double[] limits = new double[2], p = new double[3], derivative = new double[3];
                 uf.Eval.AskLimits(eval, limits);
                 int count = t.SampleCount;
+                double[] origin = t.Request.AxisOriginMm;
+                double[] uAxis = t.AxisU, vAxis = t.AxisV, wAxis = t.AxisW;
+                bool right = t.Request.Handedness == "right";
                 for (int i = 0; i < count; i++)
                 {
                     double u = (double)i / (count - 1);
                     uf.Eval.Evaluate(eval, 1, limits[0] + (limits[1] - limits[0]) * u, p, derivative);
                     if (!Near(new Point3d(p[0], p[1], p[2]), t.Point(vertex, u))) return false;
-                    int x = (t.Axis + 1) % 3, y = (t.Axis + 2) % 3;
-                    double cross = (p[x] - t.Request.AxisOriginMm[x]) * derivative[y] -
-                        (p[y] - t.Request.AxisOriginMm[y]) * derivative[x];
-                    if (derivative[t.Axis] <= 0 || (t.Request.Handedness == "right" ? cross <= 0 : cross >= 0))
+                    double[] rel = Sub(p, origin);
+                    double rx = Dot(rel, uAxis);
+                    double ry = Dot(rel, vAxis);
+                    double dx = Dot(derivative, uAxis);
+                    double dy = Dot(derivative, vAxis);
+                    double dz = Dot(derivative, wAxis);
+                    double cross = rx * dy - ry * dx;
+                    if (dz <= 0 || (right ? cross <= 0 : cross >= 0))
                         return false;
                 }
                 return true;

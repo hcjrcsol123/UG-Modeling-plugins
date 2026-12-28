@@ -106,7 +106,8 @@ namespace M2NxBridge
                     {
                         builder.ThreadedHoleDepth.Units = mmUnit;
                         builder.ThreadedHoleDepth.RightHandSide = FormatDouble(request.HoleDepthMm);
-                        builder.ThreadedTipAngle.RightHandSide = "118";
+                        builder.ThreadedTipAngle.RightHandSide = FormatDouble(
+                            request.TipAngleDeg.HasValue ? request.TipAngleDeg.Value : 118.0);
                     }
                     builder.ThreadedStartChamferEnabled = false;
                     builder.ThreadedEndChamferEnabled = false;
@@ -121,7 +122,11 @@ namespace M2NxBridge
                     Expression depth = request.Kind == "simple" ? builder.GeneralSimpleHoleDepth : request.Kind == "counterbore" ? builder.GeneralCounterboreHoleDepth : builder.GeneralCountersinkHoleDepth;
                     dia.RightHandSide = FormatDouble(request.DiameterMm);
                     if (request.DepthMode == "blind") depth.RightHandSide = FormatDouble(request.HoleDepthMm);
-                    if (request.DepthMode == "blind") builder.GeneralTipAngle.RightHandSide = "118";
+                    if (request.DepthMode == "blind")
+                    {
+                        builder.GeneralTipAngle.RightHandSide = FormatDouble(
+                            request.TipAngleDeg.HasValue ? request.TipAngleDeg.Value : 118.0);
+                    }
                     if (request.Kind == "counterbore") { builder.GeneralCounterboreDiameter.RightHandSide = FormatDouble(request.CounterboreDiameterMm); builder.GeneralCounterboreDepth.RightHandSide = FormatDouble(request.CounterboreDepthMm); }
                     if (request.Kind == "countersink") { builder.GeneralCountersinkDiameter.RightHandSide = FormatDouble(request.CountersinkDiameterMm); builder.GeneralCountersinkAngle.RightHandSide = FormatDouble(request.CountersinkAngleDeg); }
                 }
@@ -575,7 +580,7 @@ namespace M2NxBridge
                 count++;
                 if (candidate.Tag.Equals(selected.Tag)) { chosenPoint=point; chosenAxis=dir; chosenBox=box; chosenRadius=radius; }
             }
-            if (count != 1 || chosenPoint == null) throw new InvalidOperationException("Thread cylinder is not the unique coaxial tap-diameter face.");
+            if (chosenPoint == null) throw new InvalidOperationException("Thread cylinder is not a coaxial tap-diameter face of the hole.");
             double chosenLength = Math.Sqrt(chosenAxis[0]*chosenAxis[0]+chosenAxis[1]*chosenAxis[1]+chosenAxis[2]*chosenAxis[2]);
             double sign = chosenAxis[0]*axis[0] + chosenAxis[1]*axis[1] + chosenAxis[2]*axis[2] < 0 ? -1.0 : 1.0;
             for (int i=0;i<3;i++) chosenAxis[i] = sign*chosenAxis[i]/chosenLength;

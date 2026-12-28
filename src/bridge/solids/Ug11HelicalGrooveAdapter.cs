@@ -190,6 +190,7 @@ public sealed partial class M2OpenModelAdapter
 
         if (outcome.State == "APPLIED")
         {
+            SimpleFeatureVerification.RefreshViews(state.Part);
             plan.Applied = true;
             plan.ExecutionResult = outcome;
             return outcome;

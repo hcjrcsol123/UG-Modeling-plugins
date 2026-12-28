@@ -34,8 +34,8 @@ public sealed partial class M2OpenModelAdapter
     public M3PlanSnapshot PrepareThread(M2ModelBinding binding, M7ThreadRequest request)
     {
         if (request == null) throw new M2ModelException("INVALID_REQUEST", "thread request is required");
-        M7ValidateCommon(request.RevisionId, request.TargetBodyId, request.Axis, request.AxisOriginMm,
-            request.StartMm, request.LengthMm, request.Handedness);
+        double[] normalizedDirection = M7ValidateCommon(request.RevisionId, request.TargetBodyId, request.Axis,
+            request.AxisDirection, request.AxisOriginMm, request.StartMm, request.LengthMm, request.Handedness);
         if (request.Direction != "positive" && request.Direction != "negative")
             throw new M2ModelException("INVALID_REQUEST", "direction must be positive or negative");
         M7Positive(request.MajorDiameterMm, "major_diameter_mm");
@@ -47,6 +47,7 @@ public sealed partial class M2OpenModelAdapter
         SnapshotResult snapshot = M7PrepareContext(binding, state, request.RevisionId);
         M7ThreadRequest clone = new M7ThreadRequest {
             RevisionId = request.RevisionId, TargetBodyId = request.TargetBodyId, Axis = request.Axis,
+            AxisDirection = normalizedDirection == null ? null : (double[])normalizedDirection.Clone(),
             AxisOriginMm = (double[])request.AxisOriginMm.Clone(), StartMm = request.StartMm,
             LengthMm = request.LengthMm, Handedness = request.Handedness, Direction = request.Direction,
             MajorDiameterMm = request.MajorDiameterMm, MinorDiameterMm = request.MinorDiameterMm, PitchMm = request.PitchMm,
@@ -69,14 +70,14 @@ public sealed partial class M2OpenModelAdapter
     public M3PlanSnapshot PrepareHelicalGroove(M2ModelBinding binding, M7HelicalGrooveRequest request)
     {
         if (request == null) throw new M2ModelException("INVALID_REQUEST", "helical groove request is required");
-        M7ValidateCommon(request.RevisionId, request.TargetBodyId, request.Axis, request.AxisOriginMm,
-            request.StartMm, request.LengthMm, request.Handedness);
+        double[] normalizedDirection = M7ValidateCommon(request.RevisionId, request.TargetBodyId, request.Axis,
+            request.AxisDirection, request.AxisOriginMm, request.StartMm, request.LengthMm, request.Handedness);
         M7Positive(request.LeadMm, "lead_mm"); M7Positive(request.RootDiameterMm, "root_diameter_mm");
         M7Positive(request.ReferenceDiameterMm, "reference_diameter_mm"); M7Positive(request.OuterDiameterMm, "outer_diameter_mm");
         M7Positive(request.SpaceWidthMm, "space_width_mm"); M7Finite(request.FlankAngleDeg, "flank_angle_deg");
         M7Finite(request.PhaseDeg, "phase_deg");
         if (!(request.RootDiameterMm < request.ReferenceDiameterMm && request.ReferenceDiameterMm < request.OuterDiameterMm) ||
-            request.FlankAngleDeg <= 0 || request.FlankAngleDeg >= 45 || request.PhaseDeg < -360 || request.PhaseDeg > 360 ||
+            request.FlankAngleDeg < 0 || request.FlankAngleDeg >= 45 || request.PhaseDeg < -360 || request.PhaseDeg > 360 ||
             request.LengthMm / request.LeadMm > 50)
             throw new M2ModelException("INVALID_REQUEST", "invalid groove diameters, angle, phase, or turn count");
         if (M7HalfWidth(request, request.RootDiameterMm / 2) <= 0 ||
@@ -86,6 +87,7 @@ public sealed partial class M2OpenModelAdapter
         SnapshotResult snapshot = M7PrepareContext(binding, state, request.RevisionId);
         M7HelicalGrooveRequest clone = new M7HelicalGrooveRequest {
             RevisionId = request.RevisionId, TargetBodyId = request.TargetBodyId, Axis = request.Axis,
+            AxisDirection = normalizedDirection == null ? null : (double[])normalizedDirection.Clone(),
             AxisOriginMm = (double[])request.AxisOriginMm.Clone(), StartMm = request.StartMm, LengthMm = request.LengthMm,
             Handedness = request.Handedness, LeadMm = request.LeadMm, RootDiameterMm = request.RootDiameterMm,
             ReferenceDiameterMm = request.ReferenceDiameterMm, OuterDiameterMm = request.OuterDiameterMm,
@@ -96,11 +98,13 @@ public sealed partial class M2OpenModelAdapter
         plan.Common.TargetBody = FindBody(state.WorkPart, clone.TargetBodyId);
         plan.Common.TargetBodyId = clone.TargetBodyId;
         M7RequireSolid(plan.Common.TargetBody);
-        double[] box = new double[6]; UFSession.GetUFSession().Modl.AskBoundingBox(plan.Common.TargetBody.Tag, box);
-        int axis = M7Axis(clone.Axis);
+        double[] u, v, w;
+        M7BuildAxisFrame(clone.Axis, clone.AxisDirection, out u, out v, out w);
+        double bodyMinW, bodyMaxW;
+        M7AxialBounds(UFSession.GetUFSession(), plan.Common.TargetBody.Tag, clone.AxisOriginMm, u, v, w, out bodyMinW, out bodyMaxW);
         double width = M7HalfWidth(clone, clone.OuterDiameterMm / 2);
-        if (clone.AxisOriginMm[axis] + clone.StartMm + width < box[axis] ||
-            clone.AxisOriginMm[axis] + clone.StartMm + clone.LengthMm - width > box[axis + 3])
+        if (clone.StartMm + width < bodyMinW ||
+            clone.StartMm + clone.LengthMm - width > bodyMaxW)
             throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "helical groove travel does not overlap target axial range");
         Dictionary<string, object> view = M7RequestRecord(plan);
         view.Add("guide_count", 3); view.Add("guide_samples_per_turn", 96);
@@ -117,8 +121,6 @@ public sealed partial class M2OpenModelAdapter
         RequireWritableSimplePart(state.WorkPart); RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
         if (state.Session.ActiveSketch != null) throw new M2ModelException("ACTIVE_SKETCH_UNSUPPORTED", "end the active sketch before preparing a helical operation");
         RefreshM4SupportTracksFromPart(state.WorkPart, state);
-        if (state.M4SupportTracks.Count != 0)
-            throw new M2ModelException("SUPPORT_DEPENDENCY_UNSUPPORTED", "helical operations cannot modify a part with protected M4 support associations");
         SnapshotResult captured = Capture(binding, state);
         if (revision != binding.RevisionId) throw new M2ModelException("STALE_REVISION", "revision changed before helical preparation");
         return captured;
@@ -132,22 +134,158 @@ public sealed partial class M2OpenModelAdapter
             BodyId = plan.Common.TargetBodyId, PublicView = view, AdapterState = plan };
     }
 
-    private static void M7ValidateCommon(string revision, string body, string axis, double[] origin,
+    private static double[] M7ValidateCommon(string revision, string body, string axis, double[] axisDirection, double[] origin,
         double start, double length, string handedness)
     {
         if (String.IsNullOrWhiteSpace(revision) || String.IsNullOrWhiteSpace(body))
             throw new M2ModelException("INVALID_REQUEST", "revision_id and target_body_id are required");
-        M7Axis(axis);
+        bool hasAxis = axis != null;
+        bool hasDirection = axisDirection != null;
+        if (hasAxis == hasDirection)
+            throw new M2ModelException("INVALID_REQUEST", "specify exactly one of axis (X, Y, or Z) or axis_direction");
+        double[] normalizedDirection = null;
+        if (hasAxis) M7Axis(axis);
+        else normalizedDirection = M7NormalizeDirection(axisDirection, "axis_direction");
         if (origin == null || origin.Length != 3) throw new M2ModelException("INVALID_REQUEST", "axis_origin_mm must contain three coordinates");
         foreach (double value in origin) M7Finite(value, "axis_origin_mm");
         M7Finite(start, "start_mm"); M7Positive(length, "length_mm");
         if (handedness != "right" && handedness != "left") throw new M2ModelException("INVALID_REQUEST", "handedness must be right or left");
+        return normalizedDirection;
     }
 
     private static int M7Axis(string axis)
     {
         if (axis == "X") return 0; if (axis == "Y") return 1; if (axis == "Z") return 2;
         throw new M2ModelException("INVALID_REQUEST", "axis must be X, Y, or Z");
+    }
+
+    private static double M7CleanZero(double value)
+    {
+        return value == 0.0 ? 0.0 : value;
+    }
+
+    private static double[] M7NormalizeDirection(double[] raw, string name)
+    {
+        if (raw == null || raw.Length != 3)
+            throw new M2ModelException("INVALID_REQUEST", name + " must contain three coordinates");
+        double maxAbs = 0.0;
+        for (int i = 0; i < 3; i++)
+        {
+            double value = raw[i];
+            if (Double.IsNaN(value) || Double.IsInfinity(value))
+                throw new M2ModelException("INVALID_REQUEST", name + " must be finite and non-zero");
+            double abs = Math.Abs(value);
+            if (abs > maxAbs) maxAbs = abs;
+        }
+        if (maxAbs <= 0.0)
+            throw new M2ModelException("INVALID_REQUEST", name + " must be finite and non-zero");
+        double sx = raw[0] / maxAbs;
+        double sy = raw[1] / maxAbs;
+        double sz = raw[2] / maxAbs;
+        double scaledNorm = Math.Sqrt(sx * sx + sy * sy + sz * sz);
+        if (Double.IsNaN(scaledNorm) || Double.IsInfinity(scaledNorm) || scaledNorm <= 0.0)
+            throw new M2ModelException("INVALID_REQUEST", name + " must be finite and non-zero");
+        return new double[] {
+            M7CleanZero(sx / scaledNorm),
+            M7CleanZero(sy / scaledNorm),
+            M7CleanZero(sz / scaledNorm)
+        };
+    }
+
+    private static bool M7NearUnit(double[] w, double x, double y, double z)
+    {
+        double dx = w[0] - x;
+        double dy = w[1] - y;
+        double dz = w[2] - z;
+        return Math.Sqrt(dx * dx + dy * dy + dz * dz) <= 1e-12;
+    }
+
+    private static void M7BuildAxisFrame(string axis, double[] axisDirection,
+        out double[] u, out double[] v, out double[] w)
+    {
+        bool hasAxis = axis != null;
+        bool hasDirection = axisDirection != null;
+        if (hasAxis == hasDirection)
+            throw new M2ModelException("INVALID_REQUEST", "specify exactly one of axis (X, Y, or Z) or axis_direction");
+        if (hasAxis)
+        {
+            if (axis == "X")
+            {
+                w = new double[] { 1.0, 0.0, 0.0 };
+                u = new double[] { 0.0, 1.0, 0.0 };
+                v = new double[] { 0.0, 0.0, 1.0 };
+                return;
+            }
+            if (axis == "Y")
+            {
+                w = new double[] { 0.0, 1.0, 0.0 };
+                u = new double[] { 0.0, 0.0, 1.0 };
+                v = new double[] { 1.0, 0.0, 0.0 };
+                return;
+            }
+            if (axis == "Z")
+            {
+                w = new double[] { 0.0, 0.0, 1.0 };
+                u = new double[] { 1.0, 0.0, 0.0 };
+                v = new double[] { 0.0, 1.0, 0.0 };
+                return;
+            }
+            throw new M2ModelException("INVALID_REQUEST", "axis must be X, Y, or Z");
+        }
+        w = M7NormalizeDirection(axisDirection, "axis_direction");
+        if (M7NearUnit(w, 1.0, 0.0, 0.0))
+        {
+            w = new double[] { 1.0, 0.0, 0.0 };
+            u = new double[] { 0.0, 1.0, 0.0 };
+            v = new double[] { 0.0, 0.0, 1.0 };
+            return;
+        }
+        if (M7NearUnit(w, 0.0, 1.0, 0.0))
+        {
+            w = new double[] { 0.0, 1.0, 0.0 };
+            u = new double[] { 0.0, 0.0, 1.0 };
+            v = new double[] { 1.0, 0.0, 0.0 };
+            return;
+        }
+        if (M7NearUnit(w, 0.0, 0.0, 1.0))
+        {
+            w = new double[] { 0.0, 0.0, 1.0 };
+            u = new double[] { 1.0, 0.0, 0.0 };
+            v = new double[] { 0.0, 1.0, 0.0 };
+            return;
+        }
+        double[] refAxis = Math.Abs(w[0]) < 0.8
+            ? new double[] { 1.0, 0.0, 0.0 }
+            : new double[] { 0.0, 1.0, 0.0 };
+        u = M7NormalizeDirection(Cross3(w, refAxis), "axis_direction");
+        v = Cross3(w, u);
+    }
+
+    private static void M7AxialBounds(UFSession uf, Tag objTag, double[] origin,
+        double[] u, double[] v, double[] w, out double minW, out double maxW)
+    {
+        Tag maxSubent, minSubent;
+        double[] maxPt = new double[3];
+        double[] minPt = new double[3];
+        double[] negW = new double[] { -w[0], -w[1], -w[2] };
+        uf.Modl.AskExtreme(objTag, w, u, v, out maxSubent, maxPt);
+        uf.Modl.AskExtreme(objTag, negW, v, u, out minSubent, minPt);
+        minW = (minPt[0] - origin[0]) * w[0] + (minPt[1] - origin[1]) * w[1] + (minPt[2] - origin[2]) * w[2];
+        maxW = (maxPt[0] - origin[0]) * w[0] + (maxPt[1] - origin[1]) * w[1] + (maxPt[2] - origin[2]) * w[2];
+        if (Double.IsNaN(minW) || Double.IsInfinity(minW) || Double.IsNaN(maxW) || Double.IsInfinity(maxW))
+            throw new M2ModelException("MODEL_READ_FAILED", "non-finite axial bounds along helical axis");
+    }
+
+    private static bool M7IsPointOnAxis(double[] point, double[] origin, double[] w)
+    {
+        double dx = point[0] - origin[0];
+        double dy = point[1] - origin[1];
+        double dz = point[2] - origin[2];
+        double along = dx * w[0] + dy * w[1] + dz * w[2];
+        double px = dx - along * w[0];
+        double py = dy - along * w[1];
+        double pz = dz - along * w[2];
+        return Math.Sqrt(px * px + py * py + pz * pz) <= M7ToleranceMm;
     }
     private static void M7Finite(double value, string name)
     {
@@ -177,63 +315,82 @@ public sealed partial class M2OpenModelAdapter
 
     private static void M7SelectThreadFaces(M7PlanState plan)
     {
-        M7ThreadRequest r = plan.Thread; int axis = M7Axis(r.Axis);
-        double start = r.AxisOriginMm[axis] + r.StartMm;
-        double end = start + (r.Direction == "positive" ? r.LengthMm : -r.LengthMm);
+        M7ThreadRequest r = plan.Thread;
+        double[] u, v, w;
+        M7BuildAxisFrame(r.Axis, r.AxisDirection, out u, out v, out w);
+        UFSession uf = UFSession.GetUFSession();
+        double startRel = r.StartMm;
+        double endRel = r.StartMm + (r.Direction == "positive" ? r.LengthMm : -r.LengthMm);
+        double minRel = Math.Min(startRel, endRel);
+        double maxRel = Math.Max(startRel, endRel);
+        double originOffset = Dot3(r.AxisOriginMm, w);
         List<Face> cylinders = new List<Face>(); List<Face> starts = new List<Face>();
         double startNormal = 0;
         foreach (Face face in plan.Common.TargetBody.GetFaces())
         {
             int type, normal; double radius, radData;
             double[] p = new double[3], dir = new double[3], box = new double[6];
-            UFSession.GetUFSession().Modl.AskFaceData(face.Tag, out type, p, dir, box, out radius, out radData, out normal);
+            uf.Modl.AskFaceData(face.Tag, out type, p, dir, box, out radius, out radData, out normal);
             double magnitude = Length3(dir);
-            if (magnitude < 1e-12 || Math.Abs(dir[axis] / magnitude) < 0.999999) continue;
+            if (magnitude < 1e-12) continue;
+            double aligned = Dot3(dir, w) / magnitude;
+            if (Math.Abs(aligned) < 0.999999) continue;
             if (type == UFConstants.UF_MODL_CYLINDRICAL_FACE)
             {
-                bool coaxial = true;
-                for (int i = 0; i < 3; i++) if (i != axis && Math.Abs(p[i] - r.AxisOriginMm[i]) > M7ToleranceMm) coaxial = false;
-                if (coaxial && Math.Abs(2 * radius - r.MajorDiameterMm) <= M7ToleranceMm &&
-                    Math.Min(start, end) < box[axis + 3] + M7ToleranceMm && Math.Max(start, end) > box[axis] - M7ToleranceMm)
-                    cylinders.Add(face);
+                if (M7IsPointOnAxis(p, r.AxisOriginMm, w) && Math.Abs(2 * radius - r.MajorDiameterMm) <= M7ToleranceMm)
+                {
+                    double faceMinW, faceMaxW;
+                    M7AxialBounds(uf, face.Tag, r.AxisOriginMm, u, v, w, out faceMinW, out faceMaxW);
+                    if (minRel < faceMaxW + M7ToleranceMm && maxRel > faceMinW - M7ToleranceMm)
+                        cylinders.Add(face);
+                }
             }
-            else if (type == UFConstants.UF_MODL_PLANAR_FACE && Math.Abs(p[axis] - start) <= M7ToleranceMm)
+            else if (type == UFConstants.UF_MODL_PLANAR_FACE)
             {
-                starts.Add(face); startNormal = dir[axis] / magnitude;
+                double planeRel = (p[0] - r.AxisOriginMm[0]) * w[0] +
+                    (p[1] - r.AxisOriginMm[1]) * w[1] + (p[2] - r.AxisOriginMm[2]) * w[2];
+                if (Math.Abs(planeRel - startRel) <= M7ToleranceMm)
+                {
+                    starts.Add(face); startNormal = aligned;
+                }
             }
         }
         if (cylinders.Count != 1 || starts.Count != 1)
             throw new M2ModelException("AMBIGUOUS_THREAD_FACES", "thread requires exactly one matching coaxial cylinder and one planar start face");
-        double[] bounds = M7ExactBox(plan.Common.TargetBody.Tag);
-        if (Math.Min(start, end) < bounds[axis] - M7ToleranceMm || Math.Max(start, end) > bounds[axis + 3] + M7ToleranceMm)
+        double bodyMinW, bodyMaxW;
+        M7AxialBounds(uf, plan.Common.TargetBody.Tag, r.AxisOriginMm, u, v, w, out bodyMinW, out bodyMaxW);
+        if (minRel < bodyMinW - M7ToleranceMm || maxRel > bodyMaxW + M7ToleranceMm)
             throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "thread extent lies outside the explicit target body");
-        double[] cylinderBox = M7ExactBox(cylinders[0].Tag);
-        bool cylinderCovers = Math.Min(start, end) >= cylinderBox[axis] - M7ToleranceMm &&
-            Math.Max(start, end) <= cylinderBox[axis + 3] + M7ToleranceMm;
+        double cylMinW, cylMaxW;
+        M7AxialBounds(uf, cylinders[0].Tag, r.AxisOriginMm, u, v, w, out cylMinW, out cylMaxW);
+        bool cylinderCovers = minRel >= cylMinW - M7ToleranceMm &&
+            maxRel <= cylMaxW + M7ToleranceMm;
         Face leadCone = null;
         if (!cylinderCovers)
         {
             // Permit only a geometrically proven conical lead at the start cap.
             // The requested far end must be inside the diameter-matched cylinder;
             // crossing a different shaft diameter or a second shoulder is rejected.
-            if (end < cylinderBox[axis] - M7ToleranceMm || end > cylinderBox[axis + 3] + M7ToleranceMm ||
-                (start > cylinderBox[axis + 3] && r.Direction != "negative") ||
-                (start < cylinderBox[axis] && r.Direction != "positive"))
+            if (endRel < cylMinW - M7ToleranceMm || endRel > cylMaxW + M7ToleranceMm ||
+                (startRel > cylMaxW && r.Direction != "negative") ||
+                (startRel < cylMinW && r.Direction != "positive"))
                 throw new M2ModelException("THREAD_COVERAGE_MISMATCH", "thread far end is outside the selected diameter-matched cylinder");
-            double boundary = start > cylinderBox[axis + 3] ? cylinderBox[axis + 3] : cylinderBox[axis];
+            double boundaryRel = startRel > cylMaxW ? cylMaxW : cylMinW;
             List<Face> coneCandidates = new List<Face>();
             foreach (Face candidate in plan.Common.TargetBody.GetFaces())
             {
                 if (candidate.SolidFaceType != Face.FaceType.Conical) continue;
                 int type, normal; double radius, halfAngle;
                 double[] p = new double[3], dir = new double[3], unusedBox = new double[6];
-                UFSession.GetUFSession().Modl.AskFaceData(candidate.Tag, out type, p, dir, unusedBox, out radius, out halfAngle, out normal);
-                double magnitude = Length3(dir); bool coaxial = magnitude > 1e-12 && Math.Abs(dir[axis] / magnitude) > .999999;
-                for (int i = 0; i < 3; i++) if (i != axis && Math.Abs(p[i] - r.AxisOriginMm[i]) > M7ToleranceMm) coaxial = false;
+                uf.Modl.AskFaceData(candidate.Tag, out type, p, dir, unusedBox, out radius, out halfAngle, out normal);
+                double magnitude = Length3(dir);
+                bool coaxial = magnitude > 1e-12 && Math.Abs(Dot3(dir, w) / magnitude) > .999999 &&
+                    M7IsPointOnAxis(p, r.AxisOriginMm, w);
                 if (!coaxial || !M7FacesShareEdge(candidate, cylinders[0]) || !M7FacesShareEdge(candidate, starts[0])) continue;
-                double[] coneBox = M7ExactBox(candidate.Tag);
-                if (Math.Abs(coneBox[axis] - Math.Min(start, boundary)) > M7ToleranceMm ||
-                    Math.Abs(coneBox[axis + 3] - Math.Max(start, boundary)) > M7ToleranceMm) continue;
+                double coneMinW, coneMaxW;
+                M7AxialBounds(uf, candidate.Tag, r.AxisOriginMm, u, v, w, out coneMinW, out coneMaxW);
+                if (Math.Abs(coneMinW - Math.Min(startRel, boundaryRel)) > M7ToleranceMm ||
+                    Math.Abs(coneMaxW - Math.Max(startRel, boundaryRel)) > M7ToleranceMm) continue;
                 // Shared full circular edge establishes the cone's major-diameter
                 // end at the selected cylinder, while the cap establishes its start.
                 coneCandidates.Add(candidate);
@@ -242,8 +399,8 @@ public sealed partial class M2OpenModelAdapter
                 throw new M2ModelException("THREAD_COVERAGE_MISMATCH", "start gap requires one coaxial conical face connected directly to the start cap and selected cylinder");
             leadCone = coneCandidates[0];
         }
-        plan.ThreadCoverage = new Dictionary<string, object> { { "start_coordinate_mm", start }, { "end_coordinate_mm", end },
-            { "cylinder_axial_min_mm", cylinderBox[axis] }, { "cylinder_axial_max_mm", cylinderBox[axis + 3] },
+        plan.ThreadCoverage = new Dictionary<string, object> { { "start_coordinate_mm", originOffset + startRel }, { "end_coordinate_mm", originOffset + endRel },
+            { "cylinder_axial_min_mm", originOffset + cylMinW }, { "cylinder_axial_max_mm", originOffset + cylMaxW },
             { "cylinder_covers_full_interval", cylinderCovers }, { "conical_start_lead_id", leadCone == null ? null : RequiredJournalId(leadCone, "thread lead cone") },
             { "conical_start_lead_native_geometry", leadCone == null ? null : M7FaceDefinition(leadCone) } };
         plan.Cylinder = cylinders[0]; plan.StartFace = starts[0];
@@ -297,7 +454,7 @@ public sealed partial class M2OpenModelAdapter
         try
         {
             if (plan.Thread != null) M7CreateThread(state.WorkPart, plan); else M7CreateGroove(state.WorkPart, plan);
-            int errors = state.Session.UpdateManager.DoUpdate(mark);
+            int errors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
             if (errors != 0) throw new M2ModelException("UPDATE_FAILED", "helical update returned errors: " + errors);
             foreach (Feature feature in state.WorkPart.Features.GetFeatures())
                 if (feature.GetFeatureErrorMessages().Length != 0) throw new M2ModelException("FEATURE_UPDATE_FAILED", "part has feature errors after helical update");
@@ -316,6 +473,7 @@ public sealed partial class M2OpenModelAdapter
             M3VerificationResult verification = VerifyM7Plan(binding, prepared);
             if (!verification.Verified) throw new M2ModelException("PART_VERIFICATION_FAILED", "native helical result failed independent parameter, body or history verification");
             result["verification_checks"] = verification.Checks;
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
             return c.Execution;
         }
         catch (Exception ex)
@@ -328,16 +486,19 @@ public sealed partial class M2OpenModelAdapter
 
     private static void M7CreateThread(Part work, M7PlanState plan)
     {
-        M7ThreadRequest r = plan.Thread; ThreadBuilder builder = work.Features.CreateThreadBuilder(null);
+        M7ThreadRequest r = plan.Thread;
+        double[] u, v, w;
+        M7BuildAxisFrame(r.Axis, r.AxisDirection, out u, out v, out w);
+        ThreadBuilder builder = work.Features.CreateThreadBuilder(null);
         try
         {
             builder.ThreadInput = ThreadBuilder.Input.Manual; builder.ThreadType = ThreadBuilder.Type.Detailed;
             builder.NumStarts = 1; builder.ThreadHandedness = r.Handedness == "right" ? ThreadBuilder.Handedness.RightHand : ThreadBuilder.Handedness.LeftHand;
             builder.ThreadLimit = ThreadBuilder.LimitOption.Value; builder.ReverseThreadDirection = plan.Reverse;
             builder.CylindricalFace.SetValue(plan.Cylinder, work.ModelingViews.WorkView,
-                M7Point(r.Axis, r.AxisOriginMm, r.StartMm + (r.Direction == "positive" ? 1 : -1) * r.LengthMm / 2, r.MajorDiameterMm / 2, 0));
+                M7Point(r.AxisOriginMm, u, v, w, r.StartMm + (r.Direction == "positive" ? 1 : -1) * r.LengthMm / 2, r.MajorDiameterMm / 2, 0));
             builder.StartObject.SetValue(plan.StartFace, work.ModelingViews.WorkView,
-                M7Point(r.Axis, r.AxisOriginMm, r.StartMm, (r.MajorDiameterMm + r.MinorDiameterMm) / 4, 0));
+                M7Point(r.AxisOriginMm, u, v, w, r.StartMm, (r.MajorDiameterMm + r.MinorDiameterMm) / 4, 0));
             if (builder.IsInternalThread) throw new M2ModelException("THREAD_MODE_MISMATCH", "native cylinder selection resulted in an internal thread");
             builder.ShaftPreference = ThreadBuilder.ShaftSizePreference.MajorDiameter;
             builder.ShaftDiameterExp.RightHandSide = NumberText(r.MajorDiameterMm);
@@ -351,11 +512,14 @@ public sealed partial class M2OpenModelAdapter
         finally { builder.Destroy(); }
     }
 
-    private static Point3d M7Point(string axisName, double[] origin, double axial, double radius, double theta)
+    private static Point3d M7Point(double[] origin, double[] u, double[] v, double[] w, double axial, double radius, double theta)
     {
-        int axis = M7Axis(axisName), first = (axis + 1) % 3, second = (axis + 2) % 3;
-        double[] p = (double[])origin.Clone(); p[axis] += axial; p[first] += radius * Math.Cos(theta); p[second] += radius * Math.Sin(theta);
-        return new Point3d(p[0], p[1], p[2]);
+        double cos = Math.Cos(theta);
+        double sin = Math.Sin(theta);
+        return new Point3d(
+            origin[0] + axial * w[0] + radius * (cos * u[0] + sin * v[0]),
+            origin[1] + axial * w[1] + radius * (cos * u[1] + sin * v[1]),
+            origin[2] + axial * w[2] + radius * (cos * u[2] + sin * v[2]));
     }
     private static double M7HalfWidth(M7HelicalGrooveRequest r, double radius)
     {
@@ -369,13 +533,15 @@ public sealed partial class M2OpenModelAdapter
     }
     private static UFCurve.PtSlopeCrvatr[] M7GuidePoints(M7HelicalGrooveRequest r, double axial, double radius)
     {
+        double[] u, v, w;
+        M7BuildAxisFrame(r.Axis, r.AxisDirection, out u, out v, out w);
         int count = (int)Math.Ceiling(r.LengthMm / r.LeadMm * 96) + 1;
         // Cubic interpolation requires at least four points, even for a fractional turn.
         count = Math.Max(4, count); UFCurve.PtSlopeCrvatr[] points = new UFCurve.PtSlopeCrvatr[count];
         for (int i = 0; i < count; i++)
         {
-            double u = (double)i / (count - 1), theta = r.PhaseDeg * Math.PI / 180 + (r.Handedness == "right" ? 1 : -1) * 2 * Math.PI * r.LengthMm / r.LeadMm * u;
-            Point3d p = M7Point(r.Axis, r.AxisOriginMm, axial + r.LengthMm * u, radius, theta);
+            double t = (double)i / (count - 1), theta = r.PhaseDeg * Math.PI / 180 + (r.Handedness == "right" ? 1 : -1) * 2 * Math.PI * r.LengthMm / r.LeadMm * t;
+            Point3d p = M7Point(r.AxisOriginMm, u, v, w, axial + r.LengthMm * t, radius, theta);
             points[i] = new UFCurve.PtSlopeCrvatr { point = new double[] { p.X, p.Y, p.Z },
                 slope_type = -1, slope = new double[3], crvatr_type = -1, crvatr = new double[3] };
         }
@@ -390,13 +556,15 @@ public sealed partial class M2OpenModelAdapter
     private static void M7CreateGroove(Part work, M7PlanState plan)
     {
         M7HelicalGrooveRequest r = plan.Groove; UFSession uf = UFSession.GetUFSession();
+        double[] u, v, w;
+        M7BuildAxisFrame(r.Axis, r.AxisDirection, out u, out v, out w);
         double[,] vertices = M7Vertices(r); double phase = r.PhaseDeg * Math.PI / 180;
         plan.Section = new Line[4]; plan.Guides = new Curve[3];
         for (int i = 0; i < 4; i++)
         {
             int j = (i + 1) % 4;
-            plan.Section[i] = work.Curves.CreateLine(M7Point(r.Axis, r.AxisOriginMm, vertices[i, 0], vertices[i, 1], phase),
-                M7Point(r.Axis, r.AxisOriginMm, vertices[j, 0], vertices[j, 1], phase));
+            plan.Section[i] = work.Curves.CreateLine(M7Point(r.AxisOriginMm, u, v, w, vertices[i, 0], vertices[i, 1], phase),
+                M7Point(r.AxisOriginMm, u, v, w, vertices[j, 0], vertices[j, 1], phase));
             plan.Section[i].SetUserAttribute(M7HelperAttribute, -1, "section", Update.Option.Now);
             plan.Section[i].Blank();
         }
@@ -533,10 +701,12 @@ public sealed partial class M2OpenModelAdapter
                 for (int k = 0; k < 3; k++) if (!M7Near(points[j].point[k], expected[j].point[k])) matches = false;
             result = result && matches; curveEvidence.Add(new Dictionary<string, object> { { "guide_id", RequiredJournalId(plan.Guides[i], "guide") }, { "interpolation_points_match_request", matches }, { "point_count", count } });
         }
+        double[] u, v, w;
+        M7BuildAxisFrame(g.Axis, g.AxisDirection, out u, out v, out w);
         for (int i = 0; i < 4; i++)
         {
-            int j = (i + 1) % 4; Point3d start = M7Point(g.Axis, g.AxisOriginMm, vertices[i, 0], vertices[i, 1], g.PhaseDeg * Math.PI / 180);
-            Point3d end = M7Point(g.Axis, g.AxisOriginMm, vertices[j, 0], vertices[j, 1], g.PhaseDeg * Math.PI / 180);
+            int j = (i + 1) % 4; Point3d start = M7Point(g.AxisOriginMm, u, v, w, vertices[i, 0], vertices[i, 1], g.PhaseDeg * Math.PI / 180);
+            Point3d end = M7Point(g.AxisOriginMm, u, v, w, vertices[j, 0], vertices[j, 1], g.PhaseDeg * Math.PI / 180);
             result = result && section.id.Length > i && section.id[i] == plan.Section[i].Tag && M7PointsNear(plan.Section[i].StartPoint, start) && M7PointsNear(plan.Section[i].EndPoint, end);
         }
         FeatureSigns sign; Tag target, tool; bool retainTarget, retainTool;
@@ -557,14 +727,18 @@ public sealed partial class M2OpenModelAdapter
         if (plan.Thread != null)
         {
             M7ThreadRequest r = plan.Thread;
-            record.Add("axis", r.Axis); record.Add("axis_origin_mm", (double[])r.AxisOriginMm.Clone()); record.Add("start_mm", r.StartMm); record.Add("length_mm", r.LengthMm);
+            if (r.Axis != null) record.Add("axis", r.Axis);
+            if (r.AxisDirection != null) record.Add("axis_direction", (double[])r.AxisDirection.Clone());
+            record.Add("axis_origin_mm", (double[])r.AxisOriginMm.Clone()); record.Add("start_mm", r.StartMm); record.Add("length_mm", r.LengthMm);
             record.Add("handedness", r.Handedness); record.Add("direction", r.Direction); record.Add("major_diameter_mm", r.MajorDiameterMm);
             record.Add("minor_diameter_mm", r.MinorDiameterMm); record.Add("pitch_mm", r.PitchMm);
         }
         else
         {
             M7HelicalGrooveRequest r = plan.Groove;
-            record.Add("axis", r.Axis); record.Add("axis_origin_mm", (double[])r.AxisOriginMm.Clone()); record.Add("start_mm", r.StartMm); record.Add("length_mm", r.LengthMm);
+            if (r.Axis != null) record.Add("axis", r.Axis);
+            if (r.AxisDirection != null) record.Add("axis_direction", (double[])r.AxisDirection.Clone());
+            record.Add("axis_origin_mm", (double[])r.AxisOriginMm.Clone()); record.Add("start_mm", r.StartMm); record.Add("length_mm", r.LengthMm);
             record.Add("handedness", r.Handedness); record.Add("lead_mm", r.LeadMm); record.Add("root_diameter_mm", r.RootDiameterMm);
             record.Add("reference_diameter_mm", r.ReferenceDiameterMm); record.Add("outer_diameter_mm", r.OuterDiameterMm);
             record.Add("space_width_mm", r.SpaceWidthMm); record.Add("flank_angle_deg", r.FlankAngleDeg); record.Add("phase_deg", r.PhaseDeg);

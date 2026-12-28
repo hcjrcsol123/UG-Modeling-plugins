@@ -4466,33 +4466,118 @@ namespace NxSketchMcp.M2
             List<string> keys = new List<string>(new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "curve_type" });
             if (type == "line") keys.AddRange(new string[] { "start_mm", "end_mm" });
             else if (type == "arc" && mode == "three_points") keys.AddRange(new string[] { "definition_mode", "start_mm", "through_mm", "end_mm" });
-            else if (type == "circle" || (type == "arc" && mode == "center"))
+            else if (type == "arc" && mode == "center")
             {
-                if (type == "arc") keys.Add("definition_mode");
-                keys.AddRange(new string[] { "center_mm", "normal", "x_axis", "radius_mm" });
-                if (type == "arc") keys.AddRange(new string[] { "start_angle_deg", "end_angle_deg" });
+                keys.AddRange(new string[] { "definition_mode", "center_mm", "normal", "x_axis", "radius_mm", "start_angle_deg", "end_angle_deg" });
+            }
+            else if (type == "circle")
+            {
+                keys.AddRange(new string[] { "center_mm", "normal", "radius_mm" });
+                if (args.ContainsKey("x_axis")) keys.Add("x_axis");
+            }
+            else if (type == "spline")
+            {
+                keys.Add("points_mm");
+                if (args.ContainsKey("degree")) keys.Add("degree");
+            }
+            else if (type == "helix")
+            {
+                keys.AddRange(new string[] { "center_mm", "normal", "radius_mm", "pitch_mm", "turns" });
+                if (args.ContainsKey("x_axis")) keys.Add("x_axis");
+                if (args.ContainsKey("handedness")) keys.Add("handedness");
             }
             else throw new BridgeException("INVALID_REQUEST", "unsupported spatial curve type or definition mode");
             RequireExactKeysWithOptionalFeatureName(args, keys.ToArray(), "operation.prepare_spatial_curve params");
-            M3SpatialCurveRequest r = new M3SpatialCurveRequest { RevisionId=revisionId, CurveType=type, DefinitionMode=mode, FeatureName=OptionalFeatureName(args) };
+            M3SpatialCurveRequest r = new M3SpatialCurveRequest { RevisionId = revisionId, CurveType = type, DefinitionMode = mode, FeatureName = OptionalFeatureName(args) };
             normalized = new Dictionary<string, object>(StringComparer.Ordinal) { { "ownership_id", owner }, { "binding_epoch", epoch }, { "revision_id", revisionId }, { "curve_type", type } };
             if (mode != null) normalized.Add("definition_mode", mode);
             if (r.FeatureName != null) normalized.Add("feature_name", r.FeatureName);
-            foreach (string key in new string[] { "start_mm", "through_mm", "end_mm", "center_mm", "normal", "x_axis" })
+            foreach (string key in new string[] { "start_mm", "through_mm", "end_mm", "center_mm" })
             {
                 if (!args.ContainsKey(key)) continue;
-                double[] v=RequiredNumberArray(args,key,3); normalized.Add(key,CanonicalNumberList(args[key],3,key));
-                if(key=="start_mm")r.StartMm=v; else if(key=="through_mm")r.ThroughMm=v; else if(key=="end_mm")r.EndMm=v;
-                else if(key=="center_mm")r.CenterMm=v; else if(key=="normal")r.Normal=v; else r.XAxis=v;
+                double[] v = RequiredNumberArray(args, key, 3);
+                normalized.Add(key, CanonicalNumberList(args[key], 3, key));
+                if (key == "start_mm") r.StartMm = v;
+                else if (key == "through_mm") r.ThroughMm = v;
+                else if (key == "end_mm") r.EndMm = v;
+                else r.CenterMm = v;
+            }
+            if (args.ContainsKey("normal")) r.Normal = RequiredNumberArray(args, "normal", 3);
+            if (args.ContainsKey("x_axis"))
+            {
+                if (type == "arc" || args["x_axis"] != null)
+                    r.XAxis = RequiredNumberArray(args, "x_axis", 3);
             }
             foreach (string key in new string[] { "radius_mm", "start_angle_deg", "end_angle_deg" })
             {
                 if (!args.ContainsKey(key)) continue;
-                double v=RequiredFiniteNumber(args,key); normalized.Add(key,NormalizeNumberField(args[key],key));
-                if(key=="radius_mm")r.RadiusMm=v; else if(key=="start_angle_deg")r.StartAngleDeg=v; else r.EndAngleDeg=v;
+                double v = RequiredFiniteNumber(args, key);
+                normalized.Add(key, NormalizeNumberField(args[key], key));
+                if (key == "radius_mm") r.RadiusMm = v;
+                else if (key == "start_angle_deg") r.StartAngleDeg = v;
+                else r.EndAngleDeg = v;
             }
-            try { F20SpatialGeometry.FromRequest(r); }
+            if (type == "spline")
+            {
+                object rawPoints;
+                if (!args.TryGetValue("points_mm", out rawPoints))
+                    throw new BridgeException("INVALID_REQUEST", "points_mm is required");
+                System.Collections.IList pointList = rawPoints as System.Collections.IList;
+                if (pointList == null || pointList.Count < 2 || pointList.Count > 256)
+                    throw new BridgeException("INVALID_REQUEST", "points_mm must contain between 2 and 256 points");
+                double[][] points = new double[pointList.Count][];
+                List<object> normalizedPoints = new List<object>(pointList.Count);
+                for (int i = 0; i < pointList.Count; i++)
+                {
+                    System.Collections.IList coords = pointList[i] as System.Collections.IList;
+                    if (coords == null || coords.Count != 3)
+                        throw new BridgeException("INVALID_REQUEST", "each point in points_mm must be an array of 3 finite numbers");
+                    double[] pt = new double[3];
+                    List<object> normPt = new List<object>(3);
+                    for (int j = 0; j < 3; j++)
+                    {
+                        if (!M2Json.TryGetFiniteNumber(coords[j], out pt[j]))
+                            throw new BridgeException("INVALID_REQUEST", "points_mm coordinates must be finite numbers");
+                        normPt.Add(NormalizeNumberField(coords[j], "points_mm"));
+                    }
+                    points[i] = pt;
+                    normalizedPoints.Add(normPt);
+                }
+                r.PointsMm = points;
+                normalized.Add("points_mm", normalizedPoints);
+                if (args.ContainsKey("degree") && args["degree"] != null)
+                {
+                    int deg;
+                    if (!M2Json.TryGetInt(args, "degree", out deg) || deg < 1 || deg > 5)
+                        throw new BridgeException("INVALID_REQUEST", "degree must be an integer between 1 and 5");
+                    r.Degree = deg;
+                }
+            }
+            if (type == "helix")
+            {
+                r.PitchMm = RequiredPositiveNumber(args, "pitch_mm");
+                r.Turns = RequiredPositiveNumber(args, "turns");
+                normalized.Add("pitch_mm", NormalizeNumberField(args["pitch_mm"], "pitch_mm"));
+                normalized.Add("turns", NormalizeNumberField(args["turns"], "turns"));
+                if (args.ContainsKey("handedness") && args["handedness"] != null)
+                    r.Handedness = RequiredString(args, "handedness");
+            }
+            F20SpatialGeometry geom;
+            try { geom = F20SpatialGeometry.FromRequest(r); }
             catch (ArgumentException ex) { throw new BridgeException("INVALID_REQUEST", ex.Message); }
+            if (type == "circle" || type == "helix" || (type == "arc" && mode == "center"))
+            {
+                normalized["normal"] = CanonicalNumberList(geom.Normal, 3, "normal");
+                normalized["x_axis"] = CanonicalNumberList(geom.X, 3, "x_axis");
+            }
+            if (type == "spline")
+            {
+                normalized["degree"] = geom.Degree;
+            }
+            if (type == "helix")
+            {
+                normalized["handedness"] = geom.Handedness;
+            }
             return r;
         }
 
@@ -4665,7 +4750,14 @@ namespace NxSketchMcp.M2
                 throw new BridgeException("INVALID_REQUEST", "depth_mode must be blind or through");
             List<string> fields = new List<string>(new string[] { "operation_id", "ownership_id", "binding_epoch",
                 "revision_id", "target_body_id", "position_mm", "direction", "kind", "depth_mode" });
-            if (depthMode == "blind") fields.Add("hole_depth_mm");
+            bool hasTipAngle = args.ContainsKey("tip_angle_deg");
+            if (hasTipAngle && depthMode != "blind" && args["tip_angle_deg"] != null)
+                throw new BridgeException("INVALID_REQUEST", "tip_angle_deg is only allowed when depth_mode is blind");
+            if (depthMode == "blind")
+            {
+                fields.Add("hole_depth_mm");
+                if (hasTipAngle) fields.Add("tip_angle_deg");
+            }
             if (kind != "threaded") fields.Add("diameter_mm");
             if (kind == "counterbore") fields.AddRange(new string[] { "counterbore_diameter_mm", "counterbore_depth_mm" });
             if (kind == "countersink") fields.AddRange(new string[] { "countersink_diameter_mm", "countersink_angle_deg" });
@@ -4685,6 +4777,13 @@ namespace NxSketchMcp.M2
             request.TargetBodyId = NormalizeRequiredString(RequiredString(args, "target_body_id"), "target_body_id", 4096);
             request.Kind = kind; request.DepthMode = depthMode; request.PositionMm = point; request.Direction = direction;
             if (depthMode == "blind") request.HoleDepthMm = HolePositiveNumber(args, "hole_depth_mm");
+            if (depthMode == "blind" && hasTipAngle && args["tip_angle_deg"] != null)
+            {
+                double tipAngleDeg;
+                if (!M2Json.TryGetFiniteNumber(args["tip_angle_deg"], out tipAngleDeg) || tipAngleDeg < 0.0 || tipAngleDeg >= 180.0)
+                    throw new BridgeException("INVALID_REQUEST", "tip_angle_deg must be a finite number in [0, 180)");
+                request.TipAngleDeg = tipAngleDeg;
+            }
             if (kind != "threaded") request.DiameterMm = HolePositiveNumber(args, "diameter_mm");
             if (kind == "counterbore") {
                 request.CounterboreDiameterMm = HolePositiveNumber(args, "counterbore_diameter_mm");
@@ -4723,6 +4822,8 @@ namespace NxSketchMcp.M2
                     field == "counterbore_depth_mm" || field == "countersink_diameter_mm" || field == "countersink_angle_deg" ||
                     field == "pitch_mm" || field == "thread_depth_mm") normalized.Add(field, NormalizeNumberField(args[field], field));
             }
+            if (request.TipAngleDeg.HasValue)
+                normalized.Add("tip_angle_deg", NormalizeNumberField(args["tip_angle_deg"], "tip_angle_deg"));
             if (kind == "threaded") { normalized.Add("thread_standard", request.ThreadStandard); normalized.Add("thread_size", request.ThreadSize); normalized.Add("radial_engage", request.RadialEngage); normalized.Add("hand", request.Hand); }
             request.FeatureName = OptionalFeatureName(args);
             if (request.FeatureName != null) normalized.Add("feature_name", request.FeatureName);
@@ -4739,12 +4840,19 @@ namespace NxSketchMcp.M2
         private static M7ThreadRequest ParseM7ThreadRequest(Dictionary<string, object> args,
             string revisionId, string owner, int epoch, out Dictionary<string, object> normalized)
         {
+            bool hasAxis = args.ContainsKey("axis");
+            bool hasAxisDir = args.ContainsKey("axis_direction");
+            if (hasAxis == hasAxisDir)
+                throw new BridgeException("INVALID_REQUEST", "Specify exactly one of axis or axis_direction.");
             RequireExactKeysWithOptionalFeatureName(args, new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "target_body_id",
-                "axis", "axis_origin_mm", "start_mm", "length_mm", "handedness", "direction", "major_diameter_mm", "minor_diameter_mm", "pitch_mm" },
+                hasAxisDir ? "axis_direction" : "axis", "axis_origin_mm", "start_mm", "length_mm", "handedness", "direction", "major_diameter_mm", "minor_diameter_mm", "pitch_mm" },
                 "operation.prepare_thread params");
-            normalized = NormalizeM7Common(args, revisionId, owner, epoch);
+            double[] unitAxis;
+            normalized = NormalizeM7Common(args, revisionId, owner, epoch, out unitAxis);
             M7ThreadRequest request = new M7ThreadRequest {
-                RevisionId = revisionId, TargetBodyId = (string)normalized["target_body_id"], Axis = (string)normalized["axis"],
+                RevisionId = revisionId, TargetBodyId = (string)normalized["target_body_id"],
+                Axis = hasAxis ? (string)normalized["axis"] : null,
+                AxisDirection = hasAxisDir ? unitAxis : null,
                 AxisOriginMm = RequiredNumberArray(args, "axis_origin_mm", 3), StartMm = RequiredM7Number(args, "start_mm", false),
                 LengthMm = RequiredM7Number(args, "length_mm", true), Handedness = (string)normalized["handedness"],
                 Direction = RequiredString(args, "direction"), MajorDiameterMm = RequiredM7Number(args, "major_diameter_mm", true),
@@ -4765,22 +4873,30 @@ namespace NxSketchMcp.M2
         private static M7HelicalGrooveRequest ParseM7GrooveRequest(Dictionary<string, object> args,
             string revisionId, string owner, int epoch, out Dictionary<string, object> normalized)
         {
-            RequireExactKeysWithOptionalFeatureName(args, new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "target_body_id", "axis", "axis_origin_mm",
+            bool hasAxis = args.ContainsKey("axis");
+            bool hasAxisDir = args.ContainsKey("axis_direction");
+            if (hasAxis == hasAxisDir)
+                throw new BridgeException("INVALID_REQUEST", "Specify exactly one of axis or axis_direction.");
+            RequireExactKeysWithOptionalFeatureName(args, new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "target_body_id",
+                hasAxisDir ? "axis_direction" : "axis", "axis_origin_mm",
                 "start_mm", "length_mm", "handedness", "lead_mm", "root_diameter_mm", "reference_diameter_mm", "outer_diameter_mm", "space_width_mm", "flank_angle_deg", "phase_deg" },
                 "operation.prepare_helical_groove params");
-            normalized = NormalizeM7Common(args, revisionId, owner, epoch);
+            double[] unitAxis;
+            normalized = NormalizeM7Common(args, revisionId, owner, epoch, out unitAxis);
             M7HelicalGrooveRequest request = new M7HelicalGrooveRequest {
-                RevisionId = revisionId, TargetBodyId = (string)normalized["target_body_id"], Axis = (string)normalized["axis"],
+                RevisionId = revisionId, TargetBodyId = (string)normalized["target_body_id"],
+                Axis = hasAxis ? (string)normalized["axis"] : null,
+                AxisDirection = hasAxisDir ? unitAxis : null,
                 AxisOriginMm = RequiredNumberArray(args, "axis_origin_mm", 3), StartMm = RequiredM7Number(args, "start_mm", false),
                 LengthMm = RequiredM7Number(args, "length_mm", true), Handedness = (string)normalized["handedness"],
                 LeadMm = RequiredM7Number(args, "lead_mm", true), RootDiameterMm = RequiredM7Number(args, "root_diameter_mm", true),
                 ReferenceDiameterMm = RequiredM7Number(args, "reference_diameter_mm", true), OuterDiameterMm = RequiredM7Number(args, "outer_diameter_mm", true),
-                SpaceWidthMm = RequiredM7Number(args, "space_width_mm", true), FlankAngleDeg = RequiredM7Number(args, "flank_angle_deg", true),
+                SpaceWidthMm = RequiredM7Number(args, "space_width_mm", true), FlankAngleDeg = RequiredM7Number(args, "flank_angle_deg", false),
                 PhaseDeg = RequiredM7Number(args, "phase_deg", false), FeatureName = OptionalFeatureName(args)
             };
             if (!(request.RootDiameterMm < request.ReferenceDiameterMm && request.ReferenceDiameterMm < request.OuterDiameterMm) ||
-                request.FlankAngleDeg >= 45.0 || Math.Abs(request.PhaseDeg) > 360.0 || request.LengthMm / request.LeadMm > 50.0)
-                throw new BridgeException("INVALID_REQUEST", "groove diameters must increase; angle <45 degrees; |phase| <=360 degrees; length/lead <=50");
+                request.FlankAngleDeg < 0.0 || request.FlankAngleDeg >= 45.0 || Math.Abs(request.PhaseDeg) > 360.0 || request.LengthMm / request.LeadMm > 50.0)
+                throw new BridgeException("INVALID_REQUEST", "groove diameters must increase; 0 <= flank_angle_deg < 45; |phase| <=360 degrees; length/lead <=50");
             double tangent = Math.Tan(request.FlankAngleDeg * Math.PI / 180.0);
             double rootHalf = request.SpaceWidthMm / 2.0 + (request.RootDiameterMm - request.ReferenceDiameterMm) / 2.0 * tangent;
             double outerWidth = request.SpaceWidthMm + (request.OuterDiameterMm - request.ReferenceDiameterMm) * tangent;
@@ -4792,22 +4908,55 @@ namespace NxSketchMcp.M2
             return request;
         }
 
-        private static Dictionary<string, object> NormalizeM7Common(Dictionary<string, object> args, string revisionId, string owner, int epoch)
+        private static Dictionary<string, object> NormalizeM7Common(Dictionary<string, object> args, string revisionId, string owner, int epoch, out double[] unitAxis)
         {
-            string axis = RequiredString(args, "axis"), handedness = RequiredString(args, "handedness");
-            if (axis != "X" && axis != "Y" && axis != "Z") throw new BridgeException("INVALID_REQUEST", "axis must be X, Y, or Z");
+            bool hasAxis = args.ContainsKey("axis");
+            bool hasAxisDir = args.ContainsKey("axis_direction");
+            if (hasAxis == hasAxisDir)
+                throw new BridgeException("INVALID_REQUEST", "Specify exactly one of axis or axis_direction.");
+            string axis = null;
+            unitAxis = null;
+            if (hasAxis)
+            {
+                axis = RequiredString(args, "axis");
+                if (axis != "X" && axis != "Y" && axis != "Z")
+                    throw new BridgeException("INVALID_REQUEST", "axis must be X, Y, or Z");
+            }
+            else
+            {
+                double[] rawDir = RequiredNumberArray(args, "axis_direction", 3);
+                double scale = Math.Max(Math.Abs(rawDir[0]), Math.Max(Math.Abs(rawDir[1]), Math.Abs(rawDir[2])));
+                if (Double.IsNaN(scale) || Double.IsInfinity(scale) || scale <= 0.0)
+                    throw new BridgeException("INVALID_REQUEST", "axis_direction must be a nonzero finite vector");
+                double sx = rawDir[0] / scale;
+                double sy = rawDir[1] / scale;
+                double sz = rawDir[2] / scale;
+                double norm = Math.Sqrt(sx * sx + sy * sy + sz * sz);
+                if (Double.IsNaN(norm) || Double.IsInfinity(norm) || norm <= 0.0)
+                    throw new BridgeException("INVALID_REQUEST", "axis_direction must be a nonzero finite vector");
+                double ux = sx / norm;
+                double uy = sy / norm;
+                double uz = sz / norm;
+                if (Double.IsNaN(ux) || Double.IsInfinity(ux) || Double.IsNaN(uy) || Double.IsInfinity(uy) || Double.IsNaN(uz) || Double.IsInfinity(uz))
+                    throw new BridgeException("INVALID_REQUEST", "axis_direction must be a nonzero finite vector");
+                unitAxis = new double[] { ux, uy, uz };
+            }
+            string handedness = RequiredString(args, "handedness");
             if (handedness != "right" && handedness != "left") throw new BridgeException("INVALID_REQUEST", "handedness must be right or left");
             double[] origin = RequiredNumberArray(args, "axis_origin_mm", 3);
             foreach (double value in origin) if (Math.Abs(value) > 1000000.0)
                 throw new BridgeException("INVALID_REQUEST", "axis_origin_mm coordinates must be within +/-1000000 mm");
             RequiredM7Number(args, "start_mm", false); RequiredM7Number(args, "length_mm", true);
-            return new Dictionary<string, object>(StringComparer.Ordinal) {
+            Dictionary<string, object> normalized = new Dictionary<string, object>(StringComparer.Ordinal) {
                 { "ownership_id", owner }, { "binding_epoch", epoch }, { "revision_id", revisionId },
                 { "target_body_id", NormalizeRequiredString(RequiredString(args, "target_body_id"), "target_body_id", 4096) },
-                { "axis", axis }, { "axis_origin_mm", CanonicalNumberList(args["axis_origin_mm"], 3, "axis_origin_mm") },
+                { "axis_origin_mm", CanonicalNumberList(args["axis_origin_mm"], 3, "axis_origin_mm") },
                 { "start_mm", NormalizeNumberField(args["start_mm"], "start_mm") },
                 { "length_mm", NormalizeNumberField(args["length_mm"], "length_mm") }, { "handedness", handedness }
             };
+            if (hasAxis) normalized.Add("axis", axis);
+            else normalized.Add("axis_direction", CanonicalNumberList(unitAxis, 3, "axis_direction"));
+            return normalized;
         }
 
         private static double RequiredM7Number(Dictionary<string, object> args, string name, bool positive)

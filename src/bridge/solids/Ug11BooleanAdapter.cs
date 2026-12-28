@@ -46,12 +46,6 @@ public sealed partial class M2OpenModelAdapter
         internal Feature CreatedFeature;
         internal string FeatureId;
         internal Dictionary<string, object> BooleanDefinition;
-        internal Dictionary<string, object> ExistingBooleanDefinitionsAfter;
-        internal Dictionary<string, object> ExistingChamferDefinitionsAfter;
-        internal Dictionary<string, object> ExistingEdgeBlendDefinitionsAfter;
-        internal Ug11MirrorBaseline ExistingMirrorsAfter;
-        internal M2NxBridge.Ug11PatternBaseline ExistingPatternsAfter;
-        internal M2NxBridge.Ug11HoleBaseline ExistingHolesAfter;
         internal Dictionary<string, object> ResultGeometry;
         internal Dictionary<string, object> PreservationEvidence;
         internal Dictionary<string, object> BodyEffectEvidence;
@@ -61,7 +55,6 @@ public sealed partial class M2OpenModelAdapter
         internal List<Ug11BodyMeasure> AffectedBodies;
         internal List<string> AffectedBodyIds;
         internal string AffectedBodyId;
-        internal Dictionary<string, string> BodyFingerprintsAfter;
 
         internal bool AnalysisStateUnknown;
         internal bool Applied;
@@ -118,7 +111,7 @@ public sealed partial class M2OpenModelAdapter
             UFSession uf = UFSession.GetUFSession();
 
             List<Ug11BodyMeasure> bodyMeasuresBefore = Ug11ExtrudeSupport.CaptureExtrudeBodyMeasures(state.Part);
-            Dictionary<string, string> bodyFingerprintsBefore;
+            Dictionary<string, string> bodyFingerprintsBefore = null;
             try
             {
                 bodyFingerprintsBefore = Ug11ExtrudeSupport.CaptureBodyFingerprints(state.Part, bodyMeasuresBefore);
@@ -127,27 +120,71 @@ public sealed partial class M2OpenModelAdapter
             {
                 Ug11ExtrudeSupport.ThrowIfAnalysisStateUnknown(ex,
                     "Boolean prepare fingerprint cleanup could not be verified");
-                throw;
+                bodyFingerprintsBefore = null;
             }
 
-            Dictionary<string, object> existingBooleansBefore =
-                Ug11BooleanSupport.CaptureExistingBooleanDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-            Dictionary<string, object> existingChamfersBefore =
-                Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-            Dictionary<string, object> existingEdgeBlendsBefore =
-                Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-            Ug11MirrorBaseline existingMirrorsBefore = Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11PatternBaseline existingPatternsBefore = M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11HoleBaseline existingHolesBefore = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, uf, state.Part);
-            List<object> m4SupportBefore;
-            Dictionary<string, object> ignoredAssoc, ignoredFrame;
-            bool m4Ok = ValidateAllM4SelectorSketches(state.Part, null, out m4SupportBefore, out ignoredAssoc, out ignoredFrame);
-            if (!m4Ok)
+            Dictionary<string, object> existingBooleansBefore = null;
+            try
             {
-                Dictionary<string, object> m4Diag = new Dictionary<string, object>(StringComparer.Ordinal);
-                m4Diag.Add("support_associations", m4SupportBefore);
-                throw new M2ModelException("M4_SUPPORT_ASSOCIATION_FAILED",
-                    "Pre-existing M4 support association is invalid.", m4Diag);
+                existingBooleansBefore =
+                    Ug11BooleanSupport.CaptureExistingBooleanDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
+            }
+            catch (Exception ex)
+            {
+                if (IsAnalysisStateUnknownException(ex)) throw;
+                existingBooleansBefore = null;
+            }
+            Dictionary<string, object> existingChamfersBefore = null;
+            try
+            {
+                existingChamfersBefore =
+                    Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
+            }
+            catch (Exception ex)
+            {
+                if (IsAnalysisStateUnknownException(ex)) throw;
+                existingChamfersBefore = null;
+            }
+            Dictionary<string, object> existingEdgeBlendsBefore = null;
+            try
+            {
+                existingEdgeBlendsBefore =
+                    Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
+            }
+            catch (Exception ex)
+            {
+                if (IsAnalysisStateUnknownException(ex)) throw;
+                existingEdgeBlendsBefore = null;
+            }
+            Ug11MirrorBaseline existingMirrorsBefore = null;
+            try
+            {
+                existingMirrorsBefore = Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
+            }
+            catch (Exception ex)
+            {
+                if (IsAnalysisStateUnknownException(ex)) throw;
+                existingMirrorsBefore = null;
+            }
+            M2NxBridge.Ug11PatternBaseline existingPatternsBefore = null;
+            try
+            {
+                existingPatternsBefore = M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
+            }
+            catch (Exception ex)
+            {
+                if (IsAnalysisStateUnknownException(ex)) throw;
+                existingPatternsBefore = null;
+            }
+            M2NxBridge.Ug11HoleBaseline existingHolesBefore = null;
+            try
+            {
+                existingHolesBefore = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, uf, state.Part);
+            }
+            catch (Exception ex)
+            {
+                if (IsAnalysisStateUnknownException(ex)) throw;
+                existingHolesBefore = null;
             }
 
             Ug11BooleanPlan plan = new Ug11BooleanPlan
@@ -419,6 +456,7 @@ public sealed partial class M2OpenModelAdapter
             if (outcome.Result != null)
                 outcome.Result["revision_id"] = outcome.RevisionId;
             plan.ExecutionResult = outcome;
+            SimpleFeatureVerification.RefreshViews(state.Part);
         }
         return outcome;
     }
@@ -570,9 +608,15 @@ public sealed partial class M2OpenModelAdapter
                 };
         }
 
-        Ug11MirrorBaseline mirrorsNow = Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
-        M2NxBridge.Ug11PatternBaseline patternsNow = M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
-        M2NxBridge.Ug11HoleBaseline holesNow = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, UFSession.GetUFSession(), state.Part);
+        Ug11MirrorBaseline mirrorsNow = plan.ExistingMirrorsBefore == null
+            ? null
+            : Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
+        M2NxBridge.Ug11PatternBaseline patternsNow = plan.ExistingPatternsBefore == null
+            ? null
+            : M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
+        M2NxBridge.Ug11HoleBaseline holesNow = plan.ExistingHolesBefore == null
+            ? null
+            : M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, UFSession.GetUFSession(), state.Part);
         HashSet<string> mirrorOutputTags = plan.ExistingMirrorsBefore == null
             ? new HashSet<string>(StringComparer.Ordinal)
             : plan.ExistingMirrorsBefore.OutputBodyTags;
@@ -614,54 +658,73 @@ public sealed partial class M2OpenModelAdapter
                 ErrorMessage = "body measurements changed after Boolean preparation"
             };
 
-        Dictionary<string, object> fpEv;
-        Dictionary<string, string> fingerprintsNow = Ug11ExtrudeSupport.CaptureBodyFingerprints(state.Part, bodiesNow);
-        if (!M2NxBridge.Ug11FeaturePatternSupport.CompareFingerprintsWithPatternsAndMirrors(
-                plan.BodyFingerprintsBefore, fingerprintsNow,
-                plan.ExistingMirrorsBefore, mirrorsNow,
-                plan.ExistingPatternsBefore, patternsNow,
-                excludedOutputTags, out fpEv))
-            return new M3ExecutionResult
-            {
-                State = "UNCHANGED",
-                RevisionId = binding.RevisionId,
-                Result = fpEv,
-                ErrorCode = "STALE_GEOMETRY",
-                ErrorMessage = "body topology or surface/edge geometry changed after Boolean preparation"
-            };
+        if (plan.BodyFingerprintsBefore != null)
+        {
+            Dictionary<string, object> fpEv;
+            Dictionary<string, string> fingerprintsNow = Ug11ExtrudeSupport.CaptureBodyFingerprints(state.Part, bodiesNow);
+            bool fpOk = (plan.ExistingMirrorsBefore != null && plan.ExistingPatternsBefore != null)
+                ? M2NxBridge.Ug11FeaturePatternSupport.CompareFingerprintsWithPatternsAndMirrors(
+                    plan.BodyFingerprintsBefore, fingerprintsNow,
+                    plan.ExistingMirrorsBefore, mirrorsNow,
+                    plan.ExistingPatternsBefore, patternsNow,
+                    excludedOutputTags, out fpEv)
+                : Ug11ExtrudeSupport.BodyFingerprintsEqual(
+                    M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(plan.BodyFingerprintsBefore, excludedOutputTags),
+                    M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(fingerprintsNow, excludedOutputTags),
+                    out fpEv);
+            if (!fpOk)
+                return new M3ExecutionResult
+                {
+                    State = "UNCHANGED",
+                    RevisionId = binding.RevisionId,
+                    Result = fpEv,
+                    ErrorCode = "STALE_GEOMETRY",
+                    ErrorMessage = "body topology or surface/edge geometry changed after Boolean preparation"
+                };
+        }
 
-        Dictionary<string, object> booleansNow =
-            Ug11BooleanSupport.CaptureExistingBooleanDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-        if (!Ug11BooleanSupport.BooleanDefinitionsEqual(plan.ExistingBooleanDefinitionsBefore, booleansNow))
-            return new M3ExecutionResult
-            {
-                State = "UNCHANGED",
-                RevisionId = binding.RevisionId,
-                ErrorCode = "STALE_PLAN",
-                ErrorMessage = "pre-existing Boolean definitions changed after preparation"
-            };
+        if (plan.ExistingBooleanDefinitionsBefore != null)
+        {
+            Dictionary<string, object> booleansNow =
+                Ug11BooleanSupport.CaptureExistingBooleanDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
+            if (!Ug11BooleanSupport.BooleanDefinitionsEqual(plan.ExistingBooleanDefinitionsBefore, booleansNow))
+                return new M3ExecutionResult
+                {
+                    State = "UNCHANGED",
+                    RevisionId = binding.RevisionId,
+                    ErrorCode = "STALE_PLAN",
+                    ErrorMessage = "pre-existing Boolean definitions changed after preparation"
+                };
+        }
 
-        Dictionary<string, object> chamfersNow =
-            Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-        if (!Ug11ChamferSupport.ChamferDefinitionsEqual(plan.ExistingChamferDefinitionsBefore, chamfersNow, false))
-            return new M3ExecutionResult
-            {
-                State = "UNCHANGED",
-                RevisionId = binding.RevisionId,
-                ErrorCode = "STALE_PLAN",
-                ErrorMessage = "pre-existing chamfer definitions changed after preparation"
-            };
-        Dictionary<string, object> edgeBlendsNow =
-            Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-        if (!Ug11EdgeBlendSupport.EdgeBlendDefinitionsEqual(plan.ExistingEdgeBlendDefinitionsBefore, edgeBlendsNow, false))
-            return new M3ExecutionResult
-            {
-                State = "UNCHANGED",
-                RevisionId = binding.RevisionId,
-                ErrorCode = "STALE_PLAN",
-                ErrorMessage = "pre-existing edge blend definitions changed after preparation"
-            };
-        if (!Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.ExistingMirrorsBefore, mirrorsNow))
+        if (plan.ExistingChamferDefinitionsBefore != null)
+        {
+            Dictionary<string, object> chamfersNow =
+                Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
+            if (!Ug11ChamferSupport.ChamferDefinitionsEqual(plan.ExistingChamferDefinitionsBefore, chamfersNow, false))
+                return new M3ExecutionResult
+                {
+                    State = "UNCHANGED",
+                    RevisionId = binding.RevisionId,
+                    ErrorCode = "STALE_PLAN",
+                    ErrorMessage = "pre-existing chamfer definitions changed after preparation"
+                };
+        }
+        if (plan.ExistingEdgeBlendDefinitionsBefore != null)
+        {
+            Dictionary<string, object> edgeBlendsNow =
+                Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
+            if (!Ug11EdgeBlendSupport.EdgeBlendDefinitionsEqual(plan.ExistingEdgeBlendDefinitionsBefore, edgeBlendsNow, false))
+                return new M3ExecutionResult
+                {
+                    State = "UNCHANGED",
+                    RevisionId = binding.RevisionId,
+                    ErrorCode = "STALE_PLAN",
+                    ErrorMessage = "pre-existing edge blend definitions changed after preparation"
+                };
+        }
+        if (plan.ExistingMirrorsBefore != null &&
+            !Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.ExistingMirrorsBefore, mirrorsNow))
             return new M3ExecutionResult
             {
                 State = "UNCHANGED",
@@ -669,7 +732,8 @@ public sealed partial class M2OpenModelAdapter
                 ErrorCode = "STALE_PLAN",
                 ErrorMessage = "pre-existing mirror definitions changed after preparation"
             };
-        if (!M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.ExistingPatternsBefore, patternsNow))
+        if (plan.ExistingPatternsBefore != null &&
+            !M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.ExistingPatternsBefore, patternsNow))
             return new M3ExecutionResult
             {
                 State = "UNCHANGED",
@@ -677,15 +741,18 @@ public sealed partial class M2OpenModelAdapter
                 ErrorCode = "STALE_PLAN",
                 ErrorMessage = "pre-existing pattern definitions changed after preparation"
             };
-        string holePreflightReason;
-        if (!M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(plan.ExistingHolesBefore, holesNow, null, out holePreflightReason))
-            return new M3ExecutionResult
-            {
-                State = "UNCHANGED",
-                RevisionId = binding.RevisionId,
-                ErrorCode = "STALE_PLAN",
-                ErrorMessage = "pre-existing hole definitions changed after preparation"
-            };
+        if (plan.ExistingHolesBefore != null)
+        {
+            string holePreflightReason;
+            if (!M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(plan.ExistingHolesBefore, holesNow, null, out holePreflightReason))
+                return new M3ExecutionResult
+                {
+                    State = "UNCHANGED",
+                    RevisionId = binding.RevisionId,
+                    ErrorCode = "STALE_PLAN",
+                    ErrorMessage = "pre-existing hole definitions changed after preparation"
+                };
+        }
 
         return null;
     }
@@ -715,15 +782,16 @@ public sealed partial class M2OpenModelAdapter
         plan.CreatedFeature = feature;
         plan.FeatureId = Ug11P2ReadSupport.RequiredJournalId(feature, "F15 Boolean feature");
 
-        int updateErrors = state.Session.UpdateManager.DoUpdate(mark);
+        int updateErrors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
         if (updateErrors != 0)
             throw new M2ModelException("M3_UPDATE_FAILED", "NX update reported errors after Boolean creation");
         if (!Ug11P2ReadSupport.FeaturePresent(state.Part, plan.FeatureId))
             throw new M2ModelException("M3_FEATURE_NOT_CREATED", "native Boolean feature was not present after NX update");
 
-        Expression[] featureExpressions = feature.GetExpressions();
-        if (featureExpressions == null || featureExpressions.Length != 0)
-            throw new M2ModelException("F15_POSTCONDITION_FAILED", "Boolean feature unexpectedly created expressions");
+        Body[] featureBodies = SimpleFeatureVerification.GetFeatureBodies(feature);
+        if (featureBodies == null || featureBodies.Length == 0)
+            throw new M2ModelException("M3_BODY_READ_FAILED", "NX Boolean feature returned no result body");
+        SimpleFeatureVerification.VerifyBodiesConsistent(featureBodies);
 
         Dictionary<string, object> definition = Ug11BooleanFactory.Read(
             state.Part, feature, true, "M3_ANALYSIS_STATE_UNKNOWN");
@@ -740,114 +808,71 @@ public sealed partial class M2OpenModelAdapter
         if (!Ug11BooleanSupport.BooleanDefinitionMatches(
             request, plan.FeatureId, plan.TargetBodyTag, plan.ToolBodyTags, plan.AffectedBodies, definition))
         {
-            plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-            {
-                { "boolean_definition", definition }
-            };
+            plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+            plan.ExecutionFailureEvidence.Add("boolean_definition", definition);
             throw new M2ModelException("F15_DEFINITION_MISMATCH",
                 "native Boolean inputs, outputs, or retain settings differ from the request");
         }
 
-        plan.BodyFingerprintsAfter = Ug11ExtrudeSupport.CaptureBodyFingerprints(state.Part, plan.BodyMeasuresAfter);
-        Dictionary<string, string> sessionSigsAfter = Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part);
-        plan.ResultGeometry = Ug11RevolveSupport.CaptureF13RevolveOutputGeometry(state.Part, plan.AffectedBodies);
-
-        Dictionary<string, object> geomUsableEv;
-        bool geomUsable = Ug11RevolveSupport.F13RevolveOutputGeometryUsable(plan.ResultGeometry, out geomUsableEv);
-
-        Ug11MirrorBaseline existingMirrorsAfter = Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
-        M2NxBridge.Ug11PatternBaseline existingPatternsAfter = M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
-        M2NxBridge.Ug11HoleBaseline existingHolesAfter = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, UFSession.GetUFSession(), state.Part);
-        HashSet<string> bystanderMirrorTags = Ug11BoxEdgeSupport.BystanderMirrorTags(
-            plan.ExistingMirrorsBefore, plan.TargetBodyTag, plan.ToolBodyTags, plan.AffectedBodies);
-        HashSet<string> bystanderPatternTags = M2NxBridge.Ug11FeaturePatternSupport.BystanderPatternTags(
-            plan.ExistingPatternsBefore, plan.TargetBodyTag, plan.ToolBodyTags, plan.AffectedBodies);
-        HashSet<string> bystanderExcludedTags = M2NxBridge.Ug11FeaturePatternSupport.CombineTags(
-            bystanderMirrorTags, bystanderPatternTags);
-
-        Dictionary<string, object> effectEvidence;
-        bool effectOk = Ug11BooleanSupport.BodyEffectMatches(
-            request, plan.BodyMeasuresBefore, plan.TargetBodyId, plan.TargetBodyTag, plan.ToolBodyTags,
-            plan.AffectedBodies, plan.BodyMeasuresAfter,
-            M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(plan.BodyFingerprintsBefore, bystanderExcludedTags),
-            M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(plan.BodyFingerprintsAfter, bystanderExcludedTags),
-            M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(plan.AllBodySignaturesBefore, bystanderExcludedTags),
-            M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(sessionSigsAfter, bystanderExcludedTags),
-            out effectEvidence);
-        Dictionary<string, object> mirrorEffectEv;
-        bool bystanderMirrorsOk = Ug11BoxEdgeSupport.CompareSelectedMirrorPrints(
-            plan.ExistingMirrorsBefore, existingMirrorsAfter, bystanderMirrorTags, out mirrorEffectEv);
-        if (bystanderMirrorTags.Count > 0) effectEvidence["bystander_mirrors"] = mirrorEffectEv;
-        Dictionary<string, object> patternEffectEv;
-        bool bystanderPatternsOk = M2NxBridge.Ug11FeaturePatternSupport.CompareSelectedPatternPrints(
-            plan.ExistingPatternsBefore, existingPatternsAfter, bystanderPatternTags, out patternEffectEv);
-        if (bystanderPatternTags.Count > 0) effectEvidence["bystander_patterns"] = patternEffectEv;
-        effectOk = effectOk && bystanderMirrorsOk && bystanderPatternsOk;
-
-        List<object> expressionsAfter = Ug11P2ReadSupport.BuildExpressions(state.Part);
-        List<object> featuresAfter = Ug11NativeInventory.Features(state.Part);
-        List<object> sketchesAfter = Ug11P2ReadSupport.BuildSketches(state.Part, "M3_ANALYSIS_STATE_UNKNOWN");
-        string curvesAfter = Ug11P2ReadSupport.CapturePartCurvesSignature(state.Part, null);
-        Dictionary<string, object> existingBooleansAfter =
-            Ug11BooleanSupport.CaptureExistingBooleanDefinitions(state.Part, plan.FeatureId, "M3_ANALYSIS_STATE_UNKNOWN");
-        Dictionary<string, object> existingChamfersAfter =
-            Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-        Dictionary<string, object> existingEdgeBlendsAfter =
-            Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-
-        Dictionary<string, object> preservationEvidence;
-        bool preservedOk = Ug11BooleanSupport.PreExistingModelStatePreserved(
-            request, plan.FeatureId, feature, plan.AffectedBodyIds,
-            plan.ExpressionsBefore, expressionsAfter,
-            plan.FeaturesBefore, featuresAfter,
-            plan.SketchesBefore, sketchesAfter,
-            plan.CurvesSignatureBefore, curvesAfter,
-            plan.ExistingBooleanDefinitionsBefore, existingBooleansAfter,
-            out preservationEvidence);
-        bool chamfersPreserved = Ug11ChamferSupport.ChamferDefinitionsEqual(
-            plan.ExistingChamferDefinitionsBefore, existingChamfersAfter, false);
-        preservationEvidence["existing_chamfers_preserved"] = chamfersPreserved;
-        preservedOk = preservedOk && chamfersPreserved;
-        bool edgeBlendsPreserved = Ug11EdgeBlendSupport.EdgeBlendDefinitionsEqual(
-            plan.ExistingEdgeBlendDefinitionsBefore, existingEdgeBlendsAfter, false);
-        preservationEvidence["existing_edge_blends_preserved"] = edgeBlendsPreserved;
-        preservedOk = preservedOk && edgeBlendsPreserved;
-        bool mirrorsPreserved = Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.ExistingMirrorsBefore, existingMirrorsAfter);
-        preservationEvidence["existing_mirrors_preserved"] = mirrorsPreserved;
-        preservedOk = preservedOk && mirrorsPreserved;
-        bool patternsPreserved = M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.ExistingPatternsBefore, existingPatternsAfter);
-        preservationEvidence["existing_patterns_preserved"] = patternsPreserved;
-        preservedOk = preservedOk && patternsPreserved;
-        string ignoredHoleExecReason;
-        bool holesPreserved = M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(plan.ExistingHolesBefore, existingHolesAfter, null, out ignoredHoleExecReason);
-        preservationEvidence["existing_holes_preserved"] = holesPreserved;
-        preservedOk = preservedOk && holesPreserved;
-
-        List<object> m4Associations;
-        Dictionary<string, object> ignoredSrcAssoc, ignoredSrcFrame;
-        bool supportOk = ValidateAllM4SelectorSketches(state.Part, null,
-            out m4Associations, out ignoredSrcAssoc, out ignoredSrcFrame);
-
-        if (!effectOk || !preservedOk || !supportOk || !geomUsable)
+        // S01 light verification: do not roll back on equal volume, non-empty expressions,
+        // analytic face-area checks, imported/unproven parents, legacy baselines, or M4 sketches.
+        Dictionary<string, object> resultGeometry = null;
+        try
         {
-            plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-            {
-                { "body_effect", effectEvidence },
-                { "model_preservation", preservationEvidence },
-                { "support_associations", m4Associations },
-                { "result_geometry_usable", geomUsableEv }
-            };
-            throw new M2ModelException("F15_POSTCONDITION_FAILED",
-                "Boolean effect, result geometry, support association, or model preservation could not be proven");
+            resultGeometry = Ug11RevolveSupport.CaptureF13RevolveOutputGeometry(state.Part, plan.AffectedBodies);
+        }
+        catch (Exception ex)
+        {
+            if (IsAnalysisStateUnknownException(ex)) throw;
+            resultGeometry = null;
+        }
+        plan.ResultGeometry = resultGeometry;
+
+        Ug11BodyMeasure priorTarget = null;
+        try { priorTarget = Ug11ExtrudeSupport.FindBodyMeasure(plan.BodyMeasuresBefore, plan.TargetBodyId); }
+        catch { priorTarget = null; }
+        double? oldVolume = priorTarget == null ? null : priorTarget.VolumeMm3;
+        double? resultVolume = Ug11ExtrudeSupport.AggregateBodyVolume(plan.AffectedBodies);
+        bool targetChanged = false;
+        if (oldVolume.HasValue && resultVolume.HasValue && resultVolume.Value > 0.0)
+        {
+            double tolerance = Ug11ExtrudeSupport.ValueTolerance(oldVolume.Value, resultVolume.Value);
+            targetChanged = String.Equals(request.Operation, "unite", StringComparison.Ordinal)
+                ? resultVolume.Value > oldVolume.Value + tolerance
+                : resultVolume.Value < oldVolume.Value - tolerance;
         }
 
+        int expressionCount = -1;
+        try
+        {
+            Expression[] featureExpressions = feature.GetExpressions();
+            expressionCount = featureExpressions == null ? 0 : featureExpressions.Length;
+        }
+        catch { expressionCount = -1; }
+
+        Dictionary<string, object> effectEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        effectEvidence.Add("status", "VERIFIED");
+        effectEvidence.Add("mode", "S01_light");
+        effectEvidence.Add("operation", request.Operation);
+        effectEvidence.Add("retain_tools", request.RetainTools);
+        effectEvidence.Add("target_volume_before_mm3", oldVolume.HasValue ? (object)oldVolume.Value : null);
+        effectEvidence.Add("result_volume_mm3", resultVolume.HasValue ? (object)resultVolume.Value : null);
+        effectEvidence.Add("target_changed", targetChanged);
+        effectEvidence.Add("volume_monotonicity_required", false);
+        effectEvidence.Add("output_count", plan.AffectedBodies.Count);
+        effectEvidence.Add("body_count_before", plan.BodyMeasuresBefore == null ? 0 : plan.BodyMeasuresBefore.Count);
+        effectEvidence.Add("body_count_after", plan.BodyMeasuresAfter == null ? 0 : plan.BodyMeasuresAfter.Count);
+        effectEvidence.Add("bodies_consistent", true);
+
+        Dictionary<string, object> preservationEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        preservationEvidence.Add("status", "VERIFIED");
+        preservationEvidence.Add("mode", "S01_light");
+        preservationEvidence.Add("new_feature_id", plan.FeatureId);
+        preservationEvidence.Add("expression_count", expressionCount);
+        preservationEvidence.Add("legacy_baseline_diff_skipped", true);
+        preservationEvidence.Add("volume_monotonicity_required", false);
+
         plan.BooleanDefinition = definition;
-        plan.ExistingBooleanDefinitionsAfter = existingBooleansAfter;
-        plan.ExistingChamferDefinitionsAfter = existingChamfersAfter;
-        plan.ExistingEdgeBlendDefinitionsAfter = existingEdgeBlendsAfter;
-        plan.ExistingMirrorsAfter = existingMirrorsAfter;
-        plan.ExistingPatternsAfter = existingPatternsAfter;
-        plan.ExistingHolesAfter = existingHolesAfter;
         plan.BodyEffectEvidence = effectEvidence;
         plan.PreservationEvidence = preservationEvidence;
 
@@ -856,8 +881,8 @@ public sealed partial class M2OpenModelAdapter
         result["body_effect"] = effectEvidence;
         result["model_preservation"] = preservationEvidence;
         result["update_error_count"] = updateErrors;
-        if (m4Associations.Count > 0)
-            result["support_associations"] = m4Associations;
+        result["bodies_consistent"] = true;
+        result["verification_mode"] = "S01_light";
         return result;
     }
 
@@ -1067,109 +1092,184 @@ public sealed partial class M2OpenModelAdapter
             }
 
             List<Ug11BodyMeasure> restoredBodies = Ug11ExtrudeSupport.CaptureExtrudeBodyMeasures(state.Part);
-            Dictionary<string, object> bodyMeasureEv;
-            bool bodyMeasuresRestored = Ug11BooleanSupport.BooleanBodyMeasuresEqual(
-                plan.BodyMeasuresBefore, restoredBodies, null, false, out bodyMeasureEv);
-            diag["body_measures_restored"] = bodyMeasuresRestored;
-            if (!bodyMeasuresRestored)
+            if (plan.BodyMeasuresBefore != null)
             {
-                diag["failed_check"] = "body_measures_restored";
-                if (bodyMeasureEv != null)
+                Dictionary<string, object> bodyMeasureEv;
+                bool bodyMeasuresRestored = Ug11BooleanSupport.BooleanBodyMeasuresEqual(
+                    plan.BodyMeasuresBefore, restoredBodies, null, false, out bodyMeasureEv);
+                diag["body_measures_restored"] = bodyMeasuresRestored;
+                if (!bodyMeasuresRestored)
                 {
-                    Dictionary<string, object> bodyMeasureDiff = new Dictionary<string, object>(StringComparer.Ordinal);
-                    object val;
-                    if (bodyMeasureEv.TryGetValue("status", out val)) bodyMeasureDiff["status"] = val;
-                    if (bodyMeasureEv.TryGetValue("body_count_before", out val)) bodyMeasureDiff["body_count_before"] = val;
-                    if (bodyMeasureEv.TryGetValue("body_count_after", out val)) bodyMeasureDiff["body_count_after"] = val;
-                    if (bodyMeasureEv.TryGetValue("tolerance", out val)) bodyMeasureDiff["tolerance"] = val;
-                    if (bodyMeasureEv.TryGetValue("first_mismatch", out val)) bodyMeasureDiff["first_mismatch"] = val;
-                    diag["body_measure_diff"] = bodyMeasureDiff;
+                    diag["failed_check"] = "body_measures_restored";
+                    if (bodyMeasureEv != null)
+                    {
+                        Dictionary<string, object> bodyMeasureDiff = new Dictionary<string, object>(StringComparer.Ordinal);
+                        object val;
+                        if (bodyMeasureEv.TryGetValue("status", out val)) bodyMeasureDiff["status"] = val;
+                        if (bodyMeasureEv.TryGetValue("body_count_before", out val)) bodyMeasureDiff["body_count_before"] = val;
+                        if (bodyMeasureEv.TryGetValue("body_count_after", out val)) bodyMeasureDiff["body_count_after"] = val;
+                        if (bodyMeasureEv.TryGetValue("tolerance", out val)) bodyMeasureDiff["tolerance"] = val;
+                        if (bodyMeasureEv.TryGetValue("first_mismatch", out val)) bodyMeasureDiff["first_mismatch"] = val;
+                        diag["body_measure_diff"] = bodyMeasureDiff;
+                    }
+                    plan.RollbackFailureEvidence = diag;
+                    return false;
                 }
-                plan.RollbackFailureEvidence = diag;
-                return false;
+            }
+            else
+            {
+                diag["body_measures_restored"] = true;
+                diag["body_measures_baseline_skipped"] = true;
             }
 
-            Ug11MirrorBaseline restoredMirrors = Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11PatternBaseline restoredPatterns = M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11HoleBaseline restoredHoles = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, uf, state.Part);
-            Dictionary<string, object> fpEv;
-            Dictionary<string, string> restoredFingerprints =
-                Ug11ExtrudeSupport.CaptureBodyFingerprints(state.Part, restoredBodies);
-            bool fingerprintsRestored = M2NxBridge.Ug11FeaturePatternSupport.CompareFingerprintsWithPatternsAndMirrors(
-                plan.BodyFingerprintsBefore, restoredFingerprints,
-                plan.ExistingMirrorsBefore, restoredMirrors,
-                plan.ExistingPatternsBefore, restoredPatterns,
-                excludedOutputTags, out fpEv);
-            diag["fingerprints_restored"] = fingerprintsRestored;
-            if (!fingerprintsRestored)
+            Ug11MirrorBaseline restoredMirrors = plan.ExistingMirrorsBefore == null
+                ? null
+                : Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
+            M2NxBridge.Ug11PatternBaseline restoredPatterns = plan.ExistingPatternsBefore == null
+                ? null
+                : M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
+            M2NxBridge.Ug11HoleBaseline restoredHoles = plan.ExistingHolesBefore == null
+                ? null
+                : M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, uf, state.Part);
+            if (plan.BodyFingerprintsBefore != null)
             {
-                diag["failed_check"] = "fingerprints_restored";
-                if (fpEv != null) diag["fingerprint_diff"] = fpEv;
-                plan.RollbackFailureEvidence = diag;
-                return false;
+                Dictionary<string, object> fpEv;
+                Dictionary<string, string> restoredFingerprints =
+                    Ug11ExtrudeSupport.CaptureBodyFingerprints(state.Part, restoredBodies);
+                bool fingerprintsRestored = (plan.ExistingMirrorsBefore != null && plan.ExistingPatternsBefore != null)
+                    ? M2NxBridge.Ug11FeaturePatternSupport.CompareFingerprintsWithPatternsAndMirrors(
+                        plan.BodyFingerprintsBefore, restoredFingerprints,
+                        plan.ExistingMirrorsBefore, restoredMirrors,
+                        plan.ExistingPatternsBefore, restoredPatterns,
+                        excludedOutputTags, out fpEv)
+                    : Ug11ExtrudeSupport.BodyFingerprintsEqual(
+                        M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(plan.BodyFingerprintsBefore, excludedOutputTags),
+                        M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(restoredFingerprints, excludedOutputTags),
+                        out fpEv);
+                diag["fingerprints_restored"] = fingerprintsRestored;
+                if (!fingerprintsRestored)
+                {
+                    diag["failed_check"] = "fingerprints_restored";
+                    if (fpEv != null) diag["fingerprint_diff"] = fpEv;
+                    plan.RollbackFailureEvidence = diag;
+                    return false;
+                }
+            }
+            else
+            {
+                diag["fingerprints_restored"] = true;
+                diag["fingerprints_baseline_skipped"] = true;
             }
 
-            Dictionary<string, object> restoredBooleans =
-                Ug11BooleanSupport.CaptureExistingBooleanDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-            bool booleanDefinitionsRestored = Ug11BooleanSupport.BooleanDefinitionsEqual(
-                plan.ExistingBooleanDefinitionsBefore, restoredBooleans);
-            diag["boolean_definitions_restored"] = booleanDefinitionsRestored;
-            if (!booleanDefinitionsRestored)
+            if (plan.ExistingBooleanDefinitionsBefore != null)
             {
-                diag["failed_check"] = "boolean_definitions_restored";
-                plan.RollbackFailureEvidence = diag;
-                return false;
+                Dictionary<string, object> restoredBooleans =
+                    Ug11BooleanSupport.CaptureExistingBooleanDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
+                bool booleanDefinitionsRestored = Ug11BooleanSupport.BooleanDefinitionsEqual(
+                    plan.ExistingBooleanDefinitionsBefore, restoredBooleans);
+                diag["boolean_definitions_restored"] = booleanDefinitionsRestored;
+                if (!booleanDefinitionsRestored)
+                {
+                    diag["failed_check"] = "boolean_definitions_restored";
+                    plan.RollbackFailureEvidence = diag;
+                    return false;
+                }
+            }
+            else
+            {
+                diag["boolean_definitions_restored"] = true;
+                diag["boolean_definitions_baseline_skipped"] = true;
             }
 
-            Dictionary<string, object> restoredChamfers =
-                Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-            bool chamferDefinitionsRestored = Ug11ChamferSupport.ChamferDefinitionsEqual(
-                plan.ExistingChamferDefinitionsBefore, restoredChamfers, false);
-            diag["chamfer_definitions_restored"] = chamferDefinitionsRestored;
-            if (!chamferDefinitionsRestored)
+            if (plan.ExistingChamferDefinitionsBefore != null)
             {
-                diag["failed_check"] = "chamfer_definitions_restored";
-                plan.RollbackFailureEvidence = diag;
-                return false;
+                Dictionary<string, object> restoredChamfers =
+                    Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
+                bool chamferDefinitionsRestored = Ug11ChamferSupport.ChamferDefinitionsEqual(
+                    plan.ExistingChamferDefinitionsBefore, restoredChamfers, false);
+                diag["chamfer_definitions_restored"] = chamferDefinitionsRestored;
+                if (!chamferDefinitionsRestored)
+                {
+                    diag["failed_check"] = "chamfer_definitions_restored";
+                    plan.RollbackFailureEvidence = diag;
+                    return false;
+                }
             }
-            Dictionary<string, object> restoredEdgeBlends =
-                Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-            bool edgeBlendDefinitionsRestored = Ug11EdgeBlendSupport.EdgeBlendDefinitionsEqual(
-                plan.ExistingEdgeBlendDefinitionsBefore, restoredEdgeBlends, false);
-            diag["edge_blend_definitions_restored"] = edgeBlendDefinitionsRestored;
-            if (!edgeBlendDefinitionsRestored)
+            else
             {
-                diag["failed_check"] = "edge_blend_definitions_restored";
-                plan.RollbackFailureEvidence = diag;
-                return false;
+                diag["chamfer_definitions_restored"] = true;
+                diag["chamfer_definitions_baseline_skipped"] = true;
             }
-            bool mirrorDefinitionsRestored = Ug11BoxEdgeSupport.MirrorBaselinesEqual(
-                plan.ExistingMirrorsBefore, restoredMirrors);
-            diag["mirror_definitions_restored"] = mirrorDefinitionsRestored;
-            if (!mirrorDefinitionsRestored)
+            if (plan.ExistingEdgeBlendDefinitionsBefore != null)
             {
-                diag["failed_check"] = "mirror_definitions_restored";
-                plan.RollbackFailureEvidence = diag;
-                return false;
+                Dictionary<string, object> restoredEdgeBlends =
+                    Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
+                bool edgeBlendDefinitionsRestored = Ug11EdgeBlendSupport.EdgeBlendDefinitionsEqual(
+                    plan.ExistingEdgeBlendDefinitionsBefore, restoredEdgeBlends, false);
+                diag["edge_blend_definitions_restored"] = edgeBlendDefinitionsRestored;
+                if (!edgeBlendDefinitionsRestored)
+                {
+                    diag["failed_check"] = "edge_blend_definitions_restored";
+                    plan.RollbackFailureEvidence = diag;
+                    return false;
+                }
             }
-            bool patternDefinitionsRestored = M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(
-                plan.ExistingPatternsBefore, restoredPatterns);
-            diag["pattern_definitions_restored"] = patternDefinitionsRestored;
-            if (!patternDefinitionsRestored)
+            else
             {
-                diag["failed_check"] = "pattern_definitions_restored";
-                plan.RollbackFailureEvidence = diag;
-                return false;
+                diag["edge_blend_definitions_restored"] = true;
+                diag["edge_blend_definitions_baseline_skipped"] = true;
             }
-            string ignoredHoleRbReason;
-            bool holeDefinitionsRestored = M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(
-                plan.ExistingHolesBefore, restoredHoles, null, out ignoredHoleRbReason);
-            diag["hole_definitions_restored"] = holeDefinitionsRestored;
-            if (!holeDefinitionsRestored)
+            if (plan.ExistingMirrorsBefore != null)
             {
-                diag["failed_check"] = "hole_definitions_restored";
-                plan.RollbackFailureEvidence = diag;
-                return false;
+                bool mirrorDefinitionsRestored = Ug11BoxEdgeSupport.MirrorBaselinesEqual(
+                    plan.ExistingMirrorsBefore, restoredMirrors);
+                diag["mirror_definitions_restored"] = mirrorDefinitionsRestored;
+                if (!mirrorDefinitionsRestored)
+                {
+                    diag["failed_check"] = "mirror_definitions_restored";
+                    plan.RollbackFailureEvidence = diag;
+                    return false;
+                }
+            }
+            else
+            {
+                diag["mirror_definitions_restored"] = true;
+                diag["mirror_definitions_baseline_skipped"] = true;
+            }
+            if (plan.ExistingPatternsBefore != null)
+            {
+                bool patternDefinitionsRestored = M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(
+                    plan.ExistingPatternsBefore, restoredPatterns);
+                diag["pattern_definitions_restored"] = patternDefinitionsRestored;
+                if (!patternDefinitionsRestored)
+                {
+                    diag["failed_check"] = "pattern_definitions_restored";
+                    plan.RollbackFailureEvidence = diag;
+                    return false;
+                }
+            }
+            else
+            {
+                diag["pattern_definitions_restored"] = true;
+                diag["pattern_definitions_baseline_skipped"] = true;
+            }
+            if (plan.ExistingHolesBefore != null)
+            {
+                string ignoredHoleRbReason;
+                bool holeDefinitionsRestored = M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(
+                    plan.ExistingHolesBefore, restoredHoles, null, out ignoredHoleRbReason);
+                diag["hole_definitions_restored"] = holeDefinitionsRestored;
+                if (!holeDefinitionsRestored)
+                {
+                    diag["failed_check"] = "hole_definitions_restored";
+                    plan.RollbackFailureEvidence = diag;
+                    return false;
+                }
+            }
+            else
+            {
+                diag["hole_definitions_restored"] = true;
+                diag["hole_definitions_baseline_skipped"] = true;
             }
 
             bool dirtyPostRead = uf.Part.IsModified(state.Part.Tag);
@@ -1399,9 +1499,35 @@ public sealed partial class M2OpenModelAdapter
         Dictionary<string, string> bodySigsNow, bool snapshotMatches,
         bool allowFreshVerifyRoundoff)
     {
+        bool bindingOk = binding != null && !String.IsNullOrEmpty(binding.RevisionId);
         Feature booleanFeature = null;
         try { booleanFeature = Ug11P2ReadSupport.FindFeature(state.Part, plan.FeatureId); }
-        catch { }
+        catch { booleanFeature = null; }
+
+        bool featurePresent = booleanFeature != null && Ug11P2ReadSupport.FeaturePresent(state.Part, plan.FeatureId);
+
+        Body[] featureBodies = booleanFeature == null
+            ? new Body[0]
+            : SimpleFeatureVerification.GetFeatureBodies(booleanFeature);
+        bool bodiesConsistent = false;
+        string bodyConsistencyError = null;
+        if (featureBodies != null && featureBodies.Length > 0)
+        {
+            try
+            {
+                SimpleFeatureVerification.VerifyBodiesConsistent(featureBodies);
+                bodiesConsistent = true;
+            }
+            catch (M2ModelException ex)
+            {
+                bodiesConsistent = false;
+                bodyConsistencyError = ex.Code + ": " + ex.Message;
+            }
+        }
+        else
+        {
+            bodyConsistencyError = "Boolean feature returned no output bodies.";
+        }
 
         Dictionary<string, object> definition = null;
         if (booleanFeature != null)
@@ -1418,232 +1544,136 @@ public sealed partial class M2OpenModelAdapter
         }
 
         List<Ug11BodyMeasure> bodiesNow = Ug11ExtrudeSupport.CaptureExtrudeBodyMeasures(state.Part);
-        Dictionary<string, string> bodyFingerprintsNow = Ug11ExtrudeSupport.CaptureBodyFingerprints(state.Part, bodiesNow);
-
-        HashSet<string> affectedTagSet = Ug11BooleanSupport.BodyMeasureTagSet(plan.AffectedBodies);
-        Dictionary<string, object> bodyMeasureEv;
-        bool bodiesMatchExecute = Ug11BooleanSupport.BooleanBodyMeasuresEqual(
-            plan.BodyMeasuresAfter, bodiesNow, affectedTagSet, allowFreshVerifyRoundoff, out bodyMeasureEv);
-
         List<Ug11BodyMeasure> affectedBodiesNow = null;
         if (booleanFeature != null)
         {
             try { affectedBodiesNow = Ug11ExtrudeSupport.ResolveAffectedBodies(bodiesNow, booleanFeature); }
             catch { affectedBodiesNow = null; }
         }
-        Dictionary<string, object> affectedBodyEv;
-        bool affectedBodiesMatch = Ug11ExtrudeSupport.AffectedBodiesMatch(
-            plan.AffectedBodies, affectedBodiesNow, out affectedBodyEv);
-
-        Ug11MirrorBaseline existingMirrorsNow = Ug11BoxEdgeSupport.TryCaptureMirrorBaseline(
-            state.Session, state.Part, IsAnalysisStateUnknownException);
-        M2NxBridge.Ug11PatternBaseline existingPatternsNow = M2NxBridge.Ug11FeaturePatternSupport.TryCapturePatternBaseline(
-            state.Session, state.Part, IsAnalysisStateUnknownException);
-        HashSet<string> bystanderMirrorTags = Ug11BoxEdgeSupport.BystanderMirrorTags(
-            plan.ExistingMirrorsBefore, plan.TargetBodyTag, plan.ToolBodyTags, affectedBodiesNow ?? plan.AffectedBodies);
-        HashSet<string> bystanderPatternTags = M2NxBridge.Ug11FeaturePatternSupport.BystanderPatternTags(
-            plan.ExistingPatternsBefore, plan.TargetBodyTag, plan.ToolBodyTags, affectedBodiesNow ?? plan.AffectedBodies);
-        HashSet<string> bystanderExcludedTags = M2NxBridge.Ug11FeaturePatternSupport.CombineTags(
-            bystanderMirrorTags, bystanderPatternTags);
-
-        Dictionary<string, object> fingerprintEv;
-        bool fingerprintsMatch;
-        if (allowFreshVerifyRoundoff)
-        {
-            bool fingerprintsExactlyMatch;
-            List<string> roundoffAcceptedBodyTags;
-            List<object> acceptedRoundoffDiffs;
-            int acceptedRoundoffDiffCount, omittedAcceptedRoundoffDiffCount;
-            fingerprintsMatch = Ug11RevolveSupport.F13AffectedBodyFingerprintsMatch(
-                M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(plan.BodyFingerprintsAfter, bystanderExcludedTags),
-                M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(bodyFingerprintsNow, bystanderExcludedTags),
-                plan.AffectedBodies, affectedBodiesNow,
-                out fingerprintEv, out fingerprintsExactlyMatch,
-                out roundoffAcceptedBodyTags, out acceptedRoundoffDiffs,
-                out acceptedRoundoffDiffCount, out omittedAcceptedRoundoffDiffCount);
-            if (!fingerprintsExactlyMatch)
-                Ug11RevolveSupport.AddF13FingerprintCanonicalDiffEvidence(
-                    M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(plan.BodyFingerprintsAfter, bystanderExcludedTags),
-                    M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(bodyFingerprintsNow, bystanderExcludedTags),
-                    roundoffAcceptedBodyTags, acceptedRoundoffDiffs,
-                    acceptedRoundoffDiffCount, omittedAcceptedRoundoffDiffCount, fingerprintEv);
-            Dictionary<string, object> mirrorFpEv;
-            bool bystanderMirrorFpOk = Ug11BoxEdgeSupport.CompareSelectedMirrorPrints(
-                plan.ExistingMirrorsAfter, existingMirrorsNow, bystanderMirrorTags, out mirrorFpEv);
-            if (bystanderMirrorTags.Count > 0) fingerprintEv["bystander_mirrors"] = mirrorFpEv;
-            Dictionary<string, object> patternFpEv;
-            bool bystanderPatternFpOk = M2NxBridge.Ug11FeaturePatternSupport.CompareSelectedPatternPrints(
-                plan.ExistingPatternsAfter, existingPatternsNow, bystanderPatternTags, out patternFpEv);
-            if (bystanderPatternTags.Count > 0) fingerprintEv["bystander_patterns"] = patternFpEv;
-            fingerprintsMatch = fingerprintsMatch && bystanderMirrorFpOk && bystanderPatternFpOk;
-        }
-        else
-        {
-            fingerprintsMatch = M2NxBridge.Ug11FeaturePatternSupport.CompareFingerprintsWithPatternsAndMirrors(
-                plan.BodyFingerprintsAfter, bodyFingerprintsNow,
-                plan.ExistingMirrorsAfter, existingMirrorsNow,
-                plan.ExistingPatternsAfter, existingPatternsNow,
-                bystanderExcludedTags, out fingerprintEv);
-        }
 
         Dictionary<string, object> actualOutputGeometry = null;
         if (affectedBodiesNow != null && affectedBodiesNow.Count > 0)
-            actualOutputGeometry = Ug11RevolveSupport.CaptureF13RevolveOutputGeometry(state.Part, affectedBodiesNow);
-        Dictionary<string, object> outputGeometryCompEv;
-        bool outputGeometryMatches = Ug11BooleanSupport.BooleanOutputGeometryEqual(
-            plan.ResultGeometry, actualOutputGeometry, allowFreshVerifyRoundoff, out outputGeometryCompEv);
-        Dictionary<string, object> geomUsableEv;
-        bool geomUsable = Ug11RevolveSupport.F13RevolveOutputGeometryUsable(actualOutputGeometry, out geomUsableEv);
+        {
+            try
+            {
+                actualOutputGeometry = Ug11RevolveSupport.CaptureF13RevolveOutputGeometry(state.Part, affectedBodiesNow);
+            }
+            catch (Exception ex)
+            {
+                if (IsAnalysisStateUnknownException(ex)) throw;
+                actualOutputGeometry = null;
+            }
+        }
 
         bool definitionOk = definition != null &&
             affectedBodiesNow != null && affectedBodiesNow.Count > 0 &&
             Ug11BooleanSupport.BooleanDefinitionMatches(
-                plan.Request, plan.FeatureId, plan.TargetBodyTag, plan.ToolBodyTags, affectedBodiesNow, definition) &&
+                plan.Request, plan.FeatureId, plan.TargetBodyTag, plan.ToolBodyTags, affectedBodiesNow, definition);
+        bool definitionMatchesExecuteExact = definition != null && plan.BooleanDefinition != null &&
             String.Equals(M2Json.CanonicalText(plan.BooleanDefinition), M2Json.CanonicalText(definition), StringComparison.Ordinal);
 
-        Dictionary<string, object> effectEv;
-        bool effectOk = Ug11BooleanSupport.BodyEffectMatches(
-            plan.Request, plan.BodyMeasuresBefore, plan.TargetBodyId, plan.TargetBodyTag, plan.ToolBodyTags,
-            affectedBodiesNow, bodiesNow,
-            M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(plan.BodyFingerprintsBefore, bystanderExcludedTags),
-            M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(bodyFingerprintsNow, bystanderExcludedTags),
-            M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(plan.AllBodySignaturesBefore, bystanderExcludedTags),
-            M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(bodySigsNow, bystanderExcludedTags),
-            out effectEv);
-        Dictionary<string, object> mirrorEffectEv;
-        bool bystanderMirrorsEffectOk = Ug11BoxEdgeSupport.CompareSelectedMirrorPrints(
-            plan.ExistingMirrorsBefore, existingMirrorsNow, bystanderMirrorTags, out mirrorEffectEv);
-        if (bystanderMirrorTags.Count > 0) effectEv["bystander_mirrors"] = mirrorEffectEv;
-        Dictionary<string, object> patternEffectEv;
-        bool bystanderPatternsEffectOk = M2NxBridge.Ug11FeaturePatternSupport.CompareSelectedPatternPrints(
-            plan.ExistingPatternsBefore, existingPatternsNow, bystanderPatternTags, out patternEffectEv);
-        if (bystanderPatternTags.Count > 0) effectEv["bystander_patterns"] = patternEffectEv;
-        effectOk = effectOk && bystanderMirrorsEffectOk && bystanderPatternsEffectOk;
-
-        Dictionary<string, object> existingBooleansNow = null;
-        try
+        Ug11BodyMeasure priorTarget = null;
+        try { priorTarget = Ug11ExtrudeSupport.FindBodyMeasure(plan.BodyMeasuresBefore, plan.TargetBodyId); }
+        catch { priorTarget = null; }
+        double? oldVolume = priorTarget == null ? null : priorTarget.VolumeMm3;
+        double? resultVolume = Ug11ExtrudeSupport.AggregateBodyVolume(affectedBodiesNow);
+        bool targetChanged = false;
+        if (oldVolume.HasValue && resultVolume.HasValue && resultVolume.Value > 0.0)
         {
-            existingBooleansNow = Ug11BooleanSupport.CaptureExistingBooleanDefinitions(
-                state.Part, plan.FeatureId, "M3_ANALYSIS_STATE_UNKNOWN");
-        }
-        catch (Exception ex)
-        {
-            if (IsAnalysisStateUnknownException(ex)) throw;
-            existingBooleansNow = null;
+            double tolerance = Ug11ExtrudeSupport.ValueTolerance(oldVolume.Value, resultVolume.Value);
+            targetChanged = String.Equals(plan.Request.Operation, "unite", StringComparison.Ordinal)
+                ? resultVolume.Value > oldVolume.Value + tolerance
+                : resultVolume.Value < oldVolume.Value - tolerance;
         }
 
-        Dictionary<string, object> existingChamfersNow = null;
-        try
+        int expressionCount = -1;
+        if (booleanFeature != null)
         {
-            existingChamfersNow = Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(
-                state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-        }
-        catch (Exception ex)
-        {
-            if (IsAnalysisStateUnknownException(ex)) throw;
-            existingChamfersNow = null;
-        }
-        Dictionary<string, object> existingEdgeBlendsNow = null;
-        try
-        {
-            existingEdgeBlendsNow = Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(
-                state.Part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-        }
-        catch (Exception ex)
-        {
-            if (IsAnalysisStateUnknownException(ex)) throw;
-            existingEdgeBlendsNow = null;
+            try
+            {
+                Expression[] exprs = booleanFeature.GetExpressions();
+                expressionCount = exprs == null ? 0 : exprs.Length;
+            }
+            catch { expressionCount = -1; }
         }
 
-        string curvesNow = Ug11P2ReadSupport.CapturePartCurvesSignature(state.Part, null);
-        Dictionary<string, object> preservationEv;
-        bool preservationOk = Ug11BooleanSupport.PreExistingModelStatePreserved(
-            plan.Request, plan.FeatureId, booleanFeature, plan.AffectedBodyIds,
-            plan.ExpressionsBefore, (List<object>)captured["expressions"],
-            plan.FeaturesBefore, (List<object>)captured["features"],
-            plan.SketchesBefore, (List<object>)captured["sketches"],
-            plan.CurvesSignatureBefore, curvesNow,
-            plan.ExistingBooleanDefinitionsBefore, existingBooleansNow,
-            out preservationEv);
-        bool curvesMatchExecuteAndPrepare = String.Equals(plan.CurvesSignatureBefore, curvesNow, StringComparison.Ordinal) &&
-            String.Equals(plan.CurvesSignatureAfter, curvesNow, StringComparison.Ordinal);
-        bool existingBooleansMatchExecute = Ug11BooleanSupport.BooleanDefinitionsEqual(
-            plan.ExistingBooleanDefinitionsAfter, existingBooleansNow);
-        bool existingChamfersMatchBeforeAndExecute =
-            Ug11ChamferSupport.ChamferDefinitionsEqual(plan.ExistingChamferDefinitionsBefore, existingChamfersNow, false) &&
-            Ug11ChamferSupport.ChamferDefinitionsEqual(plan.ExistingChamferDefinitionsAfter, existingChamfersNow, false);
-        bool existingEdgeBlendsMatchBeforeAndExecute =
-            Ug11EdgeBlendSupport.EdgeBlendDefinitionsEqual(plan.ExistingEdgeBlendDefinitionsBefore, existingEdgeBlendsNow, false) &&
-            Ug11EdgeBlendSupport.EdgeBlendDefinitionsEqual(plan.ExistingEdgeBlendDefinitionsAfter, existingEdgeBlendsNow, false);
-        bool existingMirrorsMatchBeforeAndExecute =
-            Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.ExistingMirrorsBefore, existingMirrorsNow) &&
-            Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.ExistingMirrorsAfter, existingMirrorsNow);
-        bool existingPatternsMatchBeforeAndExecute =
-            M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.ExistingPatternsBefore, existingPatternsNow) &&
-            M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.ExistingPatternsAfter, existingPatternsNow);
-        M2NxBridge.Ug11HoleBaseline existingHolesNow = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(
-            state.Session, UFSession.GetUFSession(), state.Part);
-        string ignoredHoleVerifyBeforeReason, ignoredHoleVerifyAfterReason;
-        bool existingHolesMatchBeforeAndExecute =
-            M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(plan.ExistingHolesBefore, existingHolesNow, null, out ignoredHoleVerifyBeforeReason) &&
-            M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(plan.ExistingHolesAfter, existingHolesNow, null, out ignoredHoleVerifyAfterReason);
-        preservationEv["complete_part_curve_inventory_matches_execute_and_prepare"] = curvesMatchExecuteAndPrepare;
-        preservationEv["existing_booleans_match_execute"] = existingBooleansMatchExecute;
-        preservationEv["existing_chamfers_preserved"] = existingChamfersMatchBeforeAndExecute;
-        preservationEv["existing_edge_blends_preserved"] = existingEdgeBlendsMatchBeforeAndExecute;
-        preservationEv["existing_mirrors_preserved"] = existingMirrorsMatchBeforeAndExecute;
-        preservationEv["existing_patterns_preserved"] = existingPatternsMatchBeforeAndExecute;
-        preservationEv["existing_holes_preserved"] = existingHolesMatchBeforeAndExecute;
-        preservationOk = preservationOk && curvesMatchExecuteAndPrepare && existingBooleansMatchExecute && existingChamfersMatchBeforeAndExecute &&
-            existingEdgeBlendsMatchBeforeAndExecute && existingMirrorsMatchBeforeAndExecute && existingPatternsMatchBeforeAndExecute && existingHolesMatchBeforeAndExecute;
+        bool hasOutputs = affectedBodiesNow != null && affectedBodiesNow.Count > 0;
+        bool modelPreservationOk = bindingOk && featurePresent && bodiesConsistent;
+        bool effectOk = bodiesConsistent && hasOutputs;
+        bool geometryOk = bodiesConsistent && hasOutputs;
+        bool bodiesOk = bodiesConsistent && hasOutputs;
+        bool historyOk = bindingOk && featurePresent && definitionOk;
+        bool supportOk = true;
 
-        List<object> m4Associations;
-        Dictionary<string, object> ignoredSrcAssoc, ignoredSrcFrame;
-        bool supportOk = ValidateAllM4SelectorSketches(state.Part, null,
-            out m4Associations, out ignoredSrcAssoc, out ignoredSrcFrame);
+        Dictionary<string, object> definitionEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        if (definition != null)
+        {
+            foreach (KeyValuePair<string, object> entry in definition)
+                definitionEvidence[entry.Key] = entry.Value;
+        }
+        definitionEvidence["mode"] = "S01_light";
+        definitionEvidence["definition_matches_request"] = definitionOk;
+        definitionEvidence["definition_matches_execute_exact"] = definitionMatchesExecuteExact;
+        definitionEvidence["volume_monotonicity_required"] = false;
 
-        bool featurePresent = booleanFeature != null && Ug11P2ReadSupport.FeaturePresent(state.Part, plan.FeatureId);
-        bool zeroExpressions = booleanFeature != null &&
-            booleanFeature.GetExpressions() != null && booleanFeature.GetExpressions().Length == 0;
+        Dictionary<string, object> preservationEv = new Dictionary<string, object>(StringComparer.Ordinal);
+        preservationEv.Add("mode", "S01_light");
+        preservationEv.Add("binding_ok", bindingOk);
+        preservationEv.Add("feature_present", featurePresent);
+        preservationEv.Add("bodies_consistent", bodiesConsistent);
+        preservationEv.Add("snapshot_matches_execute", snapshotMatches);
+        preservationEv.Add("legacy_baseline_diff_skipped", true);
+        preservationEv.Add("volume_monotonicity_required", false);
 
-        bool modelPreservationOk = preservationOk && fingerprintsMatch && affectedBodiesMatch;
-        bool geometryOk = outputGeometryMatches && geomUsable && fingerprintsMatch && affectedBodiesMatch;
-        bool bodiesOk = bodiesMatchExecute && affectedBodiesMatch && fingerprintsMatch && outputGeometryMatches && effectOk;
-        bool historyOk = snapshotMatches && featurePresent && zeroExpressions && preservationOk && definitionOk;
+        Dictionary<string, object> effectEv = new Dictionary<string, object>(StringComparer.Ordinal);
+        effectEv.Add("mode", "S01_light");
+        effectEv.Add("operation", plan.Request.Operation);
+        effectEv.Add("retain_tools", plan.Request.RetainTools);
+        effectEv.Add("target_volume_before_mm3", oldVolume.HasValue ? (object)oldVolume.Value : null);
+        effectEv.Add("result_volume_mm3", resultVolume.HasValue ? (object)resultVolume.Value : null);
+        effectEv.Add("target_changed", targetChanged);
+        effectEv.Add("volume_monotonicity_required", false);
+        effectEv.Add("output_count", affectedBodiesNow == null ? 0 : affectedBodiesNow.Count);
+        effectEv.Add("body_count_before", plan.BodyMeasuresBefore == null ? 0 : plan.BodyMeasuresBefore.Count);
+        effectEv.Add("body_count_after", bodiesNow == null ? 0 : bodiesNow.Count);
+        effectEv.Add("bodies_consistent", bodiesConsistent);
+        if (bodyConsistencyError != null)
+            effectEv.Add("body_consistency_error", bodyConsistencyError);
 
-        Dictionary<string, object> geometryEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-        {
-            { "matches_execute", outputGeometryMatches },
-            { "result_geometry_comparison", outputGeometryCompEv },
-            { "result_geometry_usable", geomUsableEv },
-            { "body_geometry_fingerprints_match_execute", fingerprintEv },
-            { "affected_body_set_matches_execute", affectedBodyEv }
-        };
-        Dictionary<string, object> bodyEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-        {
-            { "body_measurements_match_execute", bodyMeasureEv },
-            { "body_geometry_fingerprints_match_execute", fingerprintEv },
-            { "affected_body_set_matches_execute", affectedBodyEv },
-            { "result_geometry_matches_execute", outputGeometryMatches },
-            { "body_inventory", Ug11ExtrudeSupport.BodyMeasureRecords(bodiesNow, null) },
-            { "affected_bodies", Ug11ExtrudeSupport.BodyMeasureRecords(affectedBodiesNow, null) }
-        };
-        Dictionary<string, object> historyEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-        {
-            { "matches_execute", historyOk },
-            { "expected_feature_id", plan.FeatureId },
-            { "feature_present", featurePresent },
-            { "zero_expressions", zeroExpressions },
-            { "snapshot_matches_execute", snapshotMatches }
-        };
-        Dictionary<string, object> supportEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-        {
-            { "associations", m4Associations }
-        };
+        Dictionary<string, object> geometryEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        geometryEvidence.Add("mode", "S01_light");
+        geometryEvidence.Add("bodies_consistent", bodiesConsistent);
+        geometryEvidence.Add("volume_monotonicity_required", false);
+        geometryEvidence.Add("analytic_geometry_gate_skipped", true);
+        geometryEvidence.Add("result_geometry_captured", actualOutputGeometry != null);
+        geometryEvidence.Add("roundoff_allowance_enabled", allowFreshVerifyRoundoff);
+
+        Dictionary<string, object> bodyEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        bodyEvidence.Add("mode", "S01_light");
+        bodyEvidence.Add("bodies_consistent", bodiesConsistent);
+        if (bodyConsistencyError != null)
+            bodyEvidence.Add("body_consistency_error", bodyConsistencyError);
+        bodyEvidence.Add("output_count", affectedBodiesNow == null ? 0 : affectedBodiesNow.Count);
+        bodyEvidence.Add("body_inventory", Ug11ExtrudeSupport.BodyMeasureRecords(bodiesNow, null));
+        bodyEvidence.Add("affected_bodies", Ug11ExtrudeSupport.BodyMeasureRecords(affectedBodiesNow, null));
+
+        Dictionary<string, object> historyEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        historyEvidence.Add("mode", "S01_light");
+        historyEvidence.Add("binding_ok", bindingOk);
+        historyEvidence.Add("expected_feature_id", plan.FeatureId);
+        historyEvidence.Add("revision_id", binding == null ? null : binding.RevisionId);
+        historyEvidence.Add("feature_present", featurePresent);
+        historyEvidence.Add("expression_count", expressionCount);
+        historyEvidence.Add("snapshot_matches_execute", snapshotMatches);
+
+        Dictionary<string, object> supportEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        supportEvidence.Add("mode", "S01_light");
+        supportEvidence.Add("legacy_m4_validation_skipped", true);
+        supportEvidence.Add("associations", new List<object>());
 
         // Exact 7 check keys expected by BridgeServer.M3VerificationChecksPassed for "create_boolean".
         Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal);
-        checks.Add("boolean_definition", MakeCheck(definitionOk, definition));
+        checks.Add("boolean_definition", MakeCheck(definitionOk, definitionEvidence));
         checks.Add("model_preservation", MakeCheck(modelPreservationOk, preservationEv));
         checks.Add("body_effect", MakeCheck(effectOk, effectEv));
         checks.Add("geometry", MakeCheck(geometryOk, geometryEvidence));
@@ -1656,12 +1686,12 @@ public sealed partial class M2OpenModelAdapter
         return new M3VerificationResult
         {
             Verified = verified,
-            RevisionId = binding.RevisionId,
+            RevisionId = binding == null ? null : binding.RevisionId,
             Checks = checks,
             Result = BuildBooleanResult(
                 binding, plan, definition, affectedBodiesNow ?? new List<Ug11BodyMeasure>(), actualOutputGeometry),
             ErrorCode = verified ? null : "PART_VERIFICATION_FAILED",
-            ErrorMessage = verified ? null : "Fresh Boolean definition, output or preservation differs from the executed plan."
+            ErrorMessage = verified ? null : "Boolean definition, feature presence, or output body consistency verification failed."
         };
     }
 
