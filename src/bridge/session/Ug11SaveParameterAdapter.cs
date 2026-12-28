@@ -353,7 +353,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             return ParameterResult("UNCHANGED", binding == null ? null : binding.RevisionId, evidence, ex.Code, ex.Message);
         }
         if (!Object.ReferenceEquals(state, plan.Owner) || binding.IsReadOnly ||
-            binding.ArtifactScope != "saved_independent_copy")
+            (binding.ArtifactScope != "saved_independent_copy" && binding.ArtifactScope != "current_work_part"))
             return ParameterResult("UNCHANGED", binding.RevisionId, evidence, "STALE_BINDING", "binding changed");
         string bindingReason = null;
         bool bindingCurrent;
@@ -981,9 +981,9 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         if (!Ug11ParameterAndSaveProofReady)
             return Ug11SaveFailure("UNCHANGED", "UG11_VERIFICATION_UNAVAILABLE", "UG11 save/reopen is disabled", null);
         State state = Require(binding);
-        if (!reopen || binding.ArtifactScope != "saved_independent_copy" || binding.IsReadOnly)
+        if (!reopen || (binding.ArtifactScope != "saved_independent_copy" && binding.ArtifactScope != "current_work_part") || binding.IsReadOnly)
             return Ug11SaveFailure("UNCHANGED", "UNSUPPORTED_UG11_SCOPE",
-                "a current writable saved_independent_copy and reopen=true are required", null);
+                "a current writable saved_independent_copy or current_work_part and reopen=true are required", null);
 
         string bindingReason;
         bool bindingCurrent;

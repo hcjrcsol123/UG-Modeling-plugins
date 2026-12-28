@@ -9,7 +9,7 @@ using NxSketchMcp.M2;
 // Credentials are read from a private file and are never written to argv/output/logs.
 internal static class M2JsonlHelper
 {
-    private const int MaxLineChars = 16384;
+    private const int MaxLineChars = 524288;
 
     private sealed class LineRead
     {

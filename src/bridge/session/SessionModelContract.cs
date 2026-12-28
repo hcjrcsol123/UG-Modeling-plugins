@@ -117,31 +117,6 @@ namespace NxSketchMcp.M2
         }
     }
 
-    // Restricted P2 block transaction; the bridge owns authorization and retains
-    // the opaque adapter snapshot only for the current binding and session.
-    // UNCHANGED is valid only before any model write. ROLLED_BACK requires
-    // Evidence["rollback_readback_verified"] == true; otherwise freeze UNKNOWN.
-    public interface IV3BlockBindingAdapter
-    {
-        V3BlockBindingSnapshot PrepareBlockBinding(M2ModelBinding binding, V3BlockBindingRequest request);
-        M2ParameterExecutionResult ExecuteBlockBinding(M2ModelBinding binding, V3BlockBindingSnapshot plan);
-        M2PartVerificationResult VerifyBlockBinding(M2ModelBinding binding, V3BlockBindingSnapshot plan);
-    }
-
-    public sealed class V3BlockBindingRequest
-    {
-        public string RevisionId;
-        public string SketchId;
-        public string XConstraintId;
-        public string YConstraintId;
-        public string WidthConstraintId;
-        public string HeightConstraintId;
-        public string ExtrudeFeatureId;
-        public string BodyId;
-        public string Action;
-        public string ValueText;
-    }
-
     public sealed class V3BlockBindingSnapshot
     {
         public string RevisionId;

@@ -21,6 +21,7 @@ _SUPPORTED_COMMANDS = {
     "ownership.takeover",
     "ownership.takeover_if_session",
     "ownership.return",
+    "ownership.unfreeze",
     "model.get_session",
     "model.inspect_part",
     "model.inspect_reference",
@@ -29,7 +30,6 @@ _SUPPORTED_COMMANDS = {
     "operation.get",
     "operation.cancel",
     "operation.prepare",
-    "operation.prepare_block_binding",
     "operation.prepare_v3_composition",
     "operation.prepare_sketch",
     "operation.prepare_sketch_corner",
@@ -95,8 +95,12 @@ class JsonlBridge:
         except (OSError, ValueError) as exc:
             raise BridgeFailure("JOURNAL_COORDINATION_BUSY", "Journal coordination is unavailable; no bridge call was dispatched.") from exc
         try:
-            if (root / "active.json").exists():
-                raise BridgeFailure("JOURNAL_OUTCOME_UNRESOLVED", "A Journal activity marker blocks bridge calls; inspect it before manual recovery.")
+            marker_status = journal.cleanup_stale_active_journal(root)
+            if marker_status["active"]:
+                raise BridgeFailure(
+                    "JOURNAL_OUTCOME_UNRESOLVED",
+                    "An active Journal is running and blocks bridge calls; wait for it to finish or terminate it before retrying.",
+                )
             return self._call_locked(command, params, timeout_seconds=timeout_seconds)
         finally:
             kernel.CloseHandle(handle)

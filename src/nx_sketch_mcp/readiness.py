@@ -66,13 +66,13 @@ class NxReadiness:
         return {"state": "NEEDS_MANUAL_ACTION", "ready": False, "code": "BRIDGE_TARGET_MISMATCH",
                 "message": "The connected bridge does not belong to the selected NX startup. Check the installation and its private session configuration."}
 
-    def ensure_ready(self) -> dict[str, Any]:
-        result = self._ensure_ready()
+    def ensure_ready(self, allow_launch: bool = True) -> dict[str, Any]:
+        result = self._ensure_ready(allow_launch=allow_launch)
         if result.get("ready") is False:
             result.setdefault("diagnostic", readiness_diagnostic(result))
         return result
 
-    def _ensure_ready(self) -> dict[str, Any]:
+    def _ensure_ready(self, *, allow_launch: bool = True) -> dict[str, Any]:
         launch = self._config.launch
         budget = launch.ready_timeout_seconds if launch is not None else min(self._config.timeout_seconds, 2.0)
         deadline = time.monotonic() + budget
@@ -89,6 +89,12 @@ class NxReadiness:
                 return self._ready(status, reused=True)
             if error and error["code"] == "BRIDGE_TARGET_MISMATCH":
                 return self._wrong_target()
+        if not allow_launch:
+            return {
+                "state": "NEEDS_MANUAL_ACTION", "ready": False, "code": "LAUNCH_DISABLED",
+                "message": "No running NX bridge is available and allow_launch=False prevented automatic startup.",
+                "last_bridge_error": error,
+            }
         if not self._config.configured or launch is None or self._config.config_path is None:
             return {
                 "state": "NEEDS_MANUAL_ACTION", "ready": False, "code": "LAUNCH_UNCONFIGURED",
@@ -134,8 +140,10 @@ class NxReadiness:
                 if isinstance(record, dict):
                     previous = record
             except (OSError, ValueError, UnicodeError):
-                return {"state": "NEEDS_MANUAL_ACTION", "ready": False, "code": "INVALID_STARTUP_STATE",
-                        "message": "The saved startup identity is invalid; inspect the private session state before retrying."}
+                # Corrupt cached startup identity only disables reuse matching;
+                # launcher still protects existing NX processes and post-launch
+                # handshake strictly verifies pid/session_epoch.
+                previous = {}
         launched = self._launch(deadline, previous)
         if launched.get("state") not in {"STARTED", "EXISTING_MANAGED"}:
             return launched

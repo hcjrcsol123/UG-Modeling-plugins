@@ -14,6 +14,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
     private const string V3CompositionArtifact = "NX_SKETCH_MCP_V3_COMPOSITION";
     private const string V3CompositionConsumed = "NX_SKETCH_MCP_V3_CONSUMED_BY";
     private const string V3CompositionScope = "saved_independent_copy";
+    private const string V3CompositionCurrentScope = "current_work_part";
 
     private sealed class V3CompositionPlan
     {
@@ -30,8 +31,9 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         BindingState state = RequireState(binding);
         RequireWritableSimplePart(state.WorkPart);
         RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
-        if (binding.ArtifactScope != V3CompositionScope)
-            throw new M2ModelException("UNSUPPORTED_MODEL", "V3 composition requires a saved independent copy");
+        if (!String.Equals(binding.ArtifactScope, V3CompositionScope, StringComparison.Ordinal) &&
+            !String.Equals(binding.ArtifactScope, V3CompositionCurrentScope, StringComparison.Ordinal))
+            throw new M2ModelException("UNSUPPORTED_MODEL", "V3 composition requires saved_independent_copy or current_work_part artifact_scope");
         string reason;
         if (!IsBindingCurrent(binding, out reason)) throw new M2ModelException("STALE_BINDING", reason);
         SnapshotResult current = Capture(binding, state);

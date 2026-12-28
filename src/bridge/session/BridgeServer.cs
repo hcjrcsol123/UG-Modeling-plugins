@@ -30,11 +30,11 @@ namespace NxSketchMcp.M2
 
     public sealed class M2BridgeServer : MarshalByRefObject, IM2Bridge, IDisposable
     {
-        private const int MaxEnvelopeChars = 16384;
+        private const int MaxEnvelopeChars = 524288;
         private const int MaxIdChars = 128;
         private const int MaxOperationIdChars = 128;
         private const int MaxNonceChars = 128;
-        private const int DispatchTimeoutMs = 120000;
+        private const int DispatchTimeoutMs = 180000;
         private const int InlineEditWaitMs = 2500;
         private const int MaxOperations = 512;
         private const int MaxPreparedPlans = 256;
@@ -199,6 +199,8 @@ namespace NxSketchMcp.M2
         private bool _writesHalted;
         private string _writeHaltReason;
         private Dictionary<string, object> _writeHaltDiagnostics;
+        private string _lastHaltReason;
+        private Dictionary<string, object> _lastHaltDiagnostics;
         private string _ownershipState = "HUMAN_OWNED";
         private M2ModelBinding _binding;
         private volatile bool _started;
@@ -354,6 +356,8 @@ namespace NxSketchMcp.M2
                     return Takeover(requestId, args, true);
                 if (String.Equals(command, "ownership.return", StringComparison.Ordinal))
                     return ReturnOwnership(requestId, args);
+                if (String.Equals(command, "ownership.unfreeze", StringComparison.Ordinal))
+                    return UnfreezeOwnership(requestId, args);
                 if (String.Equals(command, "model.get_session", StringComparison.Ordinal) ||
                     String.Equals(command, "model.inspect_part", StringComparison.Ordinal) ||
                     String.Equals(command, "model.inspect_sketch", StringComparison.Ordinal) ||
@@ -366,8 +370,6 @@ namespace NxSketchMcp.M2
                     return CancelOperation(requestId, args);
                 if (String.Equals(command, "operation.prepare", StringComparison.Ordinal))
                     return PrepareParameterOperation(requestId, args);
-                if (String.Equals(command, "operation.prepare_block_binding", StringComparison.Ordinal))
-                    return PrepareV3BlockBinding(requestId, args);
                 if (String.Equals(command, "operation.prepare_v3_composition", StringComparison.Ordinal))
                     return PrepareV3Composition(requestId, args);
                 if (String.Equals(command, "operation.prepare_sketch", StringComparison.Ordinal))
@@ -478,10 +480,6 @@ namespace NxSketchMcp.M2
                 result.Add("model_v3_composition_adapter_available", compositionAdapter);
                 result.Add("model_v3_composition_write_enabled", compositionAdapter && _modelAdapter is IM3OperationAdapter &&
                     _ownershipState == "AI_OWNED" && !_writesHalted && _binding != null && !_binding.IsReadOnly);
-                bool blockBindingAdapter = _modelAdapter is IV3BlockBindingAdapter;
-                result.Add("model_v3_block_binding_adapter_available", blockBindingAdapter);
-                result.Add("model_v3_block_binding_write_enabled", blockBindingAdapter && _modelAdapter is IM3OperationAdapter &&
-                    _ownershipState == "AI_OWNED" && !_writesHalted && _binding != null && !_binding.IsReadOnly);
                 result.Add("model_reference_adapter_available", _modelAdapter is IV3ReferenceAdapter);
                 result.Add("model_reference_detail_adapter_available", _modelAdapter is IV3ReferenceDetailAdapter);
                 result.Add("model_sketch_corner_adapter_available", _modelAdapter is IM3SketchCornerOperationAdapter);
@@ -540,6 +538,8 @@ namespace NxSketchMcp.M2
                 result.Add("writes_halted", _writesHalted);
                 result.Add("write_halt_reason", _writeHaltReason);
                 if (_writeHaltDiagnostics != null) result.Add("write_halt_diagnostics", Clone(_writeHaltDiagnostics));
+                if (_lastHaltReason != null) result.Add("last_halt_reason", _lastHaltReason);
+                if (_lastHaltDiagnostics != null) result.Add("last_halt_diagnostics", Clone(_lastHaltDiagnostics));
                 result.Add("active_operations", ActiveOperationCountLocked());
                 result.Add("in_flight", _inFlight.ToString(CultureInfo.InvariantCulture));
                 result.Add("binding_epoch", _bindingEpoch);
@@ -584,14 +584,17 @@ namespace NxSketchMcp.M2
 
         private string Takeover(object requestId, Dictionary<string, object> args, bool requireSessionEpoch)
         {
-            RequireExactKeys(args, requireSessionEpoch
-                ? new string[] { "expected_pid", "expected_part_path", "artifact_scope", "authorize", "expected_session_epoch" }
-                : new string[] { "expected_pid", "expected_part_path", "artifact_scope", "authorize" }, "ownership.takeover params");
+            bool hasSessionEpoch = requireSessionEpoch || args.ContainsKey("expected_session_epoch");
+            bool hasExpectedPartPath = args.ContainsKey("expected_part_path");
+            List<string> expectedKeys = new List<string>(new string[] { "expected_pid", "artifact_scope", "authorize" });
+            if (hasExpectedPartPath) expectedKeys.Add("expected_part_path");
+            if (hasSessionEpoch) expectedKeys.Add("expected_session_epoch");
+            RequireExactKeys(args, expectedKeys.ToArray(), "ownership.takeover params");
             int expectedPid;
             if (!M2Json.TryGetInt(args, "expected_pid", out expectedPid) || expectedPid <= 0)
                 throw new BridgeException("INVALID_REQUEST", "expected_pid must be a positive integer");
             string expectedSessionEpoch = null;
-            if (requireSessionEpoch)
+            if (hasSessionEpoch)
             {
                 expectedSessionEpoch = RequiredString(args, "expected_session_epoch");
                 string prefix = expectedPid.ToString(CultureInfo.InvariantCulture) + ":";
@@ -602,12 +605,16 @@ namespace NxSketchMcp.M2
                     || ticks <= 0 || ticks > DateTime.MaxValue.Ticks || suffix != ticks.ToString(CultureInfo.InvariantCulture))
                     throw new BridgeException("INVALID_REQUEST", "expected_session_epoch must be canonical pid:UTC-start-ticks");
             }
-            object expectedPathValue;
-            if (!args.TryGetValue("expected_part_path", out expectedPathValue) || !(expectedPathValue is string))
-                throw new BridgeException("INVALID_REQUEST", "expected_part_path must be a string");
-            string expectedPath = (string)expectedPathValue;
-            if (expectedPath.Length > 4096)
-                throw new BridgeException("INVALID_REQUEST", "expected_part_path must not exceed 4096 characters");
+            string expectedPath = String.Empty;
+            if (hasExpectedPartPath)
+            {
+                object expectedPathValue;
+                if (!args.TryGetValue("expected_part_path", out expectedPathValue) || !(expectedPathValue is string))
+                    throw new BridgeException("INVALID_REQUEST", "expected_part_path must be a string");
+                expectedPath = (string)expectedPathValue;
+                if (expectedPath.Length > 4096)
+                    throw new BridgeException("INVALID_REQUEST", "expected_part_path must not exceed 4096 characters");
+            }
             string artifactScope = RequiredString(args, "artifact_scope");
             if (!String.Equals(artifactScope, "saved_independent_copy", StringComparison.Ordinal) &&
                 !String.Equals(artifactScope, "current_work_part", StringComparison.Ordinal))
@@ -631,7 +638,7 @@ namespace NxSketchMcp.M2
                 // _sessionEpoch is process-only metadata captured by Start. Check
                 // it while holding the same lock and before changing ownership or
                 // dispatching any adapter/NX call; never fall back to legacy.
-                if (requireSessionEpoch && !String.Equals(expectedSessionEpoch, _sessionEpoch, StringComparison.Ordinal))
+                if (hasSessionEpoch && !String.Equals(expectedSessionEpoch, _sessionEpoch, StringComparison.Ordinal))
                     throw new BridgeException("SESSION_MISMATCH", "expected_session_epoch does not match the loaded NX process");
                 _ownershipState = "TAKEOVER_CHECK";
                 _acceptModelReads = false;
@@ -691,16 +698,11 @@ namespace NxSketchMcp.M2
                         result["artifact_assessment"] = Clone(binding.ArtifactAssessment);
                         return result;
                     }
-                    catch (Exception ex)
+                    catch (Exception)
                     {
-                        M2ModelException modelEx = ex as M2ModelException;
                         lock (_lifecycle)
                         {
-                            if (modelEx != null && IsAnalysisUnknownErrorCode(modelEx.Code))
-                            {
-                                FreezeWritesLocked(modelEx.Code, null, ExceptionDiagnostics(modelEx));
-                            }
-                            else if (_ownershipState == "TAKEOVER_CHECK")
+                            if (_ownershipState == "TAKEOVER_CHECK")
                             {
                                 _ownershipState = "HUMAN_OWNED";
                                 _acceptModelReads = false;
@@ -724,15 +726,55 @@ namespace NxSketchMcp.M2
 
             lock (_lifecycle)
             {
-                if (_writesHalted)
-                    throw new BridgeException("OPERATION_OUTCOME_UNKNOWN", "ownership cannot be returned while an operation outcome is unknown");
-                if (ActiveSaveCopyLocked())
+                bool isFrozenOrHalted = _writesHalted || String.Equals(_ownershipState, "UNKNOWN_FROZEN", StringComparison.Ordinal);
+                if (!isFrozenOrHalted && ActiveSaveCopyLocked())
                     throw new BridgeException("OPERATION_IN_PROGRESS", "a save-copy operation is queued or running; return ownership after querying its operation_id");
                 if (String.Equals(_ownershipState, "RETURNING", StringComparison.Ordinal))
                 {
                     if (!String.Equals(owner, _ownershipId, StringComparison.Ordinal) || epoch != _bindingEpoch)
                         throw new BridgeException("AUTHORIZATION_REQUIRED", "ownership id or binding epoch is stale");
                     completion = _returnCompletion;
+                }
+                else if (isFrozenOrHalted)
+                {
+                    if (_ownershipId != null &&
+                        (!String.Equals(owner, _ownershipId, StringComparison.Ordinal) || epoch != _bindingEpoch))
+                        throw new BridgeException("AUTHORIZATION_REQUIRED", "ownership id or binding epoch is stale");
+
+                    bool hasIncompleteOperation = ActiveOperationCountLocked() > 0 || _inFlight > 0;
+                    string previousHaltReason = _writeHaltReason;
+                    if (!String.IsNullOrEmpty(_writeHaltReason)) _lastHaltReason = _writeHaltReason;
+                    if (_writeHaltDiagnostics != null) _lastHaltDiagnostics = Clone(_writeHaltDiagnostics);
+                    _writesHalted = false;
+                    _writeHaltReason = null;
+                    _writeHaltDiagnostics = null;
+                    ClearHaltedOperationBlocksLocked();
+
+                    M2ModelBinding oldBinding = _binding;
+                    _binding = null;
+                    _ownershipId = null;
+                    _bindingEpoch++;
+                    _ownershipState = "HUMAN_OWNED";
+                    _acceptModelReads = false;
+                    _plans.Clear();
+                    _m3Plans.Clear();
+                    _v3BlockPlans.Clear();
+                    if (oldBinding != null && _modelAdapter != null && !hasIncompleteOperation &&
+                        !_stopping && _dispatcher != null && _dispatcher.IsHandleCreated)
+                    {
+                        DispatchWork releaseWork = new DispatchWork();
+                        releaseWork.Execute = delegate
+                        {
+                            try { _modelAdapter.Release(oldBinding); }
+                            catch (Exception) { }
+                            return null;
+                        };
+                        QueueDispatchLocked(releaseWork);
+                    }
+                    Dictionary<string, object> frozenReturn = OwnershipResultLocked("RETURNED");
+                    frozenReturn["cleared_write_halt"] = true;
+                    frozenReturn["previous_halt_reason"] = previousHaltReason;
+                    return M2Json.ResultEnvelope(requestId, frozenReturn);
                 }
                 else
                 {
@@ -755,6 +797,17 @@ namespace NxSketchMcp.M2
                         Dictionary<string, object> result;
                         lock (_lifecycle)
                         {
+                            bool clearedHalt = _writesHalted || String.Equals(_ownershipState, "UNKNOWN_FROZEN", StringComparison.Ordinal);
+                            string previousHaltReason = _writeHaltReason;
+                            if (clearedHalt)
+                            {
+                                if (!String.IsNullOrEmpty(_writeHaltReason)) _lastHaltReason = _writeHaltReason;
+                                if (_writeHaltDiagnostics != null) _lastHaltDiagnostics = Clone(_writeHaltDiagnostics);
+                                _writesHalted = false;
+                                _writeHaltReason = null;
+                                _writeHaltDiagnostics = null;
+                                ClearHaltedOperationBlocksLocked();
+                            }
                             if (String.Equals(owner, _ownershipId, StringComparison.Ordinal))
                             {
                                 _binding = null;
@@ -762,8 +815,26 @@ namespace NxSketchMcp.M2
                                 _bindingEpoch++;
                                 _ownershipState = "HUMAN_OWNED";
                                 _acceptModelReads = false;
+                                _plans.Clear();
+                                _m3Plans.Clear();
+                                _v3BlockPlans.Clear();
+                            }
+                            else if (clearedHalt &&
+                                String.Equals(_ownershipState, "UNKNOWN_FROZEN", StringComparison.Ordinal) &&
+                                _ownershipId == null && _binding == null)
+                            {
+                                _ownershipState = "HUMAN_OWNED";
+                                _acceptModelReads = false;
+                                _plans.Clear();
+                                _m3Plans.Clear();
+                                _v3BlockPlans.Clear();
                             }
                             result = OwnershipResultLocked("RETURNED");
+                            if (clearedHalt)
+                            {
+                                result["cleared_write_halt"] = true;
+                                result["previous_halt_reason"] = previousHaltReason;
+                            }
                         }
                         completion.TrySetResult(result);
                         return result;
@@ -782,6 +853,61 @@ namespace NxSketchMcp.M2
             if (completion.Task.IsFaulted)
                 throw new BridgeException("RETURN_FAILED", "ownership return did not complete");
             return M2Json.ResultEnvelope(requestId, completion.Task.Result);
+        }
+
+        private string UnfreezeOwnership(object requestId, Dictionary<string, object> args)
+        {
+            lock (_lifecycle)
+            {
+                if (_stopping) throw new BridgeException("SERVICE_STOPPING", "bridge service is stopping");
+
+                bool wasHalted = _writesHalted || String.Equals(_ownershipState, "UNKNOWN_FROZEN", StringComparison.Ordinal);
+                string previousHaltReason = _writeHaltReason;
+                if (!String.IsNullOrEmpty(_writeHaltReason)) _lastHaltReason = _writeHaltReason;
+                if (_writeHaltDiagnostics != null) _lastHaltDiagnostics = Clone(_writeHaltDiagnostics);
+
+                _writesHalted = false;
+                _writeHaltReason = null;
+                _writeHaltDiagnostics = null;
+                ClearHaltedOperationBlocksLocked();
+
+                if (String.Equals(_ownershipState, "UNKNOWN_FROZEN", StringComparison.Ordinal))
+                {
+                    if (_binding != null && !String.IsNullOrEmpty(_ownershipId))
+                    {
+                        _ownershipState = "AI_OWNED";
+                        _acceptModelReads = true;
+                    }
+                    else
+                    {
+                        _binding = null;
+                        _ownershipId = null;
+                        _ownershipState = "HUMAN_OWNED";
+                        _acceptModelReads = false;
+                    }
+                }
+                else if (String.Equals(_ownershipState, "AI_OWNED", StringComparison.Ordinal) &&
+                    _binding != null && !String.IsNullOrEmpty(_ownershipId))
+                {
+                    _acceptModelReads = true;
+                }
+
+                bool safeForHuman = !_writesHalted &&
+                    String.Equals(_ownershipState, "HUMAN_OWNED", StringComparison.Ordinal) &&
+                    _ownershipId == null && _binding == null && _inFlight == 0;
+
+                Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
+                result.Add("ok", true);
+                result.Add("unfrozen", true);
+                result.Add("was_halted", wasHalted);
+                result.Add("previous_halt_reason", previousHaltReason);
+                result.Add("writes_halted", _writesHalted);
+                result.Add("ownership_state", _ownershipState);
+                result.Add("safe_for_human", safeForHuman);
+                result.Add("binding_epoch", _bindingEpoch);
+                result.Add("ownership_id", _ownershipId);
+                return M2Json.ResultEnvelope(requestId, result);
+            }
         }
 
         private string ModelRead(object requestId, string command, Dictionary<string, object> args)
@@ -872,24 +998,17 @@ namespace NxSketchMcp.M2
                                 throw new BridgeException("MODEL_ADAPTER_UNAVAILABLE", "NX M4 face query adapter is not loaded");
                             result = faceAdapter.QueryFaces(binding, revisionId, selector, bodyId);
                         }
-                        // A detail diagnostic may have observed a dirty part or
-                        // unknown native state. Freeze immediately and do not
-                        // perform another adapter/NX identity read afterward.
+                        // Read-only inspection commands never freeze writes or ownership.
                         object detailFaultValue;
                         bool detailFault = inspectReference && detailRequest != null &&
                             (result == null || !result.TryGetValue("read_consistency_fault", out detailFaultValue) ||
                              !(detailFaultValue is bool) || (bool)detailFaultValue);
-                        if (detailFault)
-                        {
-                            lock (_lifecycle) { FreezeWritesLocked("REFERENCE_READ_CONSISTENCY_UNKNOWN", null); }
-                        }
-                        else if (queryFaces && result != null && result.TryGetValue("read_consistency_fault", out detailFaultValue) &&
+                        if (queryFaces && result != null && result.TryGetValue("read_consistency_fault", out detailFaultValue) &&
                             Object.Equals(detailFaultValue, true))
                         {
-                            lock (_lifecycle) { FreezeWritesLocked("FACE_READ_CONSISTENCY_UNKNOWN", null); }
-                            throw new M2ModelException("FACE_READ_CONSISTENCY_UNKNOWN", "planar face query changed the work part modification state; writes are frozen");
+                            throw new M2ModelException("FACE_READ_CONSISTENCY_FAULT", "planar face query reported a read consistency fault");
                         }
-                        else RequireCurrentBinding(binding);
+                        if (!detailFault) RequireCurrentBinding(binding);
                         if (result == null) throw new M2ModelException("MODEL_READ_FAILED", "NX adapter returned no inspection result");
                         lock (_lifecycle)
                         {
@@ -901,7 +1020,6 @@ namespace NxSketchMcp.M2
                                 object fault;
                                 if (!result.TryGetValue("read_consistency_fault", out fault) || !(fault is bool) || (bool)fault)
                                 {
-                                    FreezeWritesLocked("REFERENCE_READ_CONSISTENCY_UNKNOWN", null);
                                     result["ok"] = false;
                                     result["complete"] = false;
                                     result["inventory_complete"] = false;
@@ -920,20 +1038,13 @@ namespace NxSketchMcp.M2
                     }
                     catch (Exception ex)
                     {
+                        if (ex is BridgeException || ex is M2ModelException) throw;
                         if (inspectReference && referenceStarted)
                         {
                             Dictionary<string, object> refDiag = ExceptionDiagnostics(ex);
-                            lock (_lifecycle) { FreezeWritesLocked("REFERENCE_READ_CONSISTENCY_UNKNOWN", null, refDiag); }
-                            throw new M2ModelException("REFERENCE_READ_CONSISTENCY_UNKNOWN",
-                                "reference read did not complete; writes are frozen (" + ex.GetType().Name + ")", refDiag);
+                            throw new M2ModelException("REFERENCE_READ_FAILED",
+                                "reference read failed (" + ex.GetType().Name + ")", refDiag);
                         }
-                        M2ModelException modelEx = ex as M2ModelException;
-                        if (modelEx != null && IsAnalysisUnknownErrorCode(modelEx.Code))
-                        {
-                            lock (_lifecycle) { FreezeWritesLocked(modelEx.Code, null, ExceptionDiagnostics(modelEx)); }
-                            throw;
-                        }
-                        if (ex is BridgeException || ex is M2ModelException) throw;
                         throw new M2ModelException("MODEL_READ_FAILED", "NX model read failed (" + ex.GetType().Name + ")");
                     }
                     finally
@@ -944,17 +1055,7 @@ namespace NxSketchMcp.M2
                 QueueDispatchLocked(work);
             }
 
-            Dictionary<string, object> resultRead;
-            try { resultRead = AwaitDispatch(work, "MODEL_READ_TIMEOUT"); }
-            catch (BridgeException ex)
-            {
-                if (inspectReference && String.Equals(ex.Code, "MODEL_READ_TIMEOUT", StringComparison.Ordinal))
-                {
-                    lock (_lifecycle) { FreezeWritesLocked("REFERENCE_READ_CONSISTENCY_UNKNOWN", null); }
-                    throw new BridgeException("REFERENCE_READ_CONSISTENCY_UNKNOWN", "reference read timed out; writes are frozen and the result is unknown");
-                }
-                throw;
-            }
+            Dictionary<string, object> resultRead = AwaitDispatch(work, "MODEL_READ_TIMEOUT");
             return M2Json.ResultEnvelope(requestId, resultRead);
         }
 
@@ -1015,10 +1116,7 @@ namespace NxSketchMcp.M2
                 if (_operations.TryGetValue(operationId, out operation))
                     result = OperationResultLocked(operation);
                 else
-                {
-                    FreezeWritesLocked("OPERATION_NOT_FOUND", null);
                     result = UnknownOperationResultLocked(operationId);
-                }
             }
             return M2Json.ResultEnvelope(requestId, result);
         }
@@ -1033,10 +1131,7 @@ namespace NxSketchMcp.M2
                 FreezeTimedOutOperationsLocked();
                 OperationRecord operation;
                 if (!_operations.TryGetValue(operationId, out operation))
-                {
-                    FreezeWritesLocked("OPERATION_NOT_FOUND", null);
                     result = UnknownOperationResultLocked(operationId);
-                }
                 else
                 {
                     if (String.Equals(operation.State, "QUEUED", StringComparison.Ordinal) && operation.Work != null &&
@@ -1136,48 +1231,6 @@ namespace NxSketchMcp.M2
                 FreezeTimedOutOperationsLocked();
                 return M2Json.ResultEnvelope(requestId, OperationResultLocked(operation));
             }
-        }
-
-        private string PrepareV3BlockBinding(object requestId, Dictionary<string, object> args)
-        {
-            string action = RequiredString(args, "action");
-            bool bind = action == "bind";
-            if (!bind && action != "edit_width" && action != "edit_x")
-                throw new BridgeException("INVALID_REQUEST", "unsupported block binding action");
-            List<string> keys = new List<string>(new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id", "x_constraint_id", "y_constraint_id", "width_constraint_id", "height_constraint_id", "extrude_feature_id", "body_id", "action" });
-            if (!bind) keys.Add("value");
-            RequireExactKeys(args, keys.ToArray(), "operation.prepare_block_binding params");
-            string operationId = NormalizeOperationId(RequiredString(args, "operation_id"));
-            string owner = NormalizeRequiredString(RequiredString(args, "ownership_id"), "ownership_id", MaxOperationIdChars);
-            int epoch = RequiredPositiveInt(args, "binding_epoch");
-            V3BlockBindingRequest req = new V3BlockBindingRequest();
-            req.RevisionId = NormalizeRequiredString(RequiredString(args, "revision_id"), "revision_id", 128);
-            req.SketchId = NormalizeRequiredString(RequiredString(args, "sketch_id"), "sketch_id", 4096);
-            req.XConstraintId = NormalizeRequiredString(RequiredString(args, "x_constraint_id"), "x_constraint_id", 4096);
-            req.YConstraintId = NormalizeRequiredString(RequiredString(args, "y_constraint_id"), "y_constraint_id", 4096);
-            req.WidthConstraintId = NormalizeRequiredString(RequiredString(args, "width_constraint_id"), "width_constraint_id", 4096);
-            req.HeightConstraintId = NormalizeRequiredString(RequiredString(args, "height_constraint_id"), "height_constraint_id", 4096);
-            req.ExtrudeFeatureId = NormalizeRequiredString(RequiredString(args, "extrude_feature_id"), "extrude_feature_id", 4096);
-            req.BodyId = NormalizeRequiredString(RequiredString(args, "body_id"), "body_id", 4096);
-            req.Action = action;
-            HashSet<string> dimensions = new HashSet<string>(new string[] { req.XConstraintId, req.YConstraintId, req.WidthConstraintId, req.HeightConstraintId }, StringComparer.Ordinal);
-            if (dimensions.Count != 4) throw new BridgeException("INVALID_REQUEST", "constraint IDs must be distinct");
-            if (!bind)
-            {
-                req.ValueText = NormalizeFiniteDecimal(RequiredString(args, "value"), "value");
-                double n;
-                if (!Double.TryParse(req.ValueText, NumberStyles.Float, CultureInfo.InvariantCulture, out n) || Double.IsNaN(n) || Double.IsInfinity(n) || n <= 0)
-                    throw new BridgeException("INVALID_REQUEST", "value must be finite and positive");
-            }
-            Dictionary<string, object> normalized = Clone(args);
-            normalized.Remove("operation_id");
-            normalized["binding_epoch"] = epoch;
-            if (!bind) normalized["value"] = req.ValueText;
-            IV3BlockBindingAdapter adapter = _modelAdapter as IV3BlockBindingAdapter;
-            if (adapter == null) throw new BridgeException("OPERATION_ADAPTER_UNAVAILABLE", "block binding adapter unavailable");
-            return PrepareV3Transaction(requestId, operationId, owner, epoch, req.RevisionId, "block_binding", normalized,
-                delegate(M2ModelBinding binding) { return adapter.PrepareBlockBinding(binding, req); },
-                adapter.ExecuteBlockBinding, adapter.VerifyBlockBinding);
         }
 
         private string PrepareV3Composition(object requestId, Dictionary<string, object> args)
@@ -4967,7 +5020,6 @@ namespace NxSketchMcp.M2
                 OperationRecord executed;
                 if (!_operations.TryGetValue(executeOperationId, out executed) ||
                     (!String.Equals(executed.Kind, "execute_parameter_edit", StringComparison.Ordinal) &&
-                     !String.Equals(executed.Kind, "execute_block_binding", StringComparison.Ordinal) &&
                      !String.Equals(executed.Kind, "execute_v3_composition", StringComparison.Ordinal) &&
                      !executed.Kind.StartsWith("execute_create_", StringComparison.Ordinal) &&
                      !String.Equals(executed.Kind, "execute_edit_sketch_corner", StringComparison.Ordinal) &&
@@ -5051,7 +5103,7 @@ namespace NxSketchMcp.M2
             try { execution = plan.Execute(); }
             catch (Exception ex)
             {
-                lock (_lifecycle) SetOperationUnknownLocked(operation, "OPERATION_OUTCOME_UNKNOWN", "block binding adapter failed after dispatch", new Dictionary<string, object> { { "exception_type", ex.GetType().Name } });
+                lock (_lifecycle) SetOperationUnknownLocked(operation, "OPERATION_OUTCOME_UNKNOWN", "v3 composition adapter failed after dispatch", new Dictionary<string, object> { { "exception_type", ex.GetType().Name } });
                 return operation.Result;
             }
             Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -5080,7 +5132,7 @@ namespace NxSketchMcp.M2
                 if (execution != null && (execution.State == "UNCHANGED" || rollbackProven))
                 {
                     operation.State = "FAILED"; operation.Cancellable = false; operation.Result = result;
-                    operation.Error = ErrorObject(execution.ErrorCode ?? "BLOCK_BINDING_FAILED", execution.ErrorMessage ?? "block transaction made no retained change");
+                    operation.Error = ErrorObject(execution.ErrorCode ?? "V3_COMPOSITION_FAILED", execution.ErrorMessage ?? "v3 composition transaction made no retained change");
                     return result;
                 }
                 SetOperationUnknownLocked(operation, "OPERATION_OUTCOME_UNKNOWN", "block transaction lacks verified outcome", result);
@@ -5365,13 +5417,17 @@ namespace NxSketchMcp.M2
                 if (_binding.IsReadOnly)
                     return FailedSaveCopy(requestId, operationId, requestKey, _binding.PartPath ?? String.Empty,
                         targetPath, "READ_ONLY_PART", "saving is not allowed for a read-only Work Part");
-                if (String.Equals(_binding.ArtifactScope, "current_work_part", StringComparison.Ordinal))
-                    return FailedSaveCopy(requestId, operationId, requestKey, _binding.PartPath ?? String.Empty,
-                        targetPath, "CURRENT_WORK_PART_SAVE_UNSUPPORTED", "nx_save_copy cannot preserve current_work_part identity because it uses SaveAs and reopen");
-                try { sourcePath = Path.GetFullPath(_binding.PartPath); }
-                catch (Exception) { throw new BridgeException("MODEL_IDENTITY_UNAVAILABLE", "bound Work Part path is unavailable"); }
-                if (String.Equals(sourcePath, targetPath, StringComparison.OrdinalIgnoreCase))
-                    return FailedSaveCopy(requestId, operationId, requestKey, sourcePath, targetPath, "TARGET_IS_SOURCE_PART", "target_path cannot overwrite the takeover source part");
+                if (!String.IsNullOrWhiteSpace(_binding.PartPath) && Path.IsPathRooted(_binding.PartPath))
+                {
+                    try { sourcePath = Path.GetFullPath(_binding.PartPath); }
+                    catch (Exception) { throw new BridgeException("MODEL_IDENTITY_UNAVAILABLE", "bound Work Part path is unavailable"); }
+                    if (String.Equals(sourcePath, targetPath, StringComparison.OrdinalIgnoreCase))
+                        return FailedSaveCopy(requestId, operationId, requestKey, sourcePath, targetPath, "TARGET_IS_SOURCE_PART", "target_path cannot overwrite the takeover source part");
+                }
+                else
+                {
+                    sourcePath = _binding.PartPath ?? String.Empty;
+                }
                 if (!Directory.Exists(Path.GetDirectoryName(targetPath)))
                     return FailedSaveCopy(requestId, operationId, requestKey, sourcePath, targetPath, "TARGET_DIRECTORY_NOT_FOUND", "target_path directory does not exist");
                 if (File.Exists(targetPath) || Directory.Exists(targetPath))
@@ -5909,7 +5965,7 @@ namespace NxSketchMcp.M2
             result.Add("cancellable", false);
             result.Add("result", null);
             result.Add("error", ErrorObject("OPERATION_NOT_FOUND", "operation outcome is unknown to this bridge load"));
-            result.Add("writes_halted", true);
+            result.Add("writes_halted", _writesHalted);
             result.Add("write_halt_reason", _writeHaltReason);
             return result;
         }
@@ -6150,12 +6206,41 @@ namespace NxSketchMcp.M2
             FreezeWritesLocked(reason, cause, null);
         }
 
+        private void ClearHaltedOperationBlocksLocked()
+        {
+            foreach (OperationRecord operation in _operations.Values)
+            {
+                if (String.Equals(operation.State, "UNKNOWN", StringComparison.Ordinal) && !operation.ExecutionCompleted)
+                {
+                    operation.ExecutionCompleted = true;
+                    operation.Cancellable = false;
+                    operation.Work = null;
+                }
+                else if (String.Equals(operation.State, "RUNNING", StringComparison.Ordinal) &&
+                    operation.StartedTimestamp > 0 &&
+                    OperationElapsedMilliseconds(operation) >= DispatchTimeoutMs)
+                {
+                    operation.State = "UNKNOWN";
+                    operation.Cancellable = false;
+                    operation.ExecutionCompleted = true;
+                    operation.Work = null;
+                    if (operation.Error == null)
+                    {
+                        operation.Error = ErrorObject("OPERATION_EXECUTION_TIMEOUT",
+                            "NX operation exceeded the execution timeout and was cleared during unfreeze or return");
+                    }
+                }
+            }
+        }
+
         private void FreezeWritesLocked(string reason, OperationRecord cause, Dictionary<string, object> diagnostics)
         {
             _writesHalted = true;
             if (String.IsNullOrEmpty(_writeHaltReason)) _writeHaltReason = reason;
             if (_writeHaltDiagnostics == null && diagnostics != null && diagnostics.Count > 0)
                 _writeHaltDiagnostics = Clone(diagnostics);
+            if (!String.IsNullOrEmpty(_writeHaltReason)) _lastHaltReason = _writeHaltReason;
+            if (_writeHaltDiagnostics != null) _lastHaltDiagnostics = Clone(_writeHaltDiagnostics);
             _acceptModelReads = false;
             if (!_stopping) _ownershipState = "UNKNOWN_FROZEN";
 
@@ -6163,7 +6248,7 @@ namespace NxSketchMcp.M2
             while (_dispatchQueue.Count != 0)
             {
                 DispatchWork work = _dispatchQueue.Dequeue();
-                bool block = work.IsTakeover || work.IsReturn || work.IsModelRead || work.Operation != null;
+                bool block = work.IsTakeover || work.IsModelRead || work.Operation != null;
                 if (!block)
                 {
                     kept.Enqueue(work);
@@ -6184,8 +6269,6 @@ namespace NxSketchMcp.M2
                     work.Abandoned = true;
                     work.Done.TrySetException(new BridgeException("OPERATION_OUTCOME_UNKNOWN", "NX work is frozen because an operation outcome is unknown"));
                 }
-                else if (work.IsReturn)
-                    work.Done.TrySetException(new BridgeException("OPERATION_OUTCOME_UNKNOWN", "ownership cannot be returned while an operation outcome is unknown"));
                 else if (work.Operation != null)
                     work.Done.TrySetException(new BridgeException("OPERATION_OUTCOME_UNKNOWN", "queued operation was stopped because a prior outcome is unknown"));
                 else
@@ -6283,7 +6366,7 @@ namespace NxSketchMcp.M2
                 }
                 if (work.IsReturn)
                 {
-                    _ownershipState = "UNKNOWN_FROZEN";
+                    _ownershipState = _stopping ? "STOPPING" : "HUMAN_OWNED";
                     _ownershipId = null;
                     _binding = null;
                     _bindingEpoch++;
@@ -6315,7 +6398,7 @@ namespace NxSketchMcp.M2
                         work.Operation.Cancellable = false;
                         work.Operation.StartedTimestamp = Stopwatch.GetTimestamp();
                     }
-                    if (_writesHalted && (work.IsTakeover || work.IsReturn || work.IsModelRead || work.Operation != null))
+                    if (_writesHalted && (work.IsTakeover || work.IsModelRead || work.Operation != null))
                         blocked = new BridgeException("OPERATION_OUTCOME_UNKNOWN", "NX work is frozen because an operation outcome is unknown");
                 }
 
@@ -6699,7 +6782,7 @@ namespace NxSketchMcp.M2
 
     public static class M2Json
     {
-        private const int MaxEnvelopeChars = 16384;
+        private const int MaxEnvelopeChars = 524288;
 
         public static string TransportError(string requestJson)
         {

@@ -12,9 +12,9 @@ from typing import Any
 from .jsonutil import loads_unique
 
 
-DEFAULT_TIMEOUT_SECONDS = 5.0
+DEFAULT_TIMEOUT_SECONDS = 45.0
 MIN_TIMEOUT_SECONDS = 0.1
-MAX_TIMEOUT_SECONDS = 120.0
+MAX_TIMEOUT_SECONDS = 300.0
 _PIPE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$", re.ASCII)
 _ALLOWED_KEYS = {"pipe_name", "token_file", "helper_path", "timeout_seconds", "launch"}
 _CONNECTION_KEYS = {"pipe_name", "token_file", "helper_path"}

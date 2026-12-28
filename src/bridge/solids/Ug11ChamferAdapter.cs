@@ -267,7 +267,8 @@ public sealed partial class M2OpenModelAdapter
             };
         }
         if (!Object.ReferenceEquals(state, plan.Owner) || !Object.ReferenceEquals(binding, plan.Binding) ||
-            binding.IsReadOnly || binding.ArtifactScope != "saved_independent_copy")
+            binding.IsReadOnly ||
+            (binding.ArtifactScope != "saved_independent_copy" && binding.ArtifactScope != "current_work_part"))
             return new M3ExecutionResult
             {
                 State = "UNCHANGED",

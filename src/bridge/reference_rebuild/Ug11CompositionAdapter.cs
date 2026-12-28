@@ -15,6 +15,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
     private const string V3CompositionArtifact = "NX_SKETCH_MCP_V3_COMPOSITION";
     private const string V3CompositionConsumed = "NX_SKETCH_MCP_V3_CONSUMED_BY";
     private const string V3CompositionScope = "saved_independent_copy";
+    private const string V3CompositionWorkPartScope = "current_work_part";
 
     private const string V3SpatialPersistentId = "NX_SKETCH_MCP_V3_PROFILE_CURVE";
     private const string V3SharedCoordinateExpressions = "NX_SKETCH_MCP_V3_SHARED_COORDINATES";
@@ -33,8 +34,8 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
     public V3BlockBindingSnapshot PrepareComposition(M2ModelBinding binding, string revision, List<object> steps)
     {
         State state = Require(binding);
-        if (binding.ArtifactScope != V3CompositionScope)
-            throw new M2ModelException("UNSUPPORTED_MODEL", "V3 composition requires a saved independent copy");
+        if (binding.IsReadOnly || (binding.ArtifactScope != V3CompositionScope && binding.ArtifactScope != V3CompositionWorkPartScope))
+            throw new M2ModelException("UNSUPPORTED_MODEL", "V3 composition requires a writable saved_independent_copy or current_work_part");
         string reason;
         if (!IsBindingCurrent(binding, out reason)) throw new M2ModelException("STALE_BINDING", reason);
         Part part = state.Part;

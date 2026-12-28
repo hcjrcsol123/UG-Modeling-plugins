@@ -351,7 +351,9 @@ public sealed partial class M2OpenModelAdapter
 
         string bindingReason = null;
         if (!Object.ReferenceEquals(state, plan.Owner) || !Object.ReferenceEquals(binding, plan.Binding) ||
-            binding.IsReadOnly || binding.ArtifactScope != "saved_independent_copy" || !IsBindingCurrent(binding, out bindingReason))
+            binding.IsReadOnly ||
+            (binding.ArtifactScope != "saved_independent_copy" && binding.ArtifactScope != "current_work_part") ||
+            !IsBindingCurrent(binding, out bindingReason))
             return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_BINDING", bindingReason ?? "binding changed");
         if (plan.Applied || !String.Equals(plan.RevisionId, prepared.RevisionId, StringComparison.Ordinal) ||
             !String.Equals(binding.RevisionId, plan.RevisionId, StringComparison.Ordinal))

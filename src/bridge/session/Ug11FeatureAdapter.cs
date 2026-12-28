@@ -761,7 +761,7 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                 ErrorCode = ex.Code, ErrorMessage = ex.Message };
         }
         if (!Object.ReferenceEquals(state, plan.Owner) || binding.IsReadOnly ||
-            binding.ArtifactScope != "saved_independent_copy")
+            (binding.ArtifactScope != "saved_independent_copy" && binding.ArtifactScope != "current_work_part"))
             return new M3ExecutionResult { State = "UNCHANGED", RevisionId = binding.RevisionId,
                 ErrorCode = "STALE_BINDING", ErrorMessage = "binding changed" };
         string bindingReason = null;
@@ -1300,8 +1300,8 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
         Action<Session, Part> validateScope = null)
     {
         State state = Require(binding);
-        if (binding.ArtifactScope != "saved_independent_copy" || binding.IsReadOnly)
-            throw new M2ModelException("UNSUPPORTED_UG11_SCOPE", "a current writable saved independent copy is required");
+        if ((binding.ArtifactScope != "saved_independent_copy" && binding.ArtifactScope != "current_work_part") || binding.IsReadOnly)
+            throw new M2ModelException("UNSUPPORTED_UG11_SCOPE", "a current writable saved_independent_copy or current_work_part is required");
         if (validateScope == null) Ug11WriteScope.Validate(state.Session, state.Part);
         else validateScope(state.Session, state.Part);
         if (state.Session.ActiveSketch != null)

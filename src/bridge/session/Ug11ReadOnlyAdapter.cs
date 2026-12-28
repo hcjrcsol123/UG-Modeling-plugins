@@ -90,12 +90,12 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2Ug11DirectA
             BindingEpoch = bindingEpoch, ArtifactScope = scope, ArtifactKind = "standalone_part", ArtifactAssessment = assessment,
             IsReadOnly = true, PartPath = path, PartTag = state.Tag, AdapterState = state };
 #if UG11_EXPERIMENTAL || UG11_DIRECT
-        // The direct adapter still requires caller-confirmed independent
-        // provenance and operation-specific scope checks before every write.
+        // The direct adapter still requires caller-confirmed provenance for saved_independent_copy
+        // and operation-specific scope checks before every write.
         IM2ParameterAvailability parameterAvailability = (object)this as IM2ParameterAvailability;
         bool writeAvailable = FeaturePlanAvailable || (parameterAvailability != null &&
             (parameterAvailability.ParameterEditAvailable || parameterAvailability.SaveCopyAvailable));
-        if (writeAvailable && scope == "saved_independent_copy" && !part.IsReadOnly)
+        if (writeAvailable && (scope == "saved_independent_copy" || scope == "current_work_part") && !part.IsReadOnly)
         {
             binding.IsReadOnly = false;
 #if UG11_DIRECT
@@ -104,7 +104,9 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2Ug11DirectA
             assessment["status"] = "EXPERIMENTAL_LIMITED";
 #endif
             assessment["native_write_supported"] = true;
-            assessment["external_file_provenance"] = "caller_confirmed_unassessed";
+            assessment["external_file_provenance"] = scope == "saved_independent_copy"
+                ? "caller_confirmed_unassessed"
+                : "active_work_part_unassessed";
         }
 #endif
         try { binding.NxBuild = session.GetEnvironmentVariableValue("NX_FULL_VERSION"); } catch { binding.NxBuild = null; }

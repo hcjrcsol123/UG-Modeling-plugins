@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
 import sys
+import time
 import unicodedata
 from typing import Any
 
@@ -23,7 +25,7 @@ from .reference_rebuild.design_guidance import SKETCH_PREFERENCE, NAMING_PREFERE
 PROTOCOL_VERSION = "2025-11-25"
 SERVER_NAME = "nx-sketch-mcp"
 MAX_MCP_LINE_BYTES = 1_048_576
-_UG11_TRANSPORT_OPERATIONS = ("bridge.status", "bridge.dispatch_probe", "operation.get", "operation.cancel")
+_UG11_TRANSPORT_OPERATIONS = ("bridge.status", "bridge.dispatch_probe", "ownership.unfreeze", "operation.get", "operation.cancel")
 _UNKNOWN_BRIDGE_FAILURE_CODES = frozenset({
     "M3_ANALYSIS_STATE_UNKNOWN",
     "PARAMETER_ANALYSIS_STATE_UNKNOWN",
@@ -31,6 +33,32 @@ _UNKNOWN_BRIDGE_FAILURE_CODES = frozenset({
     "ROLLBACK_UNVERIFIED",
     "SAVE_RESULT_UNKNOWN",
     "OPERATION_OUTCOME_UNKNOWN",
+})
+_READ_ONLY_TOOLS = frozenset({
+    "nx_get_capabilities",
+    "nx_bridge_status",
+    "nx_bridge_ping",
+    "nx_get_session",
+    "nx_inspect_part",
+    "nx_inspect_reference",
+    "nx_analyze_v3_reference",
+    "nx_query_faces",
+    "nx_inspect_sketch",
+    "nx_get_journal",
+    "nx_v3_compare_design_options",
+})
+_TERMINAL_OPERATION_STATES = frozenset({
+    "SUCCEEDED",
+    "FAILED",
+    "CANCELLED",
+    "UNKNOWN",
+    "UNKNOWN_FROZEN",
+})
+_PENDING_OPERATION_STATES = frozenset({
+    "QUEUED",
+    "RUNNING",
+    "PENDING",
+    "STARTING",
 })
 _UG11_READ_OPERATIONS = ("ownership.takeover", "ownership.return", "model.get_session", "model.inspect_part", "model.inspect_sketch")
 _UG11_FEATURE_OPERATIONS = ("operation.prepare_sketch", "operation.prepare_extrude")
@@ -44,7 +72,7 @@ _UG11_REFERENCE_CONVERSION_SOLVER = (
 )
 _UG11_DIRECT_TOOLS = {
     "nx_ensure_ready", "nx_get_capabilities", "nx_bridge_status", "nx_bridge_ping",
-    "nx_takeover", "nx_return", "nx_get_session", "nx_inspect_part", "nx_inspect_reference", "nx_inspect_sketch", "nx_query_faces",
+    "nx_takeover", "nx_return", "nx_unfreeze", "nx_get_session", "nx_inspect_part", "nx_inspect_reference", "nx_inspect_sketch", "nx_query_faces",
     "nx_get_operation", "nx_cancel_operation", "nx_prepare_datum_plane", "nx_prepare_sketch",
     "nx_prepare_sketch_corner", "nx_edit_sketch_corner", "nx_prepare_sketch_offset", "nx_edit_sketch_offset",
     "nx_prepare_sketch_pattern", "nx_edit_sketch_pattern",
@@ -54,10 +82,19 @@ _UG11_DIRECT_TOOLS = {
     "nx_prepare_edge_blend", "nx_prepare_feature_mirror", "nx_prepare_feature_pattern",
     "nx_prepare_hole", "nx_prepare_thread", "nx_prepare_helical_groove", "nx_prepare_spatial_curve", "nx_prepare_sweep",
     "nx_prepare_operation", "nx_execute_plan", "nx_verify_part", "nx_save_copy",
-    "nx_run_journal", "nx_get_journal", "nx_v3_compare_design_options", "nx_analyze_v3_reference",
-    "nx_prepare_v3_composition", "nx_prepare_block_binding",
+    "nx_run_journal", "nx_get_journal", "nx_terminate_journal", "nx_v3_compare_design_options", "nx_analyze_v3_reference",
+    "nx_prepare_v3_composition",
 }
 _OPERATION_ID_SCHEMA = {"type": "string", "minLength": 1, "maxLength": 128}
+_EXECUTE_SCHEMA = {
+    "type": "boolean",
+    "default": False,
+    "description": (
+        "When true, immediately executes the prepared plan and waits for completion in a single "
+        "step (equivalent to calling nx_execute_plan with wait=true). When false (default), "
+        "returns only the prepared plan without modifying the model."
+    ),
+}
 _FEATURE_NAME_SCHEMA = {
     "type": "string",
     "minLength": 1,
@@ -215,10 +252,10 @@ def _standalone_journal_support() -> dict[str, Any]:
     return {
         "implemented_languages": ["python"],
         "execution": "independent NX batch; existing NX/helper blocks dispatch",
-        "tools": ["nx_run_journal", "nx_get_journal"],
+        "tools": ["nx_run_journal", "nx_get_journal", "nx_terminate_journal"],
         "availability": "determined at dispatch by shared gate, persistent marker, processes, and local NX runner",
         "model_observation": "bounded open-part and Curves/Bodies/Features inventory at two instants",
-        "unknown": "never replayed or automatically cleared"
+        "unknown": "stale markers are cleaned automatically; use nx_terminate_journal to stop stuck run_journal.exe/supervisor subprocesses without touching ugraf.exe"
     }
 
 
@@ -482,12 +519,24 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Explicitly prepares the configured NX connection with a startup/probe budget up to "
             "30 seconds, plus bounded helper cleanup. "
-            "Reuses a connected NX session; otherwise the optional launch profile starts a dedicated "
-            "NX GUI with the installed startup bridge. Returns READY, STARTING, NEEDS_MANUAL_ACTION, "
-            "or FAILED. Existing user NX sessions and license dialogs are never closed. This does "
-            "not take ownership, open a model, or replay model writes. Call before nx_takeover."
+            "Reuses a connected NX session; otherwise (when allow_launch is true, the default) the "
+            "optional launch profile starts a dedicated NX GUI with the installed startup bridge. "
+            "Pass allow_launch=false for a probe-only check without launching NX. "
+            "Returns READY, STARTING, NEEDS_MANUAL_ACTION, or FAILED. Existing user NX sessions "
+            "and license dialogs are never closed. This does not take ownership, open a model, or "
+            "replay model writes. Call before nx_takeover."
         ),
-        "inputSchema": _empty_schema(),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "allow_launch": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When true (default), automatically launches the configured NX startup profile if no live bridge is connected. Pass false for a probe-only check.",
+                },
+            },
+            "additionalProperties": False,
+        },
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
@@ -565,25 +614,49 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_takeover",
         "title": "Take NX session ownership",
         "description": (
-            "Requests AI ownership of the identified NX session. Call this only after a human has "
-            "explicitly confirmed the takeover, and pass authorize=true. Use saved_independent_copy "
-            "for a saved standalone part, or current_work_part to inspect and make supported edits "
-            "to the active in-memory part while preserving its identity. current_work_part cannot "
-            "be saved with nx_save_copy. The NX adapter checks the live part structure and reports "
-            "its supported operations and dependencies. An optional expected_session_epoch binds the "
-            "takeover to the exact pid:UTC-start-ticks process generation and requires a compatible bridge."
+            "Requests AI ownership of the connected NX session. All parameters are optional: "
+            "authorize defaults to true (explicit false is rejected), artifact_scope defaults to "
+            "current_work_part (both current_work_part and saved_independent_copy support full "
+            "modeling writes when the work part is writable), expected_part_path defaults to '' "
+            "(required non-empty only for saved_independent_copy), and omitted expected_pid / "
+            "expected_session_epoch are automatically bound from the live bridge status. "
+            "When expected_pid or expected_session_epoch is explicitly supplied, it is strictly "
+            "validated against the live NX process to prevent targeting the wrong window."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "expected_pid": {"type": "integer", "minimum": 1},
-                "expected_session_epoch": {"type": "string", "minLength": 3, "maxLength": 40,
-                                           "pattern": "^[1-9][0-9]*:[1-9][0-9]*$"},
-                "expected_part_path": {"type": "string", "maxLength": 4096},
-                "artifact_scope": {"type": "string", "enum": ["saved_independent_copy", "current_work_part"]},
-                "authorize": {"type": "boolean", "const": True},
+                "expected_pid": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional NX process ID; auto-queried from live bridge status when omitted.",
+                },
+                "expected_session_epoch": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 40,
+                    "pattern": "^[1-9][0-9]*:[1-9][0-9]*$",
+                    "description": "Optional canonical pid:UTC-start-ticks process generation; auto-filled from live bridge status when omitted.",
+                },
+                "expected_part_path": {
+                    "type": "string",
+                    "maxLength": 4096,
+                    "default": "",
+                    "description": "Optional part file path; defaults to '' and is required non-empty only when artifact_scope is saved_independent_copy.",
+                },
+                "artifact_scope": {
+                    "type": "string",
+                    "enum": ["current_work_part", "saved_independent_copy"],
+                    "default": "current_work_part",
+                    "description": "Target scope (defaults to current_work_part; both scopes support modeling writes when writable).",
+                },
+                "authorize": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Takeover authorization flag (defaults to true; explicit false is rejected).",
+                },
             },
-            "required": ["expected_pid", "expected_part_path", "artifact_scope", "authorize"],
+            "required": [],
             "additionalProperties": False,
         },
         "annotations": {
@@ -596,7 +669,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_return",
         "title": "Return NX session ownership",
-        "description": "Returns AI ownership of the NX session identified by ownership_id and binding_epoch.",
+        "description": "Returns AI ownership of the NX session identified by ownership_id and binding_epoch. Always executes cleanly even if writes were halted.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -610,6 +683,22 @@ TOOLS: list[dict[str, Any]] = [
             "readOnlyHint": False,
             "destructiveHint": False,
             "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "nx_unfreeze",
+        "title": "Unfreeze NX bridge writes",
+        "description": (
+            "Clears bridge write-halt / UNKNOWN_FROZEN state and local client unknown-operation "
+            "locks so modeling writes can resume cleanly after investigating a timeout or error. "
+            "Does not close NX or drop session ownership."
+        ),
+        "inputSchema": _empty_schema(),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
             "openWorldHint": False,
         },
     },
@@ -1770,32 +1859,6 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "nx_prepare_block_binding",
-        "title": "Prepare P2 block parameter transaction",
-        "description": "Prepare a restricted block binding or width/X edit against explicit current-session consumers. Execute and independently verify the returned plan; unknown outcomes stop writes.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "operation_id": dict(_OPERATION_ID_SCHEMA),
-                "ownership_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "binding_epoch": dict(_POSITIVE_INTEGER_SCHEMA),
-                "revision_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "sketch_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "x_constraint_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "y_constraint_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "width_constraint_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "height_constraint_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "extrude_feature_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "body_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "action": {"type": "string", "enum": ["bind", "edit_width", "edit_x"]},
-                "value": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": _DECIMAL_PATTERN},
-            },
-            "required": ["operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id", "x_constraint_id", "y_constraint_id", "width_constraint_id", "height_constraint_id", "extrude_feature_id", "body_id", "action"],
-            "additionalProperties": False,
-        },
-        "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
-    },
-    {
         "name": "nx_prepare_operation",
         "title": "Prepare NX sketch operation",
         "description": (
@@ -1836,9 +1899,11 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_execute_plan",
         "title": "Execute NX plan",
         "description": (
-            "Enqueues a previously prepared sketch, extrusion, or parameter-edit plan when "
-            "model_write_enabled is true and writes are not halted, then promptly returns its "
-            "queryable operation record."
+            "Enqueues a previously prepared sketch, extrusion, feature, or parameter-edit plan when "
+            "model_write_enabled is true and writes are not halted. When wait=true (default), "
+            "synchronously polls operation.get until the operation reaches a terminal state "
+            "(SUCCEEDED, FAILED, CANCELLED, UNKNOWN, UNKNOWN_FROZEN) or times out, returning the "
+            "final result directly. Pass wait=false to return immediately after enqueueing."
         ),
         "inputSchema": {
             "type": "object",
@@ -1847,6 +1912,14 @@ TOOLS: list[dict[str, Any]] = [
                 "ownership_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "binding_epoch": dict(_POSITIVE_INTEGER_SCHEMA),
                 "plan_id": dict(_NONEMPTY_STRING_SCHEMA),
+                "wait": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "When true (default), synchronously polls operation.get until a terminal "
+                        "state is reached or timeout expires. When false, returns immediately."
+                    ),
+                },
             },
             "required": ["operation_id", "ownership_id", "binding_epoch", "plan_id"],
             "additionalProperties": False,
@@ -1941,11 +2014,65 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "nx_get_journal",
-        "description": "Read the last durable Journal state, real stdout/stderr and bounded model and file observations. A recorded RUNNING state does not prove supervisor health; UNKNOWN never auto-recovers.",
+        "description": "Read the last durable Journal state, real stdout/stderr and bounded model and file observations. Stale active.json locks are cleaned automatically; use nx_terminate_journal to stop a stuck run_journal.exe/supervisor subprocess without touching ugraf.exe.",
         "inputSchema": {"type": "object", "properties": {"operation_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}}, "required": ["operation_id"], "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
     },
+    {
+        "name": "nx_terminate_journal",
+        "title": "Terminate stuck NX journal process",
+        "description": (
+            "Terminates an active or stuck standalone NX journal subprocess (run_journal.exe and its "
+            "detached supervisor) recorded in active.json and clears the active.json lock marker. "
+            "ONLY terminates stuck run_journal.exe/supervisor subprocesses and clears active.json; "
+            "NEVER touches ugraf.exe or the MCP server process."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "force": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": (
+                        "When true (default), forcefully terminates the recorded stuck "
+                        "run_journal.exe/supervisor subprocess tree (never touching ugraf.exe)."
+                    ),
+                },
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": True,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
 ]
+
+
+def _inject_execute_option(schema: dict[str, Any]) -> dict[str, Any]:
+    updated = dict(schema)
+    if isinstance(updated.get("properties"), dict):
+        updated["properties"] = {**updated["properties"], "execute": dict(_EXECUTE_SCHEMA)}
+    if isinstance(updated.get("oneOf"), list):
+        new_variants: list[Any] = []
+        for variant in updated["oneOf"]:
+            if isinstance(variant, dict) and isinstance(variant.get("properties"), dict):
+                variant_copy = dict(variant)
+                variant_copy["properties"] = {**variant_copy["properties"], "execute": dict(_EXECUTE_SCHEMA)}
+                new_variants.append(variant_copy)
+            else:
+                new_variants.append(variant)
+        updated["oneOf"] = new_variants
+        if "properties" not in updated:
+            updated["properties"] = {"execute": dict(_EXECUTE_SCHEMA)}
+    return updated
+
+
+for _tool in TOOLS:
+    if isinstance(_tool.get("name"), str) and _tool["name"].startswith("nx_prepare_"):
+        _tool["inputSchema"] = _inject_execute_option(_tool["inputSchema"])
 
 
 class McpServer:
@@ -1953,7 +2080,6 @@ class McpServer:
         self._config = config
         self._bridge = JsonlBridge(config)
         self._unknown_operation_ids: set[str] = set()
-        self._unknown_reference_read = False
         self._initialization_started = False
         self._initialized = False
 
@@ -2045,31 +2171,28 @@ class McpServer:
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": __version__},
                 "instructions": (
-                    "Call nx_ensure_ready to prepare or reuse the NX connection; STARTING means retry "
-                    "after NX startup or resolving a license dialog. This does not take ownership. "
+                    "Call nx_ensure_ready to prepare or reuse the NX connection (allow_launch defaults to true); "
+                    "STARTING means retry after NX startup or resolving a license dialog. This does not take ownership. "
                     "Bridge status and diagnostic ping use local bridge data without launching NX. Model reads require "
-                    "AI_OWNED session state. Call nx_takeover only after explicit human confirmation "
-                    "using authorize=true and an artifact_scope supported by the live NX adapter. "
-                    "saved_independent_copy selects a saved standalone part; current_work_part retains "
-                    "the active in-memory part and does not support nx_save_copy. Prepare reusable "
-                    "datum planes with nx_prepare_datum_plane and native sketches with nx_prepare_sketch. "
+                    "AI_OWNED session state. Call nx_takeover (all parameters optional; defaults to authorize=true, "
+                    "artifact_scope='current_work_part', auto-binding live PID and session_epoch unless explicitly passed). "
+                    "Both current_work_part and saved_independent_copy support full modeling writes when writable. "
+                    "Prepare reusable datum planes with nx_prepare_datum_plane and native sketches with nx_prepare_sketch, "
+                    "or pass execute=true on any nx_prepare_* tool to prepare, execute, and wait in one step. "
                     "Sketch frames can use origin_mm, normal, and x_axis directly, or an explicit "
                     "face_journal_id from nx_query_faces(selector='all_planar'), or a datum plane. "
                     "Legacy principal-plane and selector-based face modes remain supported. Prepare "
                     "extrusions with nx_prepare_extrude, solid or sheet revolves with nx_prepare_revolve, external "
                     "single-start 60-degree solid threads with nx_prepare_thread, and helical grooves "
                     "with nx_prepare_helical_groove, or supported parameter changes with "
-                    "nx_prepare_operation; execute only a returned plan with "
-                    "nx_execute_plan. Writes require an AI_OWNED session, "
-                    "the parameter-edit adapter, and an unhalted write gate. Supported targets are "
-                    "DiameterDim on one full Arc, HorizontalDim ArcCenter plus Point X offset, and "
+                    "nx_prepare_operation; execute a returned plan with nx_execute_plan (wait=true by default). "
+                    "Writes require an AI_OWNED session and an unhalted write gate; if writes are frozen, "
+                    "use nx_unfreeze to recover cleanly. nx_return always returns ownership even if writes were halted. "
+                    "Supported parameter-edit targets are DiameterDim on one full Arc, HorizontalDim ArcCenter plus Point X offset, and "
                     "HorizontalDim or VerticalDim between both endpoints of one Line. Use the "
                     "operation_id to query or cancel queued work. After a successful execute, call "
-                    "nx_verify_part with its execute_operation_id to read back the live expression, "
-                    "geometry, feature history, and association. Then nx_save_copy explicitly saves "
-                    "and reopens a new, nonexistent .prt path; it rotates ownership_id and "
-                    "binding_epoch, so use the credentials returned by that operation. Inspect "
-                    "write_halt_reason and active_operations when writes are frozen or an outcome is unknown."
+                    "nx_verify_part with its execute_operation_id when independent readback is desired. "
+                    "Use nx_terminate_journal if a standalone run_journal.exe batch is stuck (never touches ugraf.exe)."
                     " " + SKETCH_PREFERENCE + " " + NAMING_PREFERENCE +
                     " During V3 planning, consider sharing a profile only when source identity, frame, "
                     "curves and drivers match and the consumers are intended to change together. "
@@ -2097,20 +2220,30 @@ class McpServer:
         if not isinstance(name, str) or not isinstance(arguments, dict):
             return self._error(request_id, -32602, "Invalid params")
 
-        if self._unknown_reference_read and name not in {
-            "nx_get_capabilities", "nx_bridge_status", "nx_bridge_ping", "nx_get_operation", "nx_get_journal"
-        }:
-            return self._result(request_id, self._tool_error(
-                "REFERENCE_READ_CONSISTENCY_UNKNOWN",
-                "A reference read has an unknown outcome in this server process; model actions and ownership return are stopped for manual investigation.",
-            ))
-
         if (self._config.launch and self._config.launch.bridge_family == "UG11"
                 and name not in _UG11_DIRECT_TOOLS and any(tool["name"] == name for tool in TOOLS)):
             reason = "This operation has no direct adapter for the selected UG11 bridge."
             return self._result(request_id, self._tool_error("UG11_OPERATION_UNSUPPORTED", reason))
 
-        reference_dispatch_started = False
+        is_prepare_tool = name.startswith("nx_prepare_")
+        execute_in_one_step = False
+        if is_prepare_tool and "execute" in arguments:
+            raw_execute = arguments["execute"]
+            if not isinstance(raw_execute, bool):
+                return self._error(request_id, -32602, "execute must be a boolean")
+            execute_in_one_step = raw_execute
+            arguments = {key: value for key, value in arguments.items() if key != "execute"}
+
+        if is_prepare_tool and execute_in_one_step and self._unknown_operation_ids:
+            return self._result(
+                request_id,
+                self._tool_error(
+                    "CLIENT_OUTCOME_UNKNOWN",
+                    "A previous operation outcome is unknown; call nx_get_operation or nx_unfreeze before executing another write.",
+                ),
+            )
+
+        request: dict[str, Any] | None = None
         try:
             if name == "nx_run_journal":
                 try:
@@ -2125,10 +2258,24 @@ class McpServer:
                     result = journal.get(arguments["operation_id"])
                 except ValueError as exc:
                     return self._error(request_id, -32602, str(exc))
+            elif name == "nx_terminate_journal":
+                if set(arguments) - {"force"}:
+                    return self._error(request_id, -32602, "nx_terminate_journal accepts only optional boolean force")
+                force = arguments.get("force", True)
+                if not isinstance(force, bool):
+                    return self._error(request_id, -32602, "force must be a boolean")
+                try:
+                    journal_root = journal._root()
+                    result = journal.terminate_active_journal(journal_root, force=force)
+                except (ValueError, OSError) as exc:
+                    return self._result(request_id, self._tool_error("JOURNAL_TERMINATE_FAILED", str(exc)))
             elif name == "nx_ensure_ready":
-                if arguments:
-                    return self._error(request_id, -32602, "nx_ensure_ready accepts no arguments")
-                result = NxReadiness(self._config, self._bridge).ensure_ready()
+                if set(arguments) - {"allow_launch"}:
+                    return self._error(request_id, -32602, "nx_ensure_ready accepts only optional boolean allow_launch")
+                allow_launch = arguments.get("allow_launch", True)
+                if not isinstance(allow_launch, bool):
+                    return self._error(request_id, -32602, "allow_launch must be a boolean")
+                result = NxReadiness(self._config, self._bridge).ensure_ready(allow_launch=allow_launch)
                 if isinstance(result.get("bridge_status"), dict):
                     result = {**result, "bridge_status": self._with_local_write_halt(result["bridge_status"])}
             elif name == "nx_get_capabilities":
@@ -2138,13 +2285,7 @@ class McpServer:
             elif name == "nx_bridge_status":
                 if arguments:
                     return self._error(request_id, -32602, "nx_bridge_status accepts no arguments")
-                try:
-                    result = self._with_local_write_halt(self._bridge.call("bridge.status", {}))
-                except BridgeFailure as exc:
-                    if not self._unknown_reference_read:
-                        raise
-                    result = self._with_local_write_halt({"bridge_status_error": {"code": exc.code, "message": bridge_error_message(exc.message),
-                        "diagnostic": bridge_diagnostic(exc.code, exc.message, native_code=exc.native_code)}})
+                result = self._with_local_write_halt(self._bridge.call("bridge.status", {}))
             elif name == "nx_bridge_ping":
                 if set(arguments) != {"nonce"}:
                     return self._error(request_id, -32602, "nx_bridge_ping requires only nonce")
@@ -2157,39 +2298,77 @@ class McpServer:
                     return self._error(request_id, -32602, "nonce must contain valid Unicode text")
                 result = self._bridge.call("bridge.dispatch_probe", {"nonce": nonce})
             elif name == "nx_takeover":
-                if set(arguments) not in ({"expected_pid", "expected_part_path", "artifact_scope", "authorize"},
-                                          {"expected_pid", "expected_part_path", "artifact_scope", "authorize", "expected_session_epoch"}):
-                    return self._error(request_id, -32602, "nx_takeover requires expected_pid, expected_part_path, artifact_scope, and authorize")
-                expected_pid = arguments["expected_pid"]
-                expected_part_path = arguments["expected_part_path"]
-                artifact_scope = arguments["artifact_scope"]
-                authorize = arguments["authorize"]
-                if isinstance(expected_pid, bool) or not isinstance(expected_pid, int) or expected_pid <= 0:
-                    return self._error(request_id, -32602, "expected_pid must be a positive integer")
-                if not isinstance(expected_part_path, str) or len(expected_part_path) > 4096:
-                    return self._error(request_id, -32602, "expected_part_path must be a string of at most 4096 characters")
+                allowed = {"expected_pid", "expected_part_path", "artifact_scope", "authorize", "expected_session_epoch"}
+                if set(arguments) - allowed:
+                    return self._error(
+                        request_id,
+                        -32602,
+                        "nx_takeover supports only optional expected_pid, expected_session_epoch, expected_part_path, artifact_scope, and authorize",
+                    )
+                authorize = arguments.get("authorize", True)
+                if authorize is not True:
+                    return self._error(request_id, -32602, "authorize must be true to take session ownership")
+                artifact_scope = arguments.get("artifact_scope", "current_work_part")
                 if artifact_scope not in ("saved_independent_copy", "current_work_part"):
                     return self._error(request_id, -32602, "artifact_scope must be saved_independent_copy or current_work_part")
+                expected_part_path = arguments.get("expected_part_path", "")
+                if not isinstance(expected_part_path, str) or len(expected_part_path) > 4096:
+                    return self._error(request_id, -32602, "expected_part_path must be a string of at most 4096 characters")
                 if not expected_part_path.strip() and artifact_scope != "current_work_part":
                     return self._error(request_id, -32602, "expected_part_path may be empty only for current_work_part")
-                if authorize is not True:
-                    return self._error(request_id, -32602, "authorize must be true after explicit human confirmation")
-                wire_command = "ownership.takeover"
-                wire_arguments = {
+
+                pid_provided = "expected_pid" in arguments
+                epoch_provided = "expected_session_epoch" in arguments
+                expected_pid: int | None = None
+                session_epoch: str | None = None
+
+                if pid_provided:
+                    raw_pid = arguments["expected_pid"]
+                    if isinstance(raw_pid, bool) or not isinstance(raw_pid, int) or raw_pid <= 0:
+                        return self._error(request_id, -32602, "expected_pid must be a positive integer")
+                    expected_pid = raw_pid
+                if epoch_provided:
+                    raw_epoch = arguments["expected_session_epoch"]
+                    if (not isinstance(raw_epoch, str) or len(raw_epoch) > 40
+                            or re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", raw_epoch, re.ASCII) is None
+                            or int(raw_epoch.split(":", 1)[1]) > 3155378975999999999):
+                        return self._error(request_id, -32602, "expected_session_epoch must be canonical expected_pid:UTC-start-ticks")
+                    epoch_pid = int(raw_epoch.split(":", 1)[0])
+                    if pid_provided and epoch_pid != expected_pid:
+                        return self._error(request_id, -32602, "expected_session_epoch must match expected_pid:UTC-start-ticks")
+                    if not pid_provided:
+                        expected_pid = epoch_pid
+                        pid_provided = True
+                    session_epoch = raw_epoch
+
+                if not pid_provided or not epoch_provided:
+                    live_status = self._bridge.call("bridge.status", {})
+                    live_pid = live_status.get("pid")
+                    live_epoch = live_status.get("session_epoch")
+                    if not pid_provided:
+                        if isinstance(live_pid, bool) or not isinstance(live_pid, int) or live_pid <= 0:
+                            return self._result(
+                                request_id,
+                                self._tool_error("BRIDGE_PID_UNAVAILABLE", "Live bridge status did not report a valid NX PID."),
+                            )
+                        expected_pid = live_pid
+                    if (not epoch_provided and isinstance(live_epoch, str)
+                            and re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", live_epoch, re.ASCII) is not None
+                            and live_epoch.startswith(str(expected_pid) + ":")):
+                        session_epoch = live_epoch
+
+                assert expected_pid is not None
+                wire_arguments: dict[str, Any] = {
                     "expected_pid": expected_pid,
                     "expected_part_path": expected_part_path,
                     "artifact_scope": artifact_scope,
-                    "authorize": authorize,
+                    "authorize": True,
                 }
-                if "expected_session_epoch" in arguments:
-                    session_epoch = arguments["expected_session_epoch"]
-                    if (not isinstance(session_epoch, str) or len(session_epoch) > 40
-                            or re.fullmatch(r"[1-9][0-9]*:[1-9][0-9]*", session_epoch, re.ASCII) is None
-                            or not session_epoch.startswith(str(expected_pid) + ":")
-                            or int(session_epoch.split(":", 1)[1]) > 3155378975999999999):
-                        return self._error(request_id, -32602, "expected_session_epoch must be canonical expected_pid:UTC-start-ticks")
+                if session_epoch is not None:
                     wire_command = "ownership.takeover_if_session"
                     wire_arguments["expected_session_epoch"] = session_epoch
+                else:
+                    wire_command = "ownership.takeover"
                 result = self._bridge.call(wire_command, wire_arguments)
             elif name == "nx_return":
                 if set(arguments) != {"ownership_id", "binding_epoch"}:
@@ -2204,6 +2383,19 @@ class McpServer:
                     "ownership_id": ownership_id,
                     "binding_epoch": binding_epoch,
                 })
+                if isinstance(result, dict) and (
+                    result.get("cleared_write_halt") is True
+                    or (result.get("ownership_state") == "HUMAN_OWNED" and result.get("writes_halted") is False)
+                ):
+                    self._unknown_operation_ids.clear()
+            elif name == "nx_unfreeze":
+                if arguments:
+                    return self._error(request_id, -32602, "nx_unfreeze accepts no arguments")
+                cleared_local = sorted(self._unknown_operation_ids)
+                result = self._bridge.call("ownership.unfreeze", {})
+                self._unknown_operation_ids.clear()
+                if cleared_local:
+                    result = {**result, "cleared_local_unknown_operation_ids": cleared_local}
             elif name == "nx_get_session":
                 if set(arguments) != {"ownership_id", "binding_epoch"}:
                     return self._error(request_id, -32602, "nx_get_session requires ownership_id and binding_epoch")
@@ -2253,19 +2445,11 @@ class McpServer:
                 thresholds = {key: self._validated_positive_number(arguments[key], key) for key in ("linear", "angular")}
                 from .reference_rebuild.service import analyze_current_reference, ReferenceBindingError
                 try:
-                    reference_dispatch_started = True
                     snapshot = self._bridge.call("model.inspect_reference", request)
-                    if snapshot.get("read_consistency_fault") is True or snapshot.get("writes_halted") is True:
-                        self._unknown_reference_read = True
-                    reference_dispatch_started = False
                     result = analyze_current_reference(snapshot, request=request, tolerances=thresholds)
                 except ReferenceBindingError as exc:
-                    self._unknown_reference_read = True
-                    return self._result(request_id, self._tool_error("REFERENCE_READ_CONSISTENCY_UNKNOWN", str(exc)))
+                    return self._result(request_id, self._tool_error("REFERENCE_READ_ERROR", str(exc)))
                 except (ValueError, OSError) as exc:
-                    if reference_dispatch_started:
-                        self._unknown_reference_read = True
-                        return self._result(request_id, self._tool_error("REFERENCE_READ_CONSISTENCY_UNKNOWN", "The reference read outcome is unknown; model actions are stopped."))
                     return self._result(request_id, self._tool_error("V3_REFERENCE_REJECTED", str(exc)))
             elif name == "nx_inspect_reference":
                 expected = {"ownership_id", "binding_epoch", "revision_id", "snapshot_id"}
@@ -2281,11 +2465,7 @@ class McpServer:
                     request["body_id"] = self._validated_nonempty_string(arguments["body_id"], "body_id")
                 if "detail" in arguments:
                     request["detail"] = self._validated_reference_detail(arguments["detail"])
-                reference_dispatch_started = True
                 result = self._bridge.call("model.inspect_reference", request)
-                if result.get("read_consistency_fault") is True or result.get("writes_halted") is True:
-                    self._unknown_reference_read = True
-                reference_dispatch_started = False
             elif name == "nx_query_faces":
                 expected = {"ownership_id", "binding_epoch", "revision_id", "selector"}
                 if set(arguments) not in (expected, expected | {"body_id"}):
@@ -2745,29 +2925,6 @@ class McpServer:
                     raise
                 if self._is_uncertain_operation_result(result):
                     self._unknown_operation_ids.add(request["operation_id"])
-            elif name == "nx_prepare_block_binding":
-                expected = {"operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id", "x_constraint_id", "y_constraint_id", "width_constraint_id", "height_constraint_id", "extrude_feature_id", "body_id", "action"}
-                action = arguments.get("action")
-                if action not in ("bind", "edit_width", "edit_x") or set(arguments) != (expected if action == "bind" else expected | {"value"}):
-                    return self._error(request_id, -32602, "invalid block binding action or fields")
-                request = {key: self._validated_bounded_nonempty_string(arguments[key], key, 4096) for key in expected - {"binding_epoch", "operation_id", "action"}}
-                request.update(operation_id=self._validated_operation_id(arguments["operation_id"]), binding_epoch=self._validated_positive_int(arguments["binding_epoch"], "binding_epoch"), action=action)
-                if len({request[role + "_constraint_id"] for role in ("x", "y", "width", "height")}) != 4:
-                    raise _InvalidToolArguments("constraint IDs must be distinct")
-                if action != "bind":
-                    request["value"] = self._validated_decimal_string(arguments["value"])
-                    if float(request["value"]) <= 0:
-                        raise _InvalidToolArguments("value must be positive")
-                if self._unknown_operation_ids:
-                    return self._result(request_id, self._tool_error("CLIENT_OUTCOME_UNKNOWN", "A previous operation outcome is unknown; writes remain halted."))
-                try:
-                    result = self._bridge.call("operation.prepare_block_binding", request)
-                except BridgeFailure as exc:
-                    if exc.outcome_unknown:
-                        self._unknown_operation_ids.add(request["operation_id"])
-                    raise
-                if self._is_uncertain_operation_result(result):
-                    self._unknown_operation_ids.add(request["operation_id"])
             elif name == "nx_prepare_operation":
                 expected = {
                     "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
@@ -2779,25 +2936,25 @@ class McpServer:
                 result = self._bridge.call("operation.prepare", request)
             elif name == "nx_execute_plan":
                 expected = {"operation_id", "ownership_id", "binding_epoch", "plan_id"}
-                if set(arguments) != expected:
-                    return self._error(request_id, -32602, "nx_execute_plan requires exactly operation_id, ownership_id, binding_epoch, and plan_id")
+                if not expected <= set(arguments) or not set(arguments) <= expected | {"wait"}:
+                    return self._error(
+                        request_id,
+                        -32602,
+                        "nx_execute_plan requires operation_id, ownership_id, binding_epoch, plan_id, and optional boolean wait",
+                    )
+                wait = arguments.get("wait", True)
+                if not isinstance(wait, bool):
+                    return self._error(request_id, -32602, "wait must be a boolean")
                 request = self._validate_operation_execute(arguments)
                 if self._unknown_operation_ids:
                     return self._result(
                         request_id,
                         self._tool_error(
                             "CLIENT_OUTCOME_UNKNOWN",
-                            "A previous execute_plan outcome is unknown; query its operation_id before submitting more writes.",
+                            "A previous execute_plan outcome is unknown; query its operation_id or call nx_unfreeze before submitting more writes.",
                         ),
                     )
-                try:
-                    result = self._bridge.call("operation.execute_plan", request)
-                except BridgeFailure as exc:
-                    if exc.outcome_unknown:
-                        self._unknown_operation_ids.add(request["operation_id"])
-                    raise
-                if self._is_uncertain_operation_result(result):
-                    self._unknown_operation_ids.add(request["operation_id"])
+                result = self._execute_plan_internal(request, wait=wait)
             elif name == "nx_verify_part":
                 expected = {"operation_id", "ownership_id", "binding_epoch", "execute_operation_id"}
                 if set(arguments) != expected:
@@ -2821,7 +2978,7 @@ class McpServer:
                         request_id,
                         self._tool_error(
                             "CLIENT_OUTCOME_UNKNOWN",
-                            "A previous write or save outcome is unknown; query its operation_id before submitting another write.",
+                            "A previous write or save outcome is unknown; query its operation_id or call nx_unfreeze before submitting another write.",
                         ),
                     )
                 try:
@@ -2834,22 +2991,26 @@ class McpServer:
                     self._unknown_operation_ids.add(request["operation_id"])
             else:
                 return self._error(request_id, -32602, f"Unknown tool: {name}")
+
+            if is_prepare_tool and execute_in_one_step:
+                assert request is not None
+                result = self._finish_one_step_prepare_execute(result, request)
         except _InvalidToolArguments as exc:
             return self._error(request_id, -32602, str(exc))
         except BridgeFailure as exc:
+            is_non_freezing_tool = name in _READ_ONLY_TOOLS or name in {"nx_return", "nx_unfreeze", "nx_terminate_journal"}
             details = getattr(exc, "details", None)
             details_uncertain = isinstance(details, dict) and (
                 details.get("writes_halted") is True or details.get("outcome_unknown") is True
             )
             failure_uncertain = (
-                exc.outcome_unknown
-                or exc.code in _UNKNOWN_BRIDGE_FAILURE_CODES
-                or details_uncertain
+                not is_non_freezing_tool
+                and (
+                    exc.outcome_unknown
+                    or exc.code in _UNKNOWN_BRIDGE_FAILURE_CODES
+                    or details_uncertain
+                )
             )
-            if name in {"nx_inspect_reference", "nx_analyze_v3_reference"} and (
-                failure_uncertain or exc.code == "REFERENCE_READ_CONSISTENCY_UNKNOWN"
-            ):
-                self._unknown_reference_read = True
             if failure_uncertain:
                 operation_id = arguments.get("operation_id")
                 if not (isinstance(operation_id, str) and 1 <= len(operation_id) <= 128):
@@ -2869,12 +3030,6 @@ class McpServer:
             response["content"][0]["text"] += "\n" + response["structuredContent"]["diagnostic"]["next_step"]
             return self._result(request_id, response)
         except Exception as exc:  # Keep protocol output safe; diagnostic details go only to stderr.
-            if reference_dispatch_started:
-                self._unknown_reference_read = True
-                print(f"reference bridge call failed ({type(exc).__name__})", file=sys.stderr, flush=True)
-                return self._result(request_id, self._tool_error(
-                    "REFERENCE_READ_CONSISTENCY_UNKNOWN", "The reference read outcome is unknown; model actions are stopped in this server process."
-                ))
             print(f"bridge call failed ({type(exc).__name__})", file=sys.stderr, flush=True)
             return self._result(
                 request_id,
@@ -2884,6 +3039,148 @@ class McpServer:
         if name == "nx_inspect_reference" and result.get("ok") is not True:
             response["isError"] = True
         return self._result(request_id, response)
+
+    def _poll_operation_until_terminal(
+        self,
+        operation_id: str,
+        initial_result: dict[str, Any],
+        *,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        result = initial_result
+        state = result.get("state") if isinstance(result, dict) else None
+        if not isinstance(state, str) or state in _TERMINAL_OPERATION_STATES or state not in _PENDING_OPERATION_STATES:
+            return result
+        budget = timeout_seconds if timeout_seconds is not None else max(30.0, float(self._config.timeout_seconds))
+        deadline = time.monotonic() + budget
+        delay = 0.05
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 1.5, 0.25)
+            remaining_after_sleep = deadline - time.monotonic()
+            if remaining_after_sleep <= 0:
+                break
+            polled = self._bridge.call(
+                "operation.get",
+                {"operation_id": operation_id},
+                timeout_seconds=min(float(self._config.timeout_seconds), max(1.0, remaining_after_sleep)),
+            )
+            result = polled
+            state = result.get("state") if isinstance(result, dict) else None
+            if not isinstance(state, str) or state in _TERMINAL_OPERATION_STATES or state not in _PENDING_OPERATION_STATES:
+                return result
+        if isinstance(result, dict):
+            return {
+                **result,
+                "wait_timed_out": True,
+                "wait_timeout_seconds": budget,
+            }
+        return result
+
+    def _execute_plan_internal(self, request: dict[str, Any], *, wait: bool = True) -> dict[str, Any]:
+        try:
+            result = self._bridge.call("operation.execute_plan", request)
+        except BridgeFailure as exc:
+            if exc.outcome_unknown:
+                self._unknown_operation_ids.add(request["operation_id"])
+            raise
+        if self._is_uncertain_operation_result(result):
+            self._unknown_operation_ids.add(request["operation_id"])
+            return result
+        if wait:
+            try:
+                result = self._poll_operation_until_terminal(request["operation_id"], result)
+            except BridgeFailure as exc:
+                if exc.outcome_unknown:
+                    self._unknown_operation_ids.add(request["operation_id"])
+                raise
+            if self._is_uncertain_operation_result(result):
+                self._unknown_operation_ids.add(request["operation_id"])
+        return result
+
+    @staticmethod
+    def _extract_plan_info(prepared: dict[str, Any]) -> tuple[str | None, str | None]:
+        plan_id: str | None = None
+        plan_hash: str | None = None
+        nested = prepared.get("result")
+        plan_obj = nested.get("plan") if isinstance(nested, dict) else None
+        for container in (plan_obj, nested, prepared):
+            if isinstance(container, dict):
+                if plan_id is None and isinstance(container.get("plan_id"), str) and container["plan_id"].strip():
+                    plan_id = container["plan_id"]
+                if plan_hash is None and isinstance(container.get("plan_hash"), str) and container["plan_hash"].strip():
+                    plan_hash = container["plan_hash"]
+        return plan_id, plan_hash
+
+    @staticmethod
+    def _derive_execute_operation_id(prepare_operation_id: str) -> str:
+        candidate = f"{prepare_operation_id}-exec"
+        if len(candidate) <= 128:
+            return candidate
+        digest = hashlib.sha256(prepare_operation_id.encode("utf-8")).hexdigest()[:12]
+        return f"{prepare_operation_id[:110]}-exec-{digest}"
+
+    def _finish_one_step_prepare_execute(
+        self,
+        prepare_result: dict[str, Any],
+        prepare_request: dict[str, Any],
+    ) -> dict[str, Any]:
+        prepare_op_id = (
+            prepare_result.get("operation_id")
+            if isinstance(prepare_result, dict) and isinstance(prepare_result.get("operation_id"), str)
+            else prepare_request["operation_id"]
+        )
+        prepared = prepare_result
+        if isinstance(prepared, dict) and prepared.get("state") in _PENDING_OPERATION_STATES:
+            try:
+                prepared = self._poll_operation_until_terminal(prepare_op_id, prepared)
+            except BridgeFailure as exc:
+                if exc.outcome_unknown:
+                    self._unknown_operation_ids.add(prepare_op_id)
+                raise
+            if self._is_uncertain_operation_result(prepared):
+                self._unknown_operation_ids.add(prepare_op_id)
+                return prepared
+
+        if not isinstance(prepared, dict):
+            return prepared
+        state = prepared.get("state")
+        if prepared.get("ok") is False or prepared.get("error") is not None:
+            return prepared
+        if state is not None and state != "SUCCEEDED":
+            return prepared
+
+        plan_id, plan_hash = self._extract_plan_info(prepared)
+        if not plan_id:
+            return prepared
+
+        exec_op_id = self._derive_execute_operation_id(prepare_op_id)
+        exec_request = {
+            "operation_id": exec_op_id,
+            "ownership_id": prepare_request["ownership_id"],
+            "binding_epoch": prepare_request["binding_epoch"],
+            "plan_id": plan_id,
+        }
+        exec_result = self._execute_plan_internal(exec_request, wait=True)
+        prepared_summary: dict[str, Any] = {
+            "operation_id": prepare_op_id,
+            "plan_id": plan_id,
+            "executed_in_one_step": True,
+        }
+        if plan_hash is not None:
+            prepared_summary["plan_hash"] = plan_hash
+        if isinstance(prepared.get("kind"), str):
+            prepared_summary["kind"] = prepared["kind"]
+        if isinstance(state, str):
+            prepared_summary["state"] = state
+        return {
+            **exec_result,
+            "executed_in_one_step": True,
+            "prepared": prepared_summary,
+        }
 
     def _capabilities(self) -> dict[str, Any]:
         state = "UNKNOWN"
@@ -2909,7 +3206,7 @@ class McpServer:
                         message = "The loaded UG11 bridge implements transport and the dispatch probe."
                     elif state == "HUMAN_OWNED":
                         code = "OWNERSHIP_REQUIRED"
-                        message = "Model reads require an explicit takeover of the saved independent copy."
+                        message = "Model reads require an active AI_OWNED session (call nx_takeover)."
                     else:
                         code = "MODEL_READ_UNAVAILABLE"
                         message = f"Model reads are unavailable while ownership state is {state}."
@@ -3012,7 +3309,7 @@ class McpServer:
                 "diagnostics_launch_nx": False,
             },
             "available_operations": [
-                "bridge.status", "bridge.dispatch_probe", "ownership.takeover", "ownership.return",
+                "bridge.status", "bridge.dispatch_probe", "ownership.takeover", "ownership.return", "ownership.unfreeze",
                 "model.get_session", "model.inspect_part", "model.inspect_reference", "model.inspect_sketch", "model.query_faces",
                 "operation.get", "operation.cancel", "operation.prepare", "operation.prepare_sketch",
                 "operation.prepare_sketch_corner", "operation.edit_sketch_corner",
@@ -3063,8 +3360,8 @@ class McpServer:
             "model_hole_write_enabled": hole_write_enabled,
             "model_read_requires": ["AI_OWNED", "ownership_id", "binding_epoch"],
             "artifact_scope": artifact_scope,
-            "default_artifact_scope": "saved_independent_copy",
-            "supported_artifact_scopes": ["saved_independent_copy", "current_work_part"],
+            "default_artifact_scope": "current_work_part",
+            "supported_artifact_scopes": ["current_work_part", "saved_independent_copy"],
             "revision_schema": "m2-semantic-v1",
             "revision_source": "monotonic revision_id with canonical semantic snapshot comparison; not a digest",
             "read_support": {
@@ -3488,7 +3785,7 @@ class McpServer:
             },
             "model_write_enabled": write_enabled,
             "model_save_copy_enabled": status.get("model_save_copy_available") is True and state == "AI_OWNED" and
-                status.get("writes_halted") is False and artifact_scope == "saved_independent_copy" and
+                status.get("writes_halted") is False and artifact_scope in ("current_work_part", "saved_independent_copy") and
                 binding_identity.get("is_read_only") is not True,
             "writes_halted": status.get("writes_halted"),
             "write_halt_reason": status.get("write_halt_reason"),
@@ -3530,7 +3827,7 @@ class McpServer:
                 "operation": "nxopen_saveas_new_prt",
                 "target_requires": "absolute .prt path that does not exist and differs from the takeover source path",
                 "reopen_required": True,
-                "current_work_part": "REJECTED_BEFORE_SAVEAS_OR_REOPEN_TO_PRESERVE_IN_MEMORY_PART_IDENTITY",
+                "current_work_part": "SUPPORTED_WHEN_WRITABLE",
                 "checks": ["expressions", "sketch_geometry", "feature_history", "dimension_associations"],
                 "success_rotates": ["ownership_id", "binding_epoch"],
             },
@@ -3563,9 +3860,6 @@ class McpServer:
             capabilities["model_native_geometry_support"]["prepare_operations"].append("operation.prepare_hole")
         if "unknown_operation_ids" in status:
             capabilities["unknown_operation_ids"] = status["unknown_operation_ids"]
-        if self._unknown_reference_read:
-            capabilities["reference_read_outcome_unknown"] = True
-            capabilities["reference_read_gate_scope"] = "current_server_process_only"
         return capabilities
 
     def _ug11_capabilities(self, status: dict[str, Any], state: str, read_enabled: bool,
@@ -3577,7 +3871,6 @@ class McpServer:
         face_query = takeover and status.get("model_face_query_adapter_available") is True
         datum_plane = takeover and status.get("model_datum_plane_adapter_available") is True
         v3_composition = takeover and status.get("model_v3_composition_adapter_available") is True
-        v3_block_binding = takeover and status.get("model_v3_block_binding_adapter_available") is True
         sketch_corner = takeover and status.get("model_sketch_corner_adapter_available") is True
         sketch_offset = takeover and status.get("model_sketch_offset_adapter_available") is True
         sketch_pattern = takeover and status.get("model_sketch_pattern_adapter_available") is True
@@ -3608,8 +3901,6 @@ class McpServer:
             operations.append("operation.prepare_datum_plane")
         if v3_composition:
             operations.append("operation.prepare_v3_composition")
-        if v3_block_binding:
-            operations.append("operation.prepare_block_binding")
         if sketch_corner:
             operations.extend(("operation.prepare_sketch_corner", "operation.edit_sketch_corner"))
         if sketch_offset:
@@ -3646,7 +3937,7 @@ class McpServer:
             operations.append("operation.prepare_sweep")
         if parameter_edits:
             operations.append("operation.prepare")
-        if (datum_plane or v3_composition or v3_block_binding or sketch_corner or sketch_offset or sketch_pattern
+        if (datum_plane or v3_composition or sketch_corner or sketch_offset or sketch_pattern
                 or sketch_projection
                 or (sketch_reference_conversion and sketch_reference_conversion_edit_allowed)
                 or feature_plans or revolve or boolean or chamfer or edge_blend or feature_mirror or feature_pattern or hole or helical or spatial_curve or sweep or parameter_edits):
@@ -3663,9 +3954,6 @@ class McpServer:
         datum_plane_write_enabled = datum_plane and write_enabled
         v3_composition_write_enabled = (
             v3_composition and write_enabled and status.get("model_v3_composition_write_enabled") is True
-        )
-        v3_block_binding_write_enabled = (
-            v3_block_binding and write_enabled and status.get("model_v3_block_binding_write_enabled") is True
         )
         sketch_corner_write_enabled = (
             sketch_corner and write_enabled and status.get("model_sketch_corner_write_enabled") is not False
@@ -3735,8 +4023,6 @@ class McpServer:
             "model_datum_plane_write_enabled": datum_plane_write_enabled,
             "model_v3_composition_adapter_available": v3_composition,
             "model_v3_composition_write_enabled": v3_composition_write_enabled,
-            "model_v3_block_binding_adapter_available": v3_block_binding,
-            "model_v3_block_binding_write_enabled": v3_block_binding_write_enabled,
             "model_sketch_corner_adapter_available": sketch_corner,
             "model_sketch_corner_write_enabled": sketch_corner_write_enabled,
             "model_sketch_offset_adapter_available": sketch_offset,
@@ -3772,8 +4058,11 @@ class McpServer:
             "model_parameter_edit_adapter_available": parameter_edits,
             "model_save_copy_enabled": (save_copy and state == "AI_OWNED" and status.get("writes_halted") is False
                                         and not bool(self._unknown_operation_ids)
-                                        and identity.get("artifact_scope") == "saved_independent_copy"
+                                        and identity.get("artifact_scope") in ("current_work_part", "saved_independent_copy")
                                         and identity.get("is_read_only") is not True),
+            "artifact_scope": identity.get("artifact_scope"),
+            "default_artifact_scope": "current_work_part",
+            "supported_artifact_scopes": ["current_work_part", "saved_independent_copy"],
             "active_operations": status.get("active_operations", 0),
             "writes_halted": status.get("writes_halted"),
             "write_halt_reason": status.get("write_halt_reason"),
@@ -3817,10 +4106,11 @@ class McpServer:
             capabilities["model_v3_composition_write_support"] = {
                 "operation": "operation.prepare_v3_composition",
                 "step_kinds": ["expression", "extrude", "revolve", "prism", "boolean"],
-                "artifact_scope": "saved_independent_copy",
-                "execution": "prepare only; execute the reviewed returned plan with nx_execute_plan and verify with nx_verify_part",
+                "artifact_scope": "current_work_part",
+                "supported_artifact_scopes": ["current_work_part", "saved_independent_copy"],
+                "execution": "prepare only; execute the reviewed returned plan with nx_execute_plan (or pass execute=true) and verify with nx_verify_part",
             }
-        if feature_plans or revolve or boolean or chamfer or edge_blend or feature_mirror or feature_pattern or hole or helical or spatial_curve or sweep or v3_composition or v3_block_binding:
+        if feature_plans or revolve or boolean or chamfer or edge_blend or feature_mirror or feature_pattern or hole or helical or spatial_curve or sweep or v3_composition:
             prepare_ops: list[str] = []
             if feature_plans:
                 if datum_plane:
@@ -3848,8 +4138,6 @@ class McpServer:
                 prepare_ops.append("operation.prepare_sweep")
             if v3_composition:
                 prepare_ops.append("operation.prepare_v3_composition")
-            if v3_block_binding:
-                prepare_ops.append("operation.prepare_block_binding")
             if feature_plans:
                 if sketch_corner:
                     prepare_ops.append("operation.prepare_sketch_corner")
@@ -4244,9 +4532,6 @@ class McpServer:
             }
         if "unknown_operation_ids" in status:
             capabilities["unknown_operation_ids"] = status["unknown_operation_ids"]
-        if self._unknown_reference_read:
-            capabilities["reference_read_outcome_unknown"] = True
-            capabilities["reference_read_gate_scope"] = "current_server_process_only"
         return capabilities
 
     @staticmethod
@@ -4271,7 +4556,7 @@ class McpServer:
     def _with_local_write_halt(self, status: dict[str, Any]) -> dict[str, Any]:
         if isinstance(status.get("write_halt_diagnostics"), dict):
             status = {**status, "write_halt_diagnostics": sanitize_operation_failure(status["write_halt_diagnostics"])}
-        if not self._unknown_operation_ids and not self._unknown_reference_read:
+        if not self._unknown_operation_ids:
             return status
         result = dict(status)
         result["model_write_enabled"] = False
@@ -4292,11 +4577,8 @@ class McpServer:
         result["model_chamfer_write_enabled"] = False
         result["model_edge_blend_write_enabled"] = False
         result["model_v3_composition_write_enabled"] = False
-        result["model_v3_block_binding_write_enabled"] = False
         result["writes_halted"] = True
-        if self._unknown_reference_read:
-            result["write_halt_reason"] = "REFERENCE_READ_OUTCOME_UNKNOWN"
-        elif not (isinstance(result.get("write_halt_reason"), str) and result["write_halt_reason"].strip()):
+        if not (isinstance(result.get("write_halt_reason"), str) and result["write_halt_reason"].strip()):
             result["write_halt_reason"] = "CLIENT_OUTCOME_UNKNOWN"
         if self._unknown_operation_ids:
             bridge_unknown = result.get("unknown_operation_ids")
@@ -4304,11 +4586,6 @@ class McpServer:
             if isinstance(bridge_unknown, list):
                 combined_unknown.update(op_id for op_id in bridge_unknown if isinstance(op_id, str) and op_id)
             result["unknown_operation_ids"] = sorted(combined_unknown)
-        if self._unknown_reference_read:
-            result["model_read_enabled"] = False
-            result["model_read_available"] = False
-            result["reference_read_outcome_unknown"] = True
-            result["reference_read_gate_scope"] = "current_server_process_only"
         return result
 
     @staticmethod

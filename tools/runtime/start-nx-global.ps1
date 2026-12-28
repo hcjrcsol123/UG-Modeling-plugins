@@ -31,6 +31,39 @@ function Get-RunningNx {
     return @(Get-Process -Name 'ugraf' -ErrorAction SilentlyContinue)
 }
 
+function ConvertTo-PositivePid($Value) {
+    if ($null -eq $Value -or $Value -is [bool]) { return 0 }
+    if ($Value -is [int] -or $Value -is [long]) {
+        if ($Value -gt 0 -and $Value -le [int]::MaxValue) { return [int]$Value }
+        return 0
+    }
+    $parsed = 0
+    if ($Value -is [string] -and $Value -match '^\d+$' -and [int]::TryParse($Value, [ref]$parsed) -and $parsed -gt 0) {
+        return $parsed
+    }
+    return 0
+}
+
+function Test-ActiveJournalPid([int] $ProcessId) {
+    if ($ProcessId -le 0 -or $ProcessId -eq $PID) { return $false }
+    try {
+        $proc = Get-Process -Id $ProcessId -ErrorAction Stop
+    }
+    catch {
+        return $false
+    }
+    try {
+        if ($proc.HasExited) { return $false }
+    }
+    catch {
+        # Fall through to ProcessName check if HasExited is inaccessible.
+    }
+    $name = [string]$proc.ProcessName
+    if ([string]::IsNullOrWhiteSpace($name) -or $name -ieq 'ugraf') { return $false }
+    $allowed = @('run_journal', 'python', 'pythonw', 'pwsh', 'powershell', 'cmd')
+    return ($allowed -contains $name.ToLowerInvariant())
+}
+
 function Get-NxStartOptions($Launch, [string]$Executable) {
     $options = @{ FilePath=$Executable; WorkingDirectory=[IO.Path]::GetDirectoryName($Executable) }
     if ($null -ne $Launch -and $Launch.shortcut_path) {
@@ -174,10 +207,34 @@ try {
             message='A Journal or launcher holds the shared coordination gate; no NX process was changed.'}
         exit 0
     }
-    if (Test-Path -LiteralPath (Join-Path $coordinationRoot 'active.json')) {
-        Write-LaunchResult @{state='NEEDS_MANUAL_ACTION'; ready=$false; code='JOURNAL_OUTCOME_UNRESOLVED';
-            message='A persistent Journal activity marker exists. Inspect the operation before any manual recovery; it is never cleared automatically.'}
-        exit 0
+    $activeMarkerPath = Join-Path $coordinationRoot 'active.json'
+    if (Test-Path -LiteralPath $activeMarkerPath) {
+        $journalRunning = $false
+        try {
+            $markerText = Get-Content -LiteralPath $activeMarkerPath -Raw -Encoding UTF8 -ErrorAction Stop
+            $marker = $markerText | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $marker) {
+                $childPid = ConvertTo-PositivePid $marker.child_pid
+                $supervisorPid = ConvertTo-PositivePid $marker.supervisor_pid
+                if ($childPid -eq 0 -and $marker.PSObject.Properties['runner_pid']) {
+                    $childPid = ConvertTo-PositivePid $marker.runner_pid
+                }
+                if ($childPid -gt 0) {
+                    $journalRunning = Test-ActiveJournalPid $childPid
+                } elseif ($supervisorPid -gt 0) {
+                    $journalRunning = Test-ActiveJournalPid $supervisorPid
+                }
+            }
+        }
+        catch {
+            $journalRunning = $false
+        }
+        if ($journalRunning) {
+            Write-LaunchResult @{state='NEEDS_MANUAL_ACTION'; ready=$false; code='JOURNAL_OUTCOME_UNRESOLVED';
+                message='An active Journal process holds the coordination marker. Wait for it to finish or run nx_terminate_journal before retrying.'}
+            exit 0
+        }
+        Remove-Item -LiteralPath $activeMarkerPath -Force -ErrorAction SilentlyContinue
     }
 
     $running = @(Get-RunningNx)
