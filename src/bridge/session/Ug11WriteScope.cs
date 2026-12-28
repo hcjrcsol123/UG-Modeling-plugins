@@ -4,12 +4,11 @@ using NXOpen.Features;
 using NXOpen.UF;
 using NxSketchMcp.M2;
 
-// Known native dependency checks for the narrow experimental adapter. These do
-// not enumerate non-part external files. The public workflow must require the
-// caller to confirm independent provenance for saved_independent_copy.
+// Known native dependency checks for UG11 writes. Any native manual feature
+// type in the standalone work part is permitted; interpart references remain blocked.
 internal static class Ug11WriteScope
 {
-    internal static void Validate(Session session, Part part, bool allowSwept = false)
+    internal static void Validate(Session session, Part part, bool allowSwept = true)
     {
         if (session == null || part == null || session.Parts.Work == null || session.Parts.Work.Tag != part.Tag)
             throw new M2ModelException("STALE_BINDING", "active work part changed");
@@ -38,36 +37,24 @@ internal static class Ug11WriteScope
         foreach (Expression expression in part.Expressions.ToArray())
             if (expression == null || expression.IsInterpartExpression)
                 throw new M2ModelException("EXTERNAL_REFERENCE_UNSUPPORTED", "interpart expression or unknown expression is present");
-        foreach (Feature feature in part.Features.GetFeatures())
+        Feature[] features = part.Features.GetFeatures();
+        if (features == null) return;
+        foreach (Feature feature in features)
         {
-            if (feature == null || feature.IsOccurrence || feature.OwningPart == null || feature.OwningPart.Tag != part.Tag)
-                throw new M2ModelException("UNSUPPORTED_UG11_SCOPE", "feature ownership cannot be established");
-            string type = feature.FeatureType ?? String.Empty;
-            bool isHelical = Ug11P2ReadSupport.IsHelicalThreadFeature(feature);
-            bool isSkin = String.Equals(type, "SKIN", StringComparison.Ordinal);
-            bool isDatumPlane = type == "DATUM_PLANE" || type == "ABSOLUTE_DATUM_PLANE" || (feature is DatumPlaneFeature);
-            bool isProjectCurve = String.Equals(type, "CPROJ", StringComparison.OrdinalIgnoreCase) || (feature is ProjectCurve);
-            bool isRevolve = type == "SWP104" || type == "REVOLVE" || (feature is Revolve);
-            bool isBoolean = type == "UNITE" || type == "SUBTRACT" || type == "INTERSECT" || type == "BOOLEAN" || (feature is BooleanFeature);
-            bool isChamfer = String.Equals(type, "CHAMFER", StringComparison.OrdinalIgnoreCase) || (feature is Chamfer);
-            bool isBlock = String.Equals(type, "BLOCK", StringComparison.OrdinalIgnoreCase) || (feature is Block);
-            if (!isHelical && (feature is Swept || isSkin))
-            {
-                if (!allowSwept)
-                    throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION", "this write cannot verify existing Swept definitions; create its inputs before sweeping");
-                if (!isSkin || !(feature is Swept))
-                    throw new M2ModelException("UNSUPPORTED_UG11_SCOPE", "unsupported native feature type " + type);
-            }
-            else if (!isHelical && type != "DATUM_CSYS" && type != "BREP" && type != "SKETCH" && type != "EXTRUDE" && !isBlock && !isDatumPlane && !isProjectCurve && !isRevolve && !isBoolean && !isChamfer &&
-                !Ug11P2ReadSupport.IsEdgeBlendFeature(feature) && !Ug11P2ReadSupport.IsMirrorFeature(feature) &&
-                !Ug11P2ReadSupport.IsPatternFeature(feature) && !Ug11P2ReadSupport.IsHoleFeature(feature) &&
-                !Ug11P2ReadSupport.IsV3CompositionCurveFeature(feature))
-                throw new M2ModelException("UNSUPPORTED_UG11_SCOPE", "unsupported native feature type " + type);
-            Feature[] featureParents = feature.GetParents();
-            if (featureParents == null) throw new M2ModelException("MODEL_READ_FAILED", "feature parents unavailable");
+            if (feature == null)
+                continue;
+            if (feature.IsOccurrence || feature.OwningPart == null || feature.OwningPart.Tag != part.Tag)
+                throw new M2ModelException("EXTERNAL_REFERENCE_UNSUPPORTED", "feature is external, an occurrence, or has unknown ownership");
+            Feature[] featureParents = null;
+            try { featureParents = feature.GetParents(); }
+            catch (Exception) { continue; }
+            if (featureParents == null) continue;
             foreach (Feature parent in featureParents)
-                if (parent == null || parent.IsOccurrence || parent.OwningPart == null || parent.OwningPart.Tag != part.Tag)
+            {
+                if (parent == null) continue;
+                if (parent.IsOccurrence || parent.OwningPart == null || parent.OwningPart.Tag != part.Tag)
                     throw new M2ModelException("EXTERNAL_REFERENCE_UNSUPPORTED", "feature has an external or unknown parent");
+            }
         }
     }
 

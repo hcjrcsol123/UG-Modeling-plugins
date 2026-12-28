@@ -129,6 +129,7 @@ _NATIVE_GEOMETRY_SCHEMA = {
                 "type": {"const": "line"},
                 "start_mm": dict(_POINT_2_SCHEMA),
                 "end_mm": dict(_POINT_2_SCHEMA),
+                "is_reference": {"type": "boolean", "default": False},
             },
             "required": ["id", "type", "start_mm", "end_mm"],
             "additionalProperties": False,
@@ -141,6 +142,7 @@ _NATIVE_GEOMETRY_SCHEMA = {
                 "corner_mm": dict(_POINT_2_SCHEMA),
                 "width_mm": {"type": "number", "exclusiveMinimum": 0},
                 "height_mm": {"type": "number", "exclusiveMinimum": 0},
+                "is_reference": {"type": "boolean", "default": False},
             },
             "required": ["id", "type", "corner_mm", "width_mm", "height_mm"],
             "additionalProperties": False,
@@ -152,6 +154,7 @@ _NATIVE_GEOMETRY_SCHEMA = {
                 "type": {"const": "circle"},
                 "center_mm": dict(_POINT_2_SCHEMA),
                 "diameter_mm": {"type": "number", "exclusiveMinimum": 0},
+                "is_reference": {"type": "boolean", "default": False},
             },
             "required": ["id", "type", "center_mm", "diameter_mm"],
             "additionalProperties": False,
@@ -165,6 +168,7 @@ _NATIVE_GEOMETRY_SCHEMA = {
                 "radius_mm": {"type": "number", "exclusiveMinimum": 0},
                 "start_angle_deg": {"type": "number", "minimum": 0, "exclusiveMaximum": 360},
                 "sweep_deg": {"type": "number", "exclusiveMinimum": -360, "exclusiveMaximum": 360, "not": {"const": 0}},
+                "is_reference": {"type": "boolean", "default": False},
             },
             "required": ["id", "type", "center_mm", "radius_mm", "start_angle_deg", "sweep_deg"],
             "additionalProperties": False,
@@ -178,6 +182,7 @@ _NATIVE_GEOMETRY_SCHEMA = {
                 "major_radius_mm": {"type": "number", "exclusiveMinimum": 0},
                 "minor_radius_mm": {"type": "number", "exclusiveMinimum": 0},
                 "rotation_deg": {"type": "number", "minimum": 0, "exclusiveMaximum": 360},
+                "is_reference": {"type": "boolean", "default": False},
             },
             "required": ["id", "type", "center_mm", "major_radius_mm", "minor_radius_mm", "rotation_deg"],
             "additionalProperties": False,
@@ -193,6 +198,7 @@ _NATIVE_GEOMETRY_SCHEMA = {
                 "rotation_deg": {"type": "number", "minimum": 0, "exclusiveMaximum": 360},
                 "start_angle_deg": {"type": "number", "minimum": 0, "exclusiveMaximum": 360},
                 "sweep_deg": {"type": "number", "exclusiveMinimum": -360, "exclusiveMaximum": 360, "not": {"const": 0}},
+                "is_reference": {"type": "boolean", "default": False},
             },
             "required": ["id", "type", "center_mm", "major_radius_mm", "minor_radius_mm", "rotation_deg", "start_angle_deg", "sweep_deg"],
             "additionalProperties": False,
@@ -203,10 +209,11 @@ _NATIVE_GEOMETRY_SCHEMA = {
                 "id": {"type": "string", "minLength": 1, "maxLength": 128},
                 "type": {"const": "spline"},
                 "interpolation_points_mm": {
-                    "type": "array", "items": dict(_POINT_2_SCHEMA), "minItems": 4, "maxItems": 32,
+                    "type": "array", "items": dict(_POINT_2_SCHEMA), "minItems": 4, "maxItems": 256,
                 },
                 "degree": {"const": 3},
                 "endpoint_condition": {"const": "unconstrained"},
+                "is_reference": {"type": "boolean", "default": False},
             },
             "required": ["id", "type", "interpolation_points_mm", "degree", "endpoint_condition"],
             "additionalProperties": False,
@@ -784,14 +791,17 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_query_faces",
         "title": "Query NX faces",
         "description": (
-            "Searches faces in the owned NX part using a natural-language selector, or pass the exact "
-            "selector 'all_planar' to enumerate planar face candidates. Enumeration returns candidate "
-            "records including face_journal_id and the current-session face_tag for explicit support-face "
-            "selection in nx_prepare_sketch. When a JournalIdentifier repeats, pass both as support_face_id "
-            "and support_face_tag in the same session and revision; face_tag is not persistent across reopen. "
-            "Other selectors are passed to the model query unchanged; ambiguous and unsupported selectors "
-            "are reported by the backend for clarification. Optional body_id scopes the search to one "
-            "solid body. This is a read-only model query."
+            "Searches faces in the owned NX part across solid and sheet bodies using a natural-language "
+            "directional planar selector, or pass an exact enumeration selector: 'all_planar', "
+            "'all_cylindrical', 'all_conical', or 'all_faces'. Enumeration returns candidate records "
+            "including surface_type, origin_mm, normal_world, axis_world, radius_mm, half_angle_rad, "
+            "half_angle_deg, bbox_mm, face_id (and face_journal_id), current-session face_tag, body_id, "
+            "and body_type ('solid' or 'sheet') for explicit support-face selection in nx_prepare_sketch "
+            "and nx_prepare_datum_plane. When a JournalIdentifier repeats, pass both as support_face_id "
+            "and support_face_tag in the same session and revision; face_tag is not persistent across "
+            "reopen. Other selectors are passed to the model query unchanged; ambiguous and unsupported "
+            "selectors are reported by the backend for clarification. Optional body_id scopes the search "
+            "to one solid or sheet body. This is a read-only model query."
         ),
         "inputSchema": {
             "type": "object",
@@ -799,8 +809,17 @@ TOOLS: list[dict[str, Any]] = [
                 "ownership_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "binding_epoch": dict(_POSITIVE_INTEGER_SCHEMA),
                 "revision_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "selector": dict(_NONEMPTY_STRING_SCHEMA),
-                "body_id": dict(_NONEMPTY_STRING_SCHEMA),
+                "selector": {
+                    **dict(_NONEMPTY_STRING_SCHEMA),
+                    "description": (
+                        "Directional planar selector or exact enumeration selector: "
+                        "'all_planar', 'all_cylindrical', 'all_conical', or 'all_faces'."
+                    ),
+                },
+                "body_id": {
+                    **dict(_NONEMPTY_STRING_SCHEMA),
+                    "description": "Optional solid or sheet body JournalIdentifier to scope the face query.",
+                },
             },
             "required": ["ownership_id", "binding_epoch", "revision_id", "selector"],
             "additionalProperties": False,
@@ -873,18 +892,23 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Prepares a reusable datum plane from the legacy world-coordinate origin_mm, normal, and "
             "x_axis frame or as an associative signed offset from exactly one support_datum_plane_id "
-            "or planar support_face_id. support_face_tag may be paired with support_face_id to disambiguate "
-            "a repeated face JournalIdentifier in the current NX session; it is session-scoped and must not "
-            "be reused after reopening the part. Offset distance_mm is signed millimeters along the reference's "
-            "native normal; zero and negative distances are allowed. It can also create an associative angle "
-            "plane from exactly one support datum plane or planar face, using axis_line_id to identify a native "
-            "NX Line and angle_deg as a signed angle in degrees. The axis line must lie in the reference plane; "
-            "positive angles follow the right-hand rule around Line.StartPoint to Line.EndPoint. Angle values "
-            "from -180 through 180 degrees, including zero, are accepted. It can also create an associative "
-            "plane from exactly two current-part native "
-            "NX Lines selected by line1_id and line2_id. Nonparallel lines must intersect as infinite lines; "
-            "parallel lines are accepted only when distinct and coplanar. Repeated, coincident, degenerate, "
-            "skew, or non-Line objects are rejected. Fixed, offset, angle, and two-line inputs cannot be mixed. "
+            "(standalone DatumPlane or DATUM_CSYS internal plane via plane JID, '<csys_id>:<plane_id>', "
+            "or '<csys_id>:<XY|YZ|XZ>') or planar support_face_id (on a solid or sheet body). "
+            "support_face_tag may be paired with support_face_id to disambiguate a repeated face "
+            "JournalIdentifier in the current NX session; it is session-scoped and must not be reused "
+            "after reopening the part. Offset distance_mm is signed millimeters along the reference's "
+            "native normal; zero and negative distances are allowed. It can also create an associative "
+            "angle plane from exactly one support datum plane (including DATUM_CSYS internal planes) or "
+            "solid/sheet planar face, using axis_line_id to identify a native NX Line or a solid/sheet "
+            "linear Edge (edge JID or 'tag:<edge_tag>') and angle_deg as a signed angle in degrees. The "
+            "axis line or linear edge must lie in the reference plane; positive angles follow the "
+            "right-hand rule around Line.StartPoint to Line.EndPoint (or Edge.GetVertices first to "
+            "second vertex). Angle values from -180 through 180 degrees, including zero, are accepted. "
+            "It can also create an associative plane from exactly two current-part native NX Lines or "
+            "solid/sheet linear Edges selected by line1_id and line2_id (JID or 'tag:<edge_tag>'). "
+            "Nonparallel lines/edges must intersect as infinite lines; parallel ones are accepted only "
+            "when distinct and coplanar. Repeated, coincident, degenerate, skew, or non-linear objects "
+            "are rejected. Fixed, offset, angle, and two-line inputs cannot be mixed. "
             "This returns a plan; it does not execute the plan or change the model. Use "
             "nx_execute_plan only after reviewing the returned plan."
         ),
@@ -898,14 +922,32 @@ TOOLS: list[dict[str, Any]] = [
                 "origin_mm": dict(_ORIGIN_3_SCHEMA),
                 "normal": dict(_VECTOR_3_SCHEMA),
                 "x_axis": dict(_VECTOR_3_SCHEMA),
-                "support_datum_plane_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "support_face_id": dict(_NONEMPTY_STRING_SCHEMA),
+                "support_datum_plane_id": {
+                    **dict(_NONEMPTY_STRING_SCHEMA),
+                    "description": (
+                        "DatumPlane JournalIdentifier or DATUM_CSYS internal plane identifier "
+                        "(plane JID, '<csys_id>:<plane_id>', or '<csys_id>:<XY|YZ|XZ>')."
+                    ),
+                },
+                "support_face_id": {
+                    **dict(_NONEMPTY_STRING_SCHEMA),
+                    "description": "Planar face JournalIdentifier on a solid or sheet body.",
+                },
                 "support_face_tag": dict(_NONEMPTY_STRING_SCHEMA),
                 "distance_mm": dict(_NUMBER_SCHEMA),
-                "axis_line_id": dict(_NONEMPTY_STRING_SCHEMA),
+                "axis_line_id": {
+                    **dict(_NONEMPTY_STRING_SCHEMA),
+                    "description": "Native NX Line JID or solid/sheet linear Edge identifier (edge JID or 'tag:<edge_tag>').",
+                },
                 "angle_deg": dict(_NUMBER_SCHEMA),
-                "line1_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "line2_id": dict(_NONEMPTY_STRING_SCHEMA),
+                "line1_id": {
+                    **dict(_NONEMPTY_STRING_SCHEMA),
+                    "description": "First native NX Line JID or solid/sheet linear Edge identifier (edge JID or 'tag:<edge_tag>').",
+                },
+                "line2_id": {
+                    **dict(_NONEMPTY_STRING_SCHEMA),
+                    "description": "Second native NX Line JID or solid/sheet linear Edge identifier (edge JID or 'tag:<edge_tag>').",
+                },
                 "feature_name": dict(_FEATURE_NAME_SCHEMA),
             },
             "required": ["operation_id", "ownership_id", "binding_epoch", "revision_id"],
@@ -1005,25 +1047,32 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Prepares a sketch in a free frame, on an explicitly identified support face, or on an "
             "identified datum plane using local millimeter coordinates. A free frame uses origin_mm, "
-            "normal, and x_axis. Explicit face support uses support_face_id, origin_mm, and x_axis, with "
-            "optional support_face_tag to disambiguate a repeated face JournalIdentifier in the current "
-            "NX session; the tag is session-scoped and must not be reused after reopening the part. "
-            "its normal comes from the face and may be scoped by support_body_id. Datum support uses "
-            "support_datum_plane_id and x_axis; its normal comes from the datum, and optional origin_mm "
-            "defaults to the datum origin. Legacy XY/XZ/YZ plus origin_mm and selector-based "
-            "support_face_selector modes remain available, including face_origin_offset_mm. "
-            "geometries may be omitted or empty to prepare an empty sketch; otherwise supports line segments, "
-            "rectangles, circles, circular arcs, ellipses, elliptical arcs, and cubic interpolating splines. "
-            "Arc angles use the sketch-local +X axis and signed counterclockwise sweep; ellipse angles use the "
-            "ellipse parameter angle. Spline input contains 4 through 32 interpolation points, uses a nonperiodic "
-            "degree-3 chord-length fit, and uses endpoint_condition='unconstrained' with no endpoint tangent or curvature condition. Multiple closed "
-            "contours can select constraint_mode='geometry_only' to create native geometry without Sketch constraints; "
-            "the default 'legacy_driving' mode creates Driving dimensions for lines, rectangles, and circles using native NX "
-            "numeric-constant system expressions (p#=<num>, without renaming to custom expression names or formula links) "
-            "so dimensions stay directly double-click editable in NX; named or formula expressions are opt-in only when "
-            "parametric linkage is explicitly requested. "
-            "NX solver errors and OverConstrained sketches are always rejected. Multiple closed contours, holes, and "
-            "open sketch geometry are checked against NX geometry and section behavior after "
+            "normal, and x_axis. Explicit face support (face_frame) uses support_face_id, origin_mm, and "
+            "x_axis, with optional support_face_tag to disambiguate a repeated face JournalIdentifier in "
+            "the current NX session; the tag is session-scoped and must not be reused after reopening the "
+            "part. Its normal comes from the face, may be scoped by support_body_id, and origin_mm is "
+            "automatically projected onto the face plane (origins outside the face boundary or at a hole "
+            "center are allowed). Datum support uses support_datum_plane_id and x_axis; its normal comes "
+            "from the datum, and optional origin_mm defaults to the datum origin. Legacy XY/XZ/YZ plus "
+            "origin_mm and selector-based support_face_selector modes remain available, including "
+            "face_origin_offset_mm; selector_face supports general non-box planar faces with zero edge "
+            "margin. geometries may be omitted or empty to prepare an empty sketch; up to 256 geometry "
+            "records are supported, including line segments, rectangles, circles, circular arcs, "
+            "ellipses, elliptical arcs, and cubic interpolating splines. Every geometry record accepts "
+            "optional is_reference (boolean, default false) to create construction/reference geometry; "
+            "intersecting reference lines (is_reference=true) are allowed and excluded from active "
+            "profile checks. Arc angles use the sketch-local +X axis and signed counterclockwise sweep; "
+            "ellipse angles use the ellipse parameter angle. Spline input contains 4 through 256 "
+            "interpolation points, uses a nonperiodic degree-3 chord-length fit, and uses "
+            "endpoint_condition='unconstrained' with no endpoint tangent or curvature condition. Multiple "
+            "closed contours can select constraint_mode='geometry_only' to create native geometry without "
+            "Sketch constraints; the default 'legacy_driving' mode creates Driving dimensions for lines, "
+            "rectangles, and circles using native NX numeric-constant system expressions (p#=<num>, "
+            "without renaming to custom expression names or formula links) so dimensions stay directly "
+            "double-click editable in NX; named or formula expressions are opt-in only when parametric "
+            "linkage is explicitly requested. "
+            "NX solver errors and OverConstrained sketches are always rejected. Multiple closed contours, "
+            "holes, and open sketch geometry are checked against NX geometry and section behavior after "
             "execution; adding curves alone does not claim a valid region. This does not execute the plan."
         ),
         "inputSchema": {
@@ -1048,7 +1097,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "array",
                     "items": _NATIVE_GEOMETRY_SCHEMA,
                     "minItems": 0,
-                    "maxItems": 32,
+                    "maxItems": 256,
                 },
                 "feature_name": dict(_FEATURE_NAME_SCHEMA),
             },
@@ -3614,7 +3663,7 @@ class McpServer:
                         "offset": {
                             "required": ["distance_mm", "support_datum_plane_id OR support_face_id"],
                             "distance": "signed millimeters along the native reference normal; finite values including zero are accepted",
-                            "reference_normal": "read from the native DatumPlane or planar Face",
+                            "reference_normal": "read from the native DatumPlane (including DATUM_CSYS internal planes via plane JID, '<csys_id>:<plane_id>', or '<csys_id>:<XY|YZ|XZ>') or solid/sheet planar Face",
                             "definition_readback": [
                                 "mode", "distance_mm", "support_kind", "support_datum_plane_id or support_face_id",
                                 "reference_normal", "native_method", "native_parent_ids",
@@ -3622,10 +3671,10 @@ class McpServer:
                         },
                         "angle": {
                             "required": ["angle_deg", "axis_line_id", "support_datum_plane_id OR support_face_id"],
-                            "axis_line_id": "journal ID of a native NX Line; its StartPoint to EndPoint direction defines the positive rotation axis",
-                            "axis_validation": "the nondegenerate Line must lie in the support plane",
-                            "angle": "signed degrees in the closed interval [-180, 180]; positive follows the right-hand rule around the axis Line",
-                            "reference_geometry": "one native DatumPlane or planar Face plus the selected native Line",
+                            "axis_line_id": "journal ID of a native NX Line, or a solid/sheet linear Edge (edge JID or 'tag:<edge_tag>'); Line.StartPoint->EndPoint or Edge first->second vertex defines the positive rotation axis",
+                            "axis_validation": "the nondegenerate Line or linear Edge must lie in the support plane",
+                            "angle": "signed degrees in the closed interval [-180, 180]; positive follows the right-hand rule around the axis Line or linear Edge",
+                            "reference_geometry": "one native DatumPlane (including DATUM_CSYS internal planes) or solid/sheet planar Face plus the selected native Line or linear Edge",
                             "definition_readback": [
                                 "mode", "requested_angle_deg", "angle_deg", "native_expression_angle_deg",
                                 "native_angle_expression", "support_kind", "support_datum_plane_id or support_face_id",
@@ -3635,7 +3684,7 @@ class McpServer:
                         },
                         "two_lines": {
                             "required": ["line1_id", "line2_id"],
-                            "line_ids": "journal IDs of two distinct native NX Lines in the current Work Part; use nx_inspect_sketch geometry IDs",
+                            "line_ids": "identifiers of two distinct native NX Lines or solid/sheet linear Edges (edge JID or 'tag:<edge_tag>') in the current Work Part; use nx_inspect_sketch geometry IDs or part edge IDs/tags",
                             "geometry": "nonparallel infinite lines must intersect; parallel lines must be distinct and coplanar",
                             "units": "endpoints and residuals in millimeters; directions are dimensionless",
                             "tolerances": {
@@ -3666,7 +3715,8 @@ class McpServer:
                         "free": ["origin_mm", "normal", "x_axis"],
                         "support_face": {
                             "required": ["support_face_id", "origin_mm", "x_axis"],
-                            "optional": ["support_body_id"],
+                            "optional": ["support_body_id", "support_face_tag"],
+                            "origin_behavior": "auto-projected onto the selected face plane; allowed outside the face boundary or at a hole center",
                             "normal_source": "selected face",
                         },
                         "support_datum_plane": {
@@ -3678,8 +3728,16 @@ class McpServer:
                         "legacy_principal_plane": ["plane", "origin_mm"],
                         "legacy_selector_face": ["support_face_selector"],
                     },
-                    "planar_face_enumeration": "nx_query_faces selector='all_planar' returns candidate records with face_journal_id",
-                    "empty_sketch": "geometries may be omitted or an empty array; up to 32 supported geometry records are accepted",
+                    "planar_face_enumeration": (
+                        "nx_query_faces supports 'all_planar', 'all_cylindrical', 'all_conical', and 'all_faces' "
+                        "across solid and sheet bodies, returning surface_type, origin_mm, normal_world, axis_world, "
+                        "radius_mm, half_angle_rad, half_angle_deg, bbox_mm, face_id/face_journal_id, face_tag, "
+                        "body_id, and body_type"
+                    ),
+                    "empty_sketch": (
+                        "geometries may be omitted or an empty array; up to 256 supported geometry records are "
+                        "accepted, each with optional is_reference boolean (intersecting reference lines are allowed)"
+                    ),
                     "profile_analysis": {
                         "result_field": "profile_analysis",
                         "statuses": ["EMPTY", "OPEN_GEOMETRY", "VALID_CLOSED_PROFILES", "INVALID_SELF_INTERSECTION", "INVALID_DEGENERATE", "ANALYSIS_UNAVAILABLE"],
@@ -3696,7 +3754,11 @@ class McpServer:
                         "optional_arguments": ["support_body_id", "face_origin_offset_mm"],
                         "selection": "unique planar Face selected by top/bottom, signed X/Y/Z direction, outermost, or an explicit axis coordinate in millimeters",
                         "local_frame": "2D millimeter coordinates on the selected face; optional [u,v] origin offset defaults to [0,0]",
-                        "profile_domain": "line and circular boundaries are read with 0.001 mm chord tolerance and 0.002 mm clearance; supported profiles are circles and complete axis-aligned rectangles",
+                        "profile_domain": (
+                            "general non-box planar faces supported with zero edge margin (0.001 mm boundary chord "
+                            "tolerance, no forced clearance inset); intersecting reference curves (is_reference=true) "
+                            "are allowed and excluded from active profile checks"
+                        ),
                     },
                     "local_coordinates": "2D millimeter coordinates on the selected plane",
                     "origin": "world-coordinate XYZ millimeters",
@@ -3716,8 +3778,9 @@ class McpServer:
                         {"type": "arc", "parameters": ["center_mm", "radius_mm", "start_angle_deg", "sweep_deg"], "sweep": "signed; positive counterclockwise from sketch-local +X; magnitude strictly between 0 and 360 degrees"},
                         {"type": "ellipse", "parameters": ["center_mm", "major_radius_mm", "minor_radius_mm", "rotation_deg"], "rotation": "major-axis direction in degrees in [0,360) relative to sketch-local +X, counterclockwise"},
                         {"type": "elliptical_arc", "parameters": ["center_mm", "major_radius_mm", "minor_radius_mm", "rotation_deg", "start_angle_deg", "sweep_deg"], "angles": "rotation_deg is in [0,360); start and sweep are ellipse parameter angles with signed sweep magnitude strictly between 0 and 360 degrees"},
-                        {"type": "spline", "parameters": ["interpolation_points_mm", "degree", "endpoint_condition"], "interpolation": "4 through 32 points, nonperiodic cubic, normalized chord-length parameters; endpoint_condition='unconstrained' leaves endpoint slope and curvature unset"},
+                        {"type": "spline", "parameters": ["interpolation_points_mm", "degree", "endpoint_condition"], "interpolation": "4 through 256 points, nonperiodic cubic, normalized chord-length parameters; endpoint_condition='unconstrained' leaves endpoint slope and curvature unset"},
                     ],
+                    "reference_geometry": "optional is_reference boolean (default false) on every geometry record; intersecting reference lines are allowed",
                     "driving_constraint_units": "mm",
                 },
                 "extrude": {
@@ -3813,8 +3876,10 @@ class McpServer:
                     "model_datum_plane_adapter_available", "ownership_state=AI_OWNED", "writes_halted=false",
                 ],
                 "request_fields": [
-                    "origin_mm, normal, x_axis", "support_datum_plane_id or support_face_id, distance_mm",
-                    "support_datum_plane_id or support_face_id, axis_line_id, angle_deg", "line1_id, line2_id",
+                    "origin_mm, normal, x_axis",
+                    "support_datum_plane_id (DatumPlane or DATUM_CSYS internal plane JID / '<csys_id>:<plane_id>' / '<csys_id>:<XY|YZ|XZ>') or support_face_id (solid/sheet planar Face), distance_mm",
+                    "support_datum_plane_id or support_face_id, axis_line_id (native Line or solid/sheet linear Edge JID / 'tag:<edge_tag>'), angle_deg",
+                    "line1_id, line2_id (native Lines or solid/sheet linear Edges via JID or 'tag:<edge_tag>')",
                 ],
                 "execution": "prepare only; execute the reviewed returned plan with nx_execute_plan",
             },
@@ -4087,10 +4152,19 @@ class McpServer:
         if face_query:
             capabilities["model_face_query_support"] = {
                 "operation": "model.query_faces",
-                "model_scope": "native standalone millimeter work part with solid bodies",
-                "surface_type": "planar",
-                "selectors": "established directional selectors and all_planar; all_planar includes inclined planar faces",
-                "body_id": "optional solid body scope",
+                "model_scope": "native standalone millimeter work part across solid and sheet bodies",
+                "surface_type": "planar, cylindrical, conical, all",
+                "surface_types": ["planar", "cylindrical", "conical", "all"],
+                "selectors": (
+                    "directional planar selectors plus 'all_planar', 'all_cylindrical', 'all_conical', "
+                    "and 'all_faces' across solid and sheet bodies"
+                ),
+                "returned_fields": [
+                    "surface_type", "origin_mm", "normal_world", "axis_world",
+                    "radius_mm", "half_angle_rad", "half_angle_deg", "bbox_mm",
+                    "face_id", "face_journal_id", "face_tag", "body_id", "body_type",
+                ],
+                "body_id": "optional solid or sheet body scope",
                 "read_enabled": read_enabled,
             }
         if datum_plane:
@@ -4100,6 +4174,11 @@ class McpServer:
                     "model_datum_plane_adapter_available", "ownership_state=AI_OWNED", "writes_halted=false",
                 ],
                 "modes": ["fixed", "offset", "angle", "two_lines"],
+                "supported_references": [
+                    "DatumPlane and DATUM_CSYS internal planes (plane JID, '<csys_id>:<plane_id>', '<csys_id>:<XY|YZ|XZ>')",
+                    "solid and sheet body planar Faces",
+                    "native NX Lines and solid/sheet linear Edges (edge JID or 'tag:<edge_tag>')",
+                ],
                 "execution": "prepare only; execute the reviewed returned plan with nx_execute_plan and verify with nx_verify_part",
             }
         if v3_composition:
@@ -4158,6 +4237,11 @@ class McpServer:
                     "placement_modes": ["principal", "free_frame", "face_frame", "selector_face", "datum_frame"],
                     "primitives": ["line", "rectangle", "circle", "arc", "ellipse", "elliptical_arc", "spline"],
                     "empty_sketch": True,
+                    "max_geometries": 256,
+                    "spline_max_points": 256,
+                    "reference_geometry": "optional is_reference boolean on each geometry item; intersecting reference lines are allowed",
+                    "face_frame_origin": "auto-projected onto the selected face plane; allowed outside face boundary or at hole center",
+                    "selector_face": "general non-box planar faces supported with zero edge margin",
                     "constraint_modes": ["legacy_driving", "geometry_only"],
                 }
                 native_support["extrude"] = {
@@ -4666,7 +4750,7 @@ class McpServer:
             request["line1_id"] = cls._validated_nonempty_string(arguments["line1_id"], "line1_id")
             request["line2_id"] = cls._validated_nonempty_string(arguments["line2_id"], "line2_id")
             if request["line1_id"] == request["line2_id"]:
-                raise _InvalidToolArguments("line1_id and line2_id must identify distinct native Lines")
+                raise _InvalidToolArguments("line1_id and line2_id must identify distinct native Lines or linear Edges")
         else:
             reference_key = "support_datum_plane_id" if mode == "angle_datum" else "support_face_id"
             request[reference_key] = cls._validated_nonempty_string(arguments[reference_key], reference_key)
@@ -4753,8 +4837,8 @@ class McpServer:
                 origin = cls._validated_number_array(arguments["origin_mm"], 3, "origin_mm")
 
         geometries = arguments.get("geometries", [])
-        if not isinstance(geometries, list) or len(geometries) > 32:
-            raise _InvalidToolArguments("geometries must contain between 0 and 32 geometry records")
+        if not isinstance(geometries, list) or len(geometries) > 256:
+            raise _InvalidToolArguments("geometries must contain between 0 and 256 geometry records")
 
         normalized_geometries: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
@@ -4767,52 +4851,60 @@ class McpServer:
                 raise _InvalidToolArguments("geometry ids must be unique within the sketch request")
             seen_ids.add(geometry_id)
 
+            is_reference: bool | None = None
+            if "is_reference" in geometry:
+                raw_is_reference = geometry["is_reference"]
+                if not isinstance(raw_is_reference, bool):
+                    raise _InvalidToolArguments("is_reference must be a boolean")
+                is_reference = raw_is_reference
+            geometry_keys = set(geometry) - {"is_reference"}
+
             if geometry_type == "line":
-                if set(geometry) != {"id", "type", "start_mm", "end_mm"}:
-                    raise _InvalidToolArguments("line geometry requires exactly id, type, start_mm, and end_mm")
+                if geometry_keys != {"id", "type", "start_mm", "end_mm"}:
+                    raise _InvalidToolArguments("line geometry requires id, type, start_mm, and end_mm (plus optional is_reference)")
                 start = cls._validated_number_array(geometry["start_mm"], 2, "start_mm")
                 end = cls._validated_number_array(geometry["end_mm"], 2, "end_mm")
                 if start == end:
                     raise _InvalidToolArguments("line start_mm and end_mm must differ")
-                normalized_geometries.append({"id": geometry_id, "type": "line", "start_mm": start, "end_mm": end})
+                normalized: dict[str, Any] = {"id": geometry_id, "type": "line", "start_mm": start, "end_mm": end}
             elif geometry_type == "rectangle":
-                if set(geometry) != {"id", "type", "corner_mm", "width_mm", "height_mm"}:
-                    raise _InvalidToolArguments("rectangle geometry requires exactly id, type, corner_mm, width_mm, and height_mm")
-                normalized_geometries.append({
+                if geometry_keys != {"id", "type", "corner_mm", "width_mm", "height_mm"}:
+                    raise _InvalidToolArguments("rectangle geometry requires id, type, corner_mm, width_mm, and height_mm (plus optional is_reference)")
+                normalized = {
                     "id": geometry_id,
                     "type": "rectangle",
                     "corner_mm": cls._validated_number_array(geometry["corner_mm"], 2, "corner_mm"),
                     "width_mm": cls._validated_positive_number(geometry["width_mm"], "width_mm"),
                     "height_mm": cls._validated_positive_number(geometry["height_mm"], "height_mm"),
-                })
+                }
             elif geometry_type == "circle":
-                if set(geometry) != {"id", "type", "center_mm", "diameter_mm"}:
-                    raise _InvalidToolArguments("circle geometry requires exactly id, type, center_mm, and diameter_mm")
-                normalized_geometries.append({
+                if geometry_keys != {"id", "type", "center_mm", "diameter_mm"}:
+                    raise _InvalidToolArguments("circle geometry requires id, type, center_mm, and diameter_mm (plus optional is_reference)")
+                normalized = {
                     "id": geometry_id,
                     "type": "circle",
                     "center_mm": cls._validated_number_array(geometry["center_mm"], 2, "center_mm"),
                     "diameter_mm": cls._validated_positive_number(geometry["diameter_mm"], "diameter_mm"),
-                })
+                }
             elif geometry_type == "arc":
-                if set(geometry) != {"id", "type", "center_mm", "radius_mm", "start_angle_deg", "sweep_deg"}:
-                    raise _InvalidToolArguments("arc geometry requires exactly id, type, center_mm, radius_mm, start_angle_deg, and sweep_deg")
+                if geometry_keys != {"id", "type", "center_mm", "radius_mm", "start_angle_deg", "sweep_deg"}:
+                    raise _InvalidToolArguments("arc geometry requires id, type, center_mm, radius_mm, start_angle_deg, and sweep_deg (plus optional is_reference)")
                 start_angle = cls._validated_finite_number(geometry["start_angle_deg"], "start_angle_deg")
                 sweep = cls._validated_finite_number(geometry["sweep_deg"], "sweep_deg")
                 cls._validate_arc_angles(start_angle, sweep, "arc")
-                normalized_geometries.append({
+                normalized = {
                     "id": geometry_id,
                     "type": "arc",
                     "center_mm": cls._validated_number_array(geometry["center_mm"], 2, "center_mm"),
                     "radius_mm": cls._validated_positive_number(geometry["radius_mm"], "radius_mm"),
                     "start_angle_deg": start_angle,
                     "sweep_deg": sweep,
-                })
+                }
             elif geometry_type == "ellipse" or geometry_type == "elliptical_arc":
                 base = {"id", "type", "center_mm", "major_radius_mm", "minor_radius_mm", "rotation_deg"}
                 expected = base if geometry_type == "ellipse" else base | {"start_angle_deg", "sweep_deg"}
-                if set(geometry) != expected:
-                    raise _InvalidToolArguments(f"{geometry_type} geometry requires exactly its documented fields")
+                if geometry_keys != expected:
+                    raise _InvalidToolArguments(f"{geometry_type} geometry requires its documented fields (plus optional is_reference)")
                 major = cls._validated_positive_number(geometry["major_radius_mm"], "major_radius_mm")
                 minor = cls._validated_positive_number(geometry["minor_radius_mm"], "minor_radius_mm")
                 rotation = cls._validated_finite_number(geometry["rotation_deg"], "rotation_deg")
@@ -4833,13 +4925,12 @@ class McpServer:
                     sweep = cls._validated_finite_number(geometry["sweep_deg"], "sweep_deg")
                     cls._validate_arc_angles(start_angle, sweep, "elliptical_arc")
                     normalized.update({"start_angle_deg": start_angle, "sweep_deg": sweep})
-                normalized_geometries.append(normalized)
             elif geometry_type == "spline":
-                if set(geometry) != {"id", "type", "interpolation_points_mm", "degree", "endpoint_condition"}:
-                    raise _InvalidToolArguments("spline geometry requires exactly id, type, interpolation_points_mm, degree, and endpoint_condition")
+                if geometry_keys != {"id", "type", "interpolation_points_mm", "degree", "endpoint_condition"}:
+                    raise _InvalidToolArguments("spline geometry requires id, type, interpolation_points_mm, degree, and endpoint_condition (plus optional is_reference)")
                 points = geometry["interpolation_points_mm"]
-                if not isinstance(points, list) or not 4 <= len(points) <= 32:
-                    raise _InvalidToolArguments("spline interpolation_points_mm must contain 4 through 32 points")
+                if not isinstance(points, list) or not 4 <= len(points) <= 256:
+                    raise _InvalidToolArguments("spline interpolation_points_mm must contain 4 through 256 points")
                 degree = geometry["degree"]
                 if isinstance(degree, bool) or degree != 3:
                     raise _InvalidToolArguments("spline degree must be 3")
@@ -4851,15 +4942,18 @@ class McpServer:
                 ]
                 if any(math.dist(left, right) <= 1e-9 for left, right in zip(normalized_points, normalized_points[1:])):
                     raise _InvalidToolArguments("consecutive spline interpolation points must differ")
-                normalized_geometries.append({
+                normalized = {
                     "id": geometry_id,
                     "type": "spline",
                     "interpolation_points_mm": normalized_points,
                     "degree": 3,
                     "endpoint_condition": "unconstrained",
-                })
+                }
             else:
                 raise _InvalidToolArguments("geometry type must be line, rectangle, circle, arc, ellipse, elliptical_arc, or spline")
+            if is_reference is not None:
+                normalized["is_reference"] = is_reference
+            normalized_geometries.append(normalized)
 
         request = {**common, "geometries": normalized_geometries}
         if constraint_mode == "geometry_only":

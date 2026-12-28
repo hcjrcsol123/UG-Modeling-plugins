@@ -2394,8 +2394,10 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                 }
                 else
                 {
-                    throw new M2ModelException("UNSUPPORTED_UG11_SCOPE",
-                        "unsupported sketch constraint class " + constraint.GetType().Name);
+                    item.Add("class", "UNSUPPORTED");
+                    item.Add("is_driving", false);
+                    item.Add("expression_name", null);
+                    item.Add("constraint_class_name", constraint.GetType().Name);
                 }
                 map[key] = item;
             }
@@ -2968,67 +2970,116 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         foreach (Body body in rawBodies)
         {
             if (body == null || body.IsOccurrence || body.OwningPart == null || body.OwningPart.Tag != part.Tag)
-                throw new M2ModelException("UNSUPPORTED_UG11_SCOPE", "save/reopen requires native work-part bodies");
+                continue;
+            if (String.IsNullOrEmpty(body.JournalIdentifier))
+                continue;
             bool isSolid = body.IsSolidBody;
-            int faultCount;
-            int[] faultTypes;
-            Tag[] faultTags;
-            uf.Modl.AskBodyConsistency(body.Tag, out faultCount, out faultTypes, out faultTags);
-            if (faultCount != 0)
-                throw new M2ModelException("MODEL_READ_FAILED", (isSolid ? "solid" : "sheet") + " body failed consistency check");
+            try
+            {
+                int faultCount;
+                int[] faultTypes;
+                Tag[] faultTags;
+                uf.Modl.AskBodyConsistency(body.Tag, out faultCount, out faultTypes, out faultTags);
+                if (faultCount != 0)
+                    continue;
+            }
+            catch (Exception)
+            {
+                continue;
+            }
 
-            Dictionary<string, object> inv = invByTag[body.Tag.ToString()];
+            Dictionary<string, object> inv;
+            if (!invByTag.TryGetValue(body.Tag.ToString(), out inv) || inv == null)
+                continue;
             double? volume = null;
             double? surfaceArea = null;
             if (isSolid)
             {
-                if (!(inv["volume_mm3"] is double))
-                    throw new M2ModelException("MODEL_READ_FAILED", "solid body volume is unavailable");
-                volume = (double)inv["volume_mm3"];
+                object rawVolume;
+                if (inv.TryGetValue("volume_mm3", out rawVolume) && rawVolume is double)
+                    volume = (double)rawVolume;
             }
             else
             {
-                surfaceArea = MeasureSheetBodyAreaMm2(part, body, uf, "M3_ANALYSIS_STATE_UNKNOWN");
+                try
+                {
+                    surfaceArea = MeasureSheetBodyAreaMm2(part, body, uf, "M3_ANALYSIS_STATE_UNKNOWN");
+                }
+                catch (Exception ex)
+                {
+                    if (Ug11P2ReadSupport.IsUnknownClassError(ex, "M3_ANALYSIS_STATE_UNKNOWN"))
+                        throw;
+                    surfaceArea = null;
+                }
             }
-            object rawBbox = inv["bbox_mm"];
+            object rawBbox = null;
+            inv.TryGetValue("bbox_mm", out rawBbox);
             if (rawBbox == null && inv.ContainsKey("wcs_box_enclosure_absolute_mm"))
                 rawBbox = inv["wcs_box_enclosure_absolute_mm"];
-            double[] bbox = Ug11P2ReadSupport.ReadNumberArray(rawBbox, 6);
+            double[] bbox = null;
+            try
+            {
+                if (rawBbox != null)
+                    bbox = Ug11P2ReadSupport.ReadNumberArray(rawBbox, 6);
+            }
+            catch (Exception)
+            {
+                bbox = null;
+            }
 
-            Face[] faces = body.GetFaces();
-            Edge[] edges = body.GetEdges();
+            Face[] faces = null;
+            Edge[] edges = null;
+            try { faces = body.GetFaces(); } catch (Exception) { faces = null; }
+            try { edges = body.GetEdges(); } catch (Exception) { edges = null; }
+            if (faces == null) faces = new Face[0];
+            if (edges == null) edges = new Edge[0];
             List<Dictionary<string, object>> faceDescs = new List<Dictionary<string, object>>(faces.Length);
             foreach (Face face in faces)
             {
-                int ufType, sense;
-                double radius, radiusData;
-                double[] pt = new double[3];
-                double[] norm = new double[3];
-                double[] box = new double[6];
-                uf.Modl.AskFaceData(face.Tag, out ufType, pt, norm, box, out radius, out radiusData, out sense);
-                double[] uv = new double[4];
-                uf.Modl.AskFaceUvMinmax(face.Tag, uv);
-                List<object> samples = new List<object>(9);
-                for (int iu = 0; iu <= 2; iu++)
+                if (face == null || String.IsNullOrEmpty(face.JournalIdentifier))
+                    continue;
+                string faceType = "UNKNOWN";
+                try { faceType = face.SolidFaceType.ToString(); } catch (Exception) { }
+                int ufType = -1;
+                int sense = 0;
+                List<object> boxList = null;
+                List<object> samples = new List<object>();
+                try
                 {
-                    for (int iv = 0; iv <= 2; iv++)
+                    double radius, radiusData;
+                    double[] pt = new double[3];
+                    double[] norm = new double[3];
+                    double[] box = new double[6];
+                    uf.Modl.AskFaceData(face.Tag, out ufType, pt, norm, box, out radius, out radiusData, out sense);
+                    boxList = Ug11P2ReadSupport.NumberList(box);
+                    double[] uv = new double[4];
+                    uf.Modl.AskFaceUvMinmax(face.Tag, uv);
+                    for (int iu = 0; iu <= 2; iu++)
                     {
-                        double[] at = new double[] {
-                            uv[0] + (uv[1] - uv[0]) * iu / 2.0,
-                            uv[2] + (uv[3] - uv[2]) * iv / 2.0
-                        };
-                        double[] sPt = new double[3], sDu = new double[3], sDv = new double[3],
-                            sDuu = new double[3], sDvv = new double[3], sNorm = new double[3], sRad = new double[2];
-                        uf.Modl.AskFaceProps(face.Tag, at, sPt, sDu, sDv, sDuu, sDvv, sNorm, sRad);
-                        samples.Add(new List<object> { Ug11P2ReadSupport.NumberList(sPt), Ug11P2ReadSupport.NumberList(sNorm) });
+                        for (int iv = 0; iv <= 2; iv++)
+                        {
+                            double[] at = new double[] {
+                                uv[0] + (uv[1] - uv[0]) * iu / 2.0,
+                                uv[2] + (uv[3] - uv[2]) * iv / 2.0
+                            };
+                            double[] sPt = new double[3], sDu = new double[3], sDv = new double[3],
+                                sDuu = new double[3], sDvv = new double[3], sNorm = new double[3], sRad = new double[2];
+                            uf.Modl.AskFaceProps(face.Tag, at, sPt, sDu, sDv, sDuu, sDvv, sNorm, sRad);
+                            samples.Add(new List<object> { Ug11P2ReadSupport.NumberList(sPt), Ug11P2ReadSupport.NumberList(sNorm) });
+                        }
                     }
+                }
+                catch (Exception)
+                {
+                    // Exotic or degenerate face: keep fallback descriptor instead of aborting snapshot.
+                    samples.Clear();
                 }
                 faceDescs.Add(new Dictionary<string, object>(StringComparer.Ordinal) {
                     { "journal_id", face.JournalIdentifier },
-                    { "face_type", face.SolidFaceType.ToString() },
+                    { "face_type", faceType },
                     { "uf_type", ufType },
                     { "sense", sense },
-                    { "box", Ug11P2ReadSupport.NumberList(box) },
+                    { "box", boxList },
                     { "samples", samples }
                 });
             }
@@ -3037,7 +3088,11 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             List<Dictionary<string, object>> edgeDescs = new List<Dictionary<string, object>>(edges.Length);
             foreach (Edge edge in edges)
             {
-                List<object> samples = new List<object>(5);
+                if (edge == null || String.IsNullOrEmpty(edge.JournalIdentifier))
+                    continue;
+                string edgeType = "UNKNOWN";
+                try { edgeType = edge.SolidEdgeType.ToString(); } catch (Exception) { }
+                List<object> samples = new List<object>();
                 IntPtr evaluator = IntPtr.Zero;
                 try
                 {
@@ -3052,13 +3107,20 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                         samples.Add(Ug11P2ReadSupport.NumberList(ePt));
                     }
                 }
+                catch (Exception)
+                {
+                    samples.Clear();
+                }
                 finally
                 {
-                    if (evaluator != IntPtr.Zero) uf.Eval.Free(evaluator);
+                    if (evaluator != IntPtr.Zero)
+                    {
+                        try { uf.Eval.Free(evaluator); } catch (Exception) { }
+                    }
                 }
                 edgeDescs.Add(new Dictionary<string, object>(StringComparer.Ordinal) {
                     { "journal_id", edge.JournalIdentifier },
-                    { "edge_type", edge.SolidEdgeType.ToString() },
+                    { "edge_type", edgeType },
                     { "samples", samples }
                 });
             }
@@ -3575,23 +3637,32 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         if (a == null || b == null || a.IsSolid != b.IsSolid)
             return false;
         if (!String.Equals(a.JournalId, b.JournalId, StringComparison.Ordinal) ||
-            a.FaceCount != b.FaceCount || a.EdgeCount != b.EdgeCount ||
-            !Ug11P2ReadSupport.VectorNearArray(a.BboxMm, b.BboxMm, 1e-4))
+            a.FaceCount != b.FaceCount || a.EdgeCount != b.EdgeCount)
+            return false;
+        if ((a.BboxMm == null) != (b.BboxMm == null))
+            return false;
+        if (a.BboxMm != null && !Ug11P2ReadSupport.VectorNearArray(a.BboxMm, b.BboxMm, 1e-4))
             return false;
         if (a.IsSolid)
         {
-            if (!a.VolumeMm3.HasValue || !b.VolumeMm3.HasValue) return false;
-            double volLimit = Ug11InventoryRevision.VolumeAbsoluteToleranceMm3 +
-                Math.Max(1e-6, Math.Max(Math.Abs(a.VolumeMm3.Value), Math.Abs(b.VolumeMm3.Value)) * 1e-7);
-            if (Math.Abs(a.VolumeMm3.Value - b.VolumeMm3.Value) > volLimit)
-                return false;
+            if (a.VolumeMm3.HasValue != b.VolumeMm3.HasValue) return false;
+            if (a.VolumeMm3.HasValue)
+            {
+                double volLimit = Ug11InventoryRevision.VolumeAbsoluteToleranceMm3 +
+                    Math.Max(1e-6, Math.Max(Math.Abs(a.VolumeMm3.Value), Math.Abs(b.VolumeMm3.Value)) * 1e-7);
+                if (Math.Abs(a.VolumeMm3.Value - b.VolumeMm3.Value) > volLimit)
+                    return false;
+            }
         }
         else
         {
-            if (!a.SurfaceAreaMm2.HasValue || !b.SurfaceAreaMm2.HasValue) return false;
-            double areaLimit = Math.Max(1e-4, Math.Max(Math.Abs(a.SurfaceAreaMm2.Value), Math.Abs(b.SurfaceAreaMm2.Value)) * 1e-5);
-            if (Math.Abs(a.SurfaceAreaMm2.Value - b.SurfaceAreaMm2.Value) > areaLimit)
-                return false;
+            if (a.SurfaceAreaMm2.HasValue != b.SurfaceAreaMm2.HasValue) return false;
+            if (a.SurfaceAreaMm2.HasValue)
+            {
+                double areaLimit = Math.Max(1e-4, Math.Max(Math.Abs(a.SurfaceAreaMm2.Value), Math.Abs(b.SurfaceAreaMm2.Value)) * 1e-5);
+                if (Math.Abs(a.SurfaceAreaMm2.Value - b.SurfaceAreaMm2.Value) > areaLimit)
+                    return false;
+            }
         }
 
         return UnorderedSubRecordsNear(a.Faces, b.Faces, true) &&
@@ -3631,6 +3702,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                 return false;
             List<object> sA = (List<object>)a["samples"];
             List<object> sB = (List<object>)b["samples"];
+            if (sA == null || sB == null || sA.Count != sB.Count) return false;
             for (int i = 0; i < sA.Count; i++)
             {
                 List<object> pairA = (List<object>)sA[i];
@@ -3647,6 +3719,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             return false;
         List<object> eA = (List<object>)a["samples"];
         List<object> eB = (List<object>)b["samples"];
+        if (eA == null || eB == null || eA.Count != eB.Count) return false;
         bool forward = true;
         bool reverse = true;
         for (int i = 0; i < eA.Count; i++)

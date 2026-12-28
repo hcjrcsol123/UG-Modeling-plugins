@@ -1006,7 +1006,7 @@ namespace NxSketchMcp.M2
                         if (queryFaces && result != null && result.TryGetValue("read_consistency_fault", out detailFaultValue) &&
                             Object.Equals(detailFaultValue, true))
                         {
-                            throw new M2ModelException("FACE_READ_CONSISTENCY_FAULT", "planar face query reported a read consistency fault");
+                            throw new M2ModelException("FACE_READ_CONSISTENCY_FAULT", "face query reported a read consistency fault");
                         }
                         if (!detailFault) RequireCurrentBinding(binding);
                         if (result == null) throw new M2ModelException("MODEL_READ_FAILED", "NX adapter returned no inspection result");
@@ -3466,9 +3466,9 @@ namespace NxSketchMcp.M2
                 if (args.ContainsKey("geometries")) allowed.Add("geometries");
                 if (constraintModeSpecified) allowed.Add("constraint_mode");
                 RequireExactKeysWithOptionalFeatureName(args, allowed.ToArray(), "operation.prepare_sketch explicit face params");
-                faceId = NormalizeRequiredString(RequiredString(args, "support_face_id"), "support_face_id", MaxOperationIdChars);
+                faceId = NormalizeRequiredString(RequiredString(args, "support_face_id"), "support_face_id", 4096);
                 if (supportFaceTagSpecified)
-                    faceTag = NormalizeRequiredString(RequiredString(args, "support_face_tag"), "support_face_tag", MaxOperationIdChars);
+                    faceTag = NormalizeRequiredString(RequiredString(args, "support_face_tag"), "support_face_tag", 4096);
                 origin = RequiredNumberArray(args, "origin_mm", 3);
                 xAxis = RequiredNumberArray(args, "x_axis", 3);
                 object rawSupportBody;
@@ -3484,7 +3484,7 @@ namespace NxSketchMcp.M2
                 if (constraintModeSpecified) allowed.Add("constraint_mode");
                 RequireExactKeysWithOptionalFeatureName(args, allowed.ToArray(), "operation.prepare_sketch datum plane params");
                 datumPlaneId = NormalizeRequiredString(RequiredString(args, "support_datum_plane_id"),
-                    "support_datum_plane_id", MaxOperationIdChars);
+                    "support_datum_plane_id", 4096);
                 if (args.ContainsKey("origin_mm")) origin = RequiredNumberArray(args, "origin_mm", 3);
                 xAxis = RequiredNumberArray(args, "x_axis", 3);
             }
@@ -3514,8 +3514,8 @@ namespace NxSketchMcp.M2
             object rawGeometries;
             List<object> inputGeometries;
             if (!args.TryGetValue("geometries", out rawGeometries)) inputGeometries = new List<object>();
-            else if ((inputGeometries = rawGeometries as List<object>) == null || inputGeometries.Count > 32)
-                throw new BridgeException("INVALID_REQUEST", "geometries must contain at most 32 geometry records");
+            else if ((inputGeometries = rawGeometries as List<object>) == null || inputGeometries.Count > 256)
+                throw new BridgeException("INVALID_REQUEST", "geometries must contain at most 256 geometry records");
 
             M3SketchRequest request = new M3SketchRequest();
             request.RevisionId = revisionId;
@@ -3549,7 +3549,7 @@ namespace NxSketchMcp.M2
                 canonical.Add("type", type);
                 if (type == "line")
                 {
-                    RequireExactKeys(item, new string[] { "id", "type", "start_mm", "end_mm" }, "line geometry");
+                    RequireExactKeysWithOptionalKey(item, new string[] { "id", "type", "start_mm", "end_mm" }, "is_reference", "line geometry");
                     geometry.StartMm = RequiredNumberArray(item, "start_mm", 2);
                     geometry.EndMm = RequiredNumberArray(item, "end_mm", 2);
                     if (geometry.StartMm[0] == geometry.EndMm[0] && geometry.StartMm[1] == geometry.EndMm[1])
@@ -3559,7 +3559,7 @@ namespace NxSketchMcp.M2
                 }
                 else if (type == "rectangle")
                 {
-                    RequireExactKeys(item, new string[] { "id", "type", "corner_mm", "width_mm", "height_mm" }, "rectangle geometry");
+                    RequireExactKeysWithOptionalKey(item, new string[] { "id", "type", "corner_mm", "width_mm", "height_mm" }, "is_reference", "rectangle geometry");
                     geometry.CornerMm = RequiredNumberArray(item, "corner_mm", 2);
                     geometry.WidthMm = RequiredPositiveNumber(item, "width_mm");
                     geometry.HeightMm = RequiredPositiveNumber(item, "height_mm");
@@ -3569,7 +3569,7 @@ namespace NxSketchMcp.M2
                 }
                 else if (type == "circle")
                 {
-                    RequireExactKeys(item, new string[] { "id", "type", "center_mm", "diameter_mm" }, "circle geometry");
+                    RequireExactKeysWithOptionalKey(item, new string[] { "id", "type", "center_mm", "diameter_mm" }, "is_reference", "circle geometry");
                     geometry.CenterMm = RequiredNumberArray(item, "center_mm", 2);
                     geometry.DiameterMm = RequiredPositiveNumber(item, "diameter_mm");
                     canonical.Add("center_mm", CanonicalNumberList(item["center_mm"], 2, "center_mm"));
@@ -3577,7 +3577,7 @@ namespace NxSketchMcp.M2
                 }
                 else if (type == "arc")
                 {
-                    RequireExactKeys(item, new string[] { "id", "type", "center_mm", "radius_mm", "start_angle_deg", "sweep_deg" }, "arc geometry");
+                    RequireExactKeysWithOptionalKey(item, new string[] { "id", "type", "center_mm", "radius_mm", "start_angle_deg", "sweep_deg" }, "is_reference", "arc geometry");
                     geometry.CenterMm = RequiredNumberArray(item, "center_mm", 2);
                     geometry.RadiusMm = RequiredPositiveNumber(item, "radius_mm");
                     geometry.StartAngleDeg = RequiredFiniteNumber(item, "start_angle_deg");
@@ -3593,7 +3593,7 @@ namespace NxSketchMcp.M2
                     string[] keys = type == "ellipse"
                         ? new string[] { "id", "type", "center_mm", "major_radius_mm", "minor_radius_mm", "rotation_deg" }
                         : new string[] { "id", "type", "center_mm", "major_radius_mm", "minor_radius_mm", "rotation_deg", "start_angle_deg", "sweep_deg" };
-                    RequireExactKeys(item, keys, type + " geometry");
+                    RequireExactKeysWithOptionalKey(item, keys, "is_reference", type + " geometry");
                     geometry.CenterMm = RequiredNumberArray(item, "center_mm", 2);
                     geometry.MajorRadiusMm = RequiredPositiveNumber(item, "major_radius_mm");
                     geometry.MinorRadiusMm = RequiredPositiveNumber(item, "minor_radius_mm");
@@ -3617,12 +3617,12 @@ namespace NxSketchMcp.M2
                 }
                 else if (type == "spline")
                 {
-                    RequireExactKeys(item, new string[] { "id", "type", "interpolation_points_mm", "degree", "endpoint_condition" }, "spline geometry");
+                    RequireExactKeysWithOptionalKey(item, new string[] { "id", "type", "interpolation_points_mm", "degree", "endpoint_condition" }, "is_reference", "spline geometry");
                     object rawPoints;
                     List<object> points;
                     if (!item.TryGetValue("interpolation_points_mm", out rawPoints) ||
-                        (points = rawPoints as List<object>) == null || points.Count < 4 || points.Count > 32)
-                        throw new BridgeException("INVALID_REQUEST", "spline interpolation_points_mm must contain 4 through 32 points");
+                        (points = rawPoints as List<object>) == null || points.Count < 4 || points.Count > 256)
+                        throw new BridgeException("INVALID_REQUEST", "spline interpolation_points_mm must contain 4 through 256 points");
                     int degree;
                     if (!M2Json.TryGetInt(item, "degree", out degree) || degree != 3)
                         throw new BridgeException("INVALID_REQUEST", "spline degree must be 3");
@@ -3656,6 +3656,14 @@ namespace NxSketchMcp.M2
                     canonical.Add("endpoint_condition", endpointCondition);
                 }
                 else throw new BridgeException("UNSUPPORTED_GEOMETRY", "geometry type must be line, rectangle, circle, arc, ellipse, elliptical_arc, or spline");
+                object rawIsReference;
+                if (item.TryGetValue("is_reference", out rawIsReference))
+                {
+                    if (!(rawIsReference is bool))
+                        throw new BridgeException("INVALID_REQUEST", "is_reference must be a JSON boolean");
+                    geometry.IsReference = (bool)rawIsReference;
+                    if (geometry.IsReference) canonical.Add("is_reference", true);
+                }
                 request.Geometries.Add(geometry);
                 canonicalGeometries.Add(canonical);
             }
@@ -4110,9 +4118,9 @@ namespace NxSketchMcp.M2
                     "line1_id", "line2_id" }, "operation.prepare_datum_plane two_lines params");
                 request.Mode = "two_lines";
                 request.Line1Id = NormalizeRequiredString(RequiredString(args, "line1_id"),
-                    "line1_id", MaxOperationIdChars);
+                    "line1_id", 4096);
                 request.Line2Id = NormalizeRequiredString(RequiredString(args, "line2_id"),
-                    "line2_id", MaxOperationIdChars);
+                    "line2_id", 4096);
                 if (String.Equals(request.Line1Id, request.Line2Id, StringComparison.Ordinal))
                     throw new BridgeException("INVALID_REQUEST", "line1_id and line2_id must identify distinct native Lines");
                 normalized.Add("line1_id", request.Line1Id);
@@ -4132,23 +4140,23 @@ namespace NxSketchMcp.M2
                 if (hasDatumReference)
                 {
                     request.SupportDatumPlaneId = NormalizeRequiredString(RequiredString(args, referenceKey),
-                        referenceKey, MaxOperationIdChars);
+                        referenceKey, 4096);
                     normalized.Add(referenceKey, request.SupportDatumPlaneId);
                 }
                 else
                 {
                     request.SupportFaceId = NormalizeRequiredString(RequiredString(args, referenceKey),
-                        referenceKey, MaxOperationIdChars);
+                        referenceKey, 4096);
                     normalized.Add(referenceKey, request.SupportFaceId);
                     if (supportFaceTagSpecified)
                     {
                         request.SupportFaceTag = NormalizeRequiredString(RequiredString(args, "support_face_tag"),
-                            "support_face_tag", MaxOperationIdChars);
+                            "support_face_tag", 4096);
                         normalized.Add("support_face_tag", request.SupportFaceTag);
                     }
                 }
                 request.AxisLineId = NormalizeRequiredString(RequiredString(args, "axis_line_id"),
-                    "axis_line_id", MaxOperationIdChars);
+                    "axis_line_id", 4096);
                 object angleValue;
                 if (!args.TryGetValue("angle_deg", out angleValue) ||
                     !M2Json.TryGetFiniteNumber(angleValue, out request.AngleDeg) ||
@@ -4175,18 +4183,18 @@ namespace NxSketchMcp.M2
                 if (hasDatumReference)
                 {
                     request.SupportDatumPlaneId = NormalizeRequiredString(RequiredString(args, "support_datum_plane_id"),
-                        "support_datum_plane_id", MaxOperationIdChars);
+                        "support_datum_plane_id", 4096);
                     normalized.Add("support_datum_plane_id", request.SupportDatumPlaneId);
                 }
                 else
                 {
                     request.SupportFaceId = NormalizeRequiredString(RequiredString(args, "support_face_id"),
-                        "support_face_id", MaxOperationIdChars);
+                        "support_face_id", 4096);
                     normalized.Add("support_face_id", request.SupportFaceId);
                     if (supportFaceTagSpecified)
                     {
                         request.SupportFaceTag = NormalizeRequiredString(RequiredString(args, "support_face_tag"),
-                            "support_face_tag", MaxOperationIdChars);
+                            "support_face_tag", 4096);
                         normalized.Add("support_face_tag", request.SupportFaceTag);
                     }
                 }
@@ -6713,17 +6721,22 @@ namespace NxSketchMcp.M2
                 if (!value.ContainsKey(keys[i])) throw new BridgeException("INVALID_REQUEST", subject + " has unsupported or missing fields");
         }
 
-        private static void RequireExactKeysWithOptionalFeatureName(Dictionary<string, object> args, string[] keys, string subject)
+        private static void RequireExactKeysWithOptionalKey(Dictionary<string, object> value, string[] keys, string optionalKey, string subject)
         {
-            if (!args.ContainsKey("feature_name"))
+            if (!value.ContainsKey(optionalKey))
             {
-                RequireExactKeys(args, keys, subject);
+                RequireExactKeys(value, keys, subject);
                 return;
             }
             string[] extended = new string[keys.Length + 1];
             Array.Copy(keys, extended, keys.Length);
-            extended[keys.Length] = "feature_name";
-            RequireExactKeys(args, extended, subject);
+            extended[keys.Length] = optionalKey;
+            RequireExactKeys(value, extended, subject);
+        }
+
+        private static void RequireExactKeysWithOptionalFeatureName(Dictionary<string, object> args, string[] keys, string subject)
+        {
+            RequireExactKeysWithOptionalKey(args, keys, "feature_name", subject);
         }
 
         private static string OptionalFeatureName(IDictionary<string, object> args)

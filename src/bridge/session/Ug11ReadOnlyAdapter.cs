@@ -63,7 +63,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2Ug11DirectA
         dirtyBefore = UFSession.GetUFSession().Part.IsModified(part.Tag);
         stage = "scope_assessment";
         string path = part.FullPath ?? String.Empty;
-        if (!String.IsNullOrEmpty(expectedPartPath) && !SamePath(path, expectedPartPath))
+        if (!String.IsNullOrWhiteSpace(expectedPartPath) && !SamePath(path, expectedPartPath))
             throw new M2ModelException("SESSION_MISMATCH", "active work part path differs from expected path");
         if (scope == "saved_independent_copy" && (String.IsNullOrWhiteSpace(expectedPartPath) ||
             !File.Exists(path) || !String.Equals(Path.GetExtension(path), ".prt", StringComparison.OrdinalIgnoreCase)))
@@ -319,7 +319,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2Ug11DirectA
             Dictionary<string, object> effects = (Dictionary<string, object>)capture["read_effects"];
             before = (bool)effects["is_modified_before_read"];
             if (!String.Equals(revisionId, binding.RevisionId, StringComparison.Ordinal))
-                throw new M2ModelException("STALE_REVISION", "revision_id changed while querying planar faces");
+                throw new M2ModelException("STALE_REVISION", "revision_id changed while querying faces");
             Dictionary<string, object> result = QueryUg11PlanarFaces(state.Part, revisionId, selectorText, bodyId);
             bool after = UFSession.GetUFSession().Part.IsModified(state.Part.Tag);
             result["part_path"] = state.Path;
@@ -330,12 +330,12 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2Ug11DirectA
             result["read_effects"] = new Dictionary<string, object> {
                 { "is_modified_before_read", before.Value }, { "is_modified_after_read", after },
                 { "dirty_changed_by_read", result["read_consistency_fault"] },
-                { "scope", "through inventory capture and planar face query" }
+                { "scope", "through inventory capture and face query" }
             };
             return result;
         }
-        catch (NXException ex) { throw ReadFailure("MODEL_READ_FAILED", "planar_face_query", before, state.Part, "NX error " + ex.ErrorCode.ToString(CultureInfo.InvariantCulture)); }
-        catch (M2ModelException ex) { throw ReadFailure(ex.Code, "planar_face_query", before, state.Part, ex.Message, ex.Diagnostics); }
+        catch (NXException ex) { throw ReadFailure("MODEL_READ_FAILED", "face_query", before, state.Part, "NX error " + ex.ErrorCode.ToString(CultureInfo.InvariantCulture)); }
+        catch (M2ModelException ex) { throw ReadFailure(ex.Code, "face_query", before, state.Part, ex.Message, ex.Diagnostics); }
     }
 
     public Dictionary<string, object> InspectSketch(M2ModelBinding binding, string sketchId)
@@ -424,9 +424,12 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2Ug11DirectA
         List<string> curveIds = new List<string>(curves.Length);
         foreach (Curve curve in curves)
         {
-            if (curve == null || curve.Tag == Tag.Null || String.IsNullOrEmpty(curve.JournalIdentifier))
-                throw new M2ModelException("MODEL_READ_FAILED", "part curve has no native identity");
-            curveIds.Add(curve.JournalIdentifier);
+            if (curve == null || curve.Tag == Tag.Null)
+                continue;
+            string curveId = curve.JournalIdentifier;
+            if (String.IsNullOrEmpty(curveId))
+                curveId = "curve-tag-" + curve.Tag.ToString();
+            curveIds.Add(curveId);
         }
         curveIds.Sort(StringComparer.Ordinal);
         List<object> sketches = Ug11P2ReadSupport.BuildSketches(state.Part, "M3_ANALYSIS_STATE_UNKNOWN");

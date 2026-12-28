@@ -261,6 +261,7 @@ namespace NxSketchMcp.M2
         public double[][] InterpolationPointsMm;
         public int Degree;
         public string EndpointCondition;
+        public bool IsReference;
     }
 
     public sealed class M3SketchCornerRequest

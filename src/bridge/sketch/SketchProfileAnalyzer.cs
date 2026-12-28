@@ -2166,15 +2166,35 @@ public static class V2SketchProfileAnalyzer
 
         try
         {
+            UFSession uf = UFSession.GetUFSession();
             NXObject[] allGeometry = sketch.GetAllGeometry();
             if (allGeometry == null)
                 throw new InvalidOperationException("Sketch.GetAllGeometry returned null.");
+            int excludedReferenceCount = 0;
             if (allGeometry != null)
             {
                 for (int i = 0; i < allGeometry.Length; i++)
                 {
                     Curve curve = allGeometry[i] as Curve;
                     if (curve == null) continue;
+                    bool isReference = false;
+                    try
+                    {
+                        UFSket.ReferenceStatus referenceStatus;
+                        uf.Sket.AskReferenceStatus(sketch.Tag, curve.Tag, out referenceStatus);
+                        if (referenceStatus == UFSket.ReferenceStatus.Reference)
+                            isReference = true;
+                    }
+                    catch
+                    {
+                        // Non-curve or exotic sketch objects may fail AskReferenceStatus; treat gracefully as non-reference.
+                        AddNote(notes, "reference_status_check_skipped");
+                    }
+                    if (isReference)
+                    {
+                        excludedReferenceCount++;
+                        continue;
+                    }
                     CurveInfo info = new CurveInfo();
                     info.Curve = curve;
                     info.Id = curve.JournalIdentifier;
@@ -2193,6 +2213,9 @@ public static class V2SketchProfileAnalyzer
                 }
             }
             Set(report, "curve_count", curves.Count);
+            Set(report, "excluded_reference_curve_count", excludedReferenceCount);
+            if (excludedReferenceCount > 0)
+                AddNote(notes, "excluded_reference_curves");
             if (curves.Count == 0)
             {
                 Set(report, "status", "EMPTY");
@@ -2211,7 +2234,6 @@ public static class V2SketchProfileAnalyzer
                 }
             }
 
-            UFSession uf = UFSession.GetUFSession();
             for (int i = 0; i < curves.Count; i++)
             {
                 CurveInfo info = curves[i];
@@ -2470,6 +2492,7 @@ public static class V2SketchProfileAnalyzer
         Dictionary<string, object> report = new Dictionary<string, object>();
         report["status"] = "ANALYSIS_UNAVAILABLE";
         report["curve_count"] = 0;
+        report["excluded_reference_curve_count"] = 0;
         report["open_chain_count"] = 0;
         report["closed_loop_count"] = 0;
         report["outer_loop_count"] = 0;

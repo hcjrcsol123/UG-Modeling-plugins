@@ -86,12 +86,12 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
         internal Feature DatumReferenceFeature;
         internal double[] DatumReferenceOrigin;
         internal double[] DatumReferenceNormal;
-        internal Line DatumAxisLine;
+        internal Ug11LinearReference DatumAxisRef;
         internal double[] DatumAxisStartMm;
         internal double[] DatumAxisEndMm;
         internal double[] DatumExpectedNormal;
-        internal Line DatumLine1;
-        internal Line DatumLine2;
+        internal Ug11LinearReference DatumLine1Ref;
+        internal Ug11LinearReference DatumLine2Ref;
         internal double[] DatumLine1StartMm;
         internal double[] DatumLine1EndMm;
         internal double[] DatumLine2StartMm;
@@ -232,7 +232,7 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                     plan.DatumReferenceNormal = new double[] { sourceNormal.X, sourceNormal.Y, sourceNormal.Z };
                     Ug11P2ReadSupport.Normalize3(plan.DatumReferenceNormal);
                     plan.SupportKind = "DATUM_PLANE";
-                    plan.SupportObjectId = Ug11P2ReadSupport.RequiredJournalId(plan.DatumReferenceFeature, "reference DatumPlane feature");
+                    plan.SupportObjectId = FormatDatumPlaneReferenceId(plan.DatumReferencePlane, plan.DatumReferenceFeature);
                     publicView.Add("support_kind", "DATUM_PLANE");
                     publicView.Add("support_datum_plane_id", plan.SupportObjectId);
                 }
@@ -253,8 +253,8 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                 }
                 else
                 {
-                    plan.DatumAxisLine = Ug11P2ReadSupport.FindLineById(state.Part, normalized.AxisLineId, "axis_line_id");
-                    Ug11P2ReadSupport.ValidateAngleAxisLine(plan.DatumAxisLine, plan.DatumReferenceOrigin,
+                    plan.DatumAxisRef = Ug11P2ReadSupport.FindLinearReferenceById(state.Part, normalized.AxisLineId, "axis_line_id");
+                    Ug11P2ReadSupport.ValidateAngleAxisLine(plan.DatumAxisRef, plan.DatumReferenceOrigin,
                         plan.DatumReferenceNormal, out plan.DatumAxisStartMm, out plan.DatumAxisEndMm);
                     double[] axisVector = new double[] {
                         plan.DatumAxisEndMm[0] - plan.DatumAxisStartMm[0],
@@ -265,7 +265,8 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                         plan.DatumReferenceNormal, axisVector, normalized.AngleDeg * Math.PI / 180.0);
                     publicView.Add("mode", "angle");
                     publicView.Add("angle_deg", normalized.AngleDeg);
-                    publicView.Add("axis_line_id", Ug11P2ReadSupport.RequiredJournalId(plan.DatumAxisLine, "angle axis Line"));
+                    publicView.Add("axis_line_id", plan.DatumAxisRef.Id);
+                    publicView.Add("axis_is_edge", plan.DatumAxisRef.IsEdge);
                     publicView.Add("axis_start_mm", Ug11P2ReadSupport.NumberList(plan.DatumAxisStartMm));
                     publicView.Add("axis_end_mm", Ug11P2ReadSupport.NumberList(plan.DatumAxisEndMm));
                     publicView.Add("reference_origin_mm", Ug11P2ReadSupport.NumberList(plan.DatumReferenceOrigin));
@@ -275,19 +276,21 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
             }
             else if (String.Equals(normalized.Mode, "two_lines", StringComparison.Ordinal))
             {
-                plan.DatumLine1 = Ug11P2ReadSupport.FindLineById(state.Part, normalized.Line1Id, "line1_id");
-                plan.DatumLine2 = Ug11P2ReadSupport.FindLineById(state.Part, normalized.Line2Id, "line2_id");
-                if (plan.DatumLine1.Tag.Equals(plan.DatumLine2.Tag))
-                    throw new M2ModelException("INVALID_REQUEST", "line1_id and line2_id resolve to the same native Line");
-                Ug11P2ReadSupport.ValidateTwoLineDatumPlane(plan.DatumLine1, plan.DatumLine2,
+                plan.DatumLine1Ref = Ug11P2ReadSupport.FindLinearReferenceById(state.Part, normalized.Line1Id, "line1_id");
+                plan.DatumLine2Ref = Ug11P2ReadSupport.FindLinearReferenceById(state.Part, normalized.Line2Id, "line2_id");
+                if (plan.DatumLine1Ref.Object.Tag.Equals(plan.DatumLine2Ref.Object.Tag))
+                    throw new M2ModelException("INVALID_REQUEST", "line1_id and line2_id resolve to the same native Line or linear Edge");
+                Ug11P2ReadSupport.ValidateTwoLineDatumPlane(plan.DatumLine1Ref, plan.DatumLine2Ref,
                     out plan.DatumLine1StartMm, out plan.DatumLine1EndMm,
                     out plan.DatumLine2StartMm, out plan.DatumLine2EndMm,
                     out plan.DatumTwoLineExpectedOriginMm, out plan.DatumTwoLineExpectedNormal);
-                plan.DatumLine1SourceFeatureIds = Ug11P2ReadSupport.LineSourceFeatureIds(state.Part, plan.DatumLine1);
-                plan.DatumLine2SourceFeatureIds = Ug11P2ReadSupport.LineSourceFeatureIds(state.Part, plan.DatumLine2);
+                plan.DatumLine1SourceFeatureIds = Ug11P2ReadSupport.LinearReferenceSourceFeatureIds(state.Part, plan.DatumLine1Ref);
+                plan.DatumLine2SourceFeatureIds = Ug11P2ReadSupport.LinearReferenceSourceFeatureIds(state.Part, plan.DatumLine2Ref);
                 publicView.Add("mode", "two_lines");
-                publicView.Add("line1_id", Ug11P2ReadSupport.RequiredJournalId(plan.DatumLine1, "datum plane line1"));
-                publicView.Add("line2_id", Ug11P2ReadSupport.RequiredJournalId(plan.DatumLine2, "datum plane line2"));
+                publicView.Add("line1_id", plan.DatumLine1Ref.Id);
+                publicView.Add("line2_id", plan.DatumLine2Ref.Id);
+                publicView.Add("line1_is_edge", plan.DatumLine1Ref.IsEdge);
+                publicView.Add("line2_is_edge", plan.DatumLine2Ref.IsEdge);
                 publicView.Add("line1_start_mm", Ug11P2ReadSupport.NumberList(plan.DatumLine1StartMm));
                 publicView.Add("line1_end_mm", Ug11P2ReadSupport.NumberList(plan.DatumLine1EndMm));
                 publicView.Add("line2_start_mm", Ug11P2ReadSupport.NumberList(plan.DatumLine2StartMm));
@@ -383,7 +386,9 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                     state.Part, normalized.SupportFaceId, normalized.SupportBodyId, normalized.SupportFaceTag);
                 normalized.Normal = (double[])resolvedSupportFace.Normal.Clone();
                 NormalizeFrameAxes(normalized.Normal, normalized.XAxis);
-                Ug11P2ReadSupport.ValidateFrameOnFace(resolvedSupportFace, normalized.OriginMm, normalized.Normal);
+                double[] projectedOrigin = (double[])normalized.OriginMm.Clone();
+                Ug11P2ReadSupport.ValidateFrameOnFace(resolvedSupportFace, projectedOrigin, normalized.Normal);
+                normalized.OriginMm = projectedOrigin;
             }
             else if (datumPlaneMode)
             {
@@ -469,7 +474,7 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
             {
                 plan.SupportDatumPlane = resolvedSupportDatumPlane;
                 plan.SupportDatumFeature = resolvedSupportDatumFeature;
-                plan.SupportObjectId = normalized.SupportDatumPlaneId;
+                plan.SupportObjectId = FormatDatumPlaneReferenceId(resolvedSupportDatumPlane, resolvedSupportDatumFeature);
                 plan.SupportFrameOrigin = (double[])normalized.OriginMm.Clone();
                 plan.SupportFrameX = (double[])normalized.XAxis.Clone();
                 plan.SupportFrameNormal = (double[])normalized.Normal.Clone();
@@ -1379,28 +1384,31 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                 feature = M3NxFeatureFactory.CreateOffsetDatumPlane(state.Part, reference, request.DistanceMm);
             else
             {
-                Line currentLine = Ug11P2ReadSupport.FindLineById(state.Part, request.AxisLineId, "axis_line_id");
-                if (plan.DatumAxisLine == null || !currentLine.Tag.Equals(plan.DatumAxisLine.Tag) ||
-                    !Ug11P2ReadSupport.PointNearArray(currentLine.StartPoint, plan.DatumAxisStartMm, Ug11P2ReadSupport.FrameToleranceMm) ||
-                    !Ug11P2ReadSupport.PointNearArray(currentLine.EndPoint, plan.DatumAxisEndMm, Ug11P2ReadSupport.FrameToleranceMm))
-                    throw new M2ModelException("STALE_REVISION", "selected axis Line changed after angle DatumPlane preparation");
-                Ug11P2ReadSupport.ValidateAngleAxisLine(currentLine, plan.DatumReferenceOrigin, plan.DatumReferenceNormal,
+                Ug11LinearReference currentAxis = Ug11P2ReadSupport.FindLinearReferenceById(state.Part, request.AxisLineId, "axis_line_id");
+                if (plan.DatumAxisRef == null || plan.DatumAxisRef.Object == null ||
+                    !currentAxis.Object.Tag.Equals(plan.DatumAxisRef.Object.Tag) ||
+                    !Ug11P2ReadSupport.PointNearArray(currentAxis.Start, plan.DatumAxisStartMm, Ug11P2ReadSupport.FrameToleranceMm) ||
+                    !Ug11P2ReadSupport.PointNearArray(currentAxis.End, plan.DatumAxisEndMm, Ug11P2ReadSupport.FrameToleranceMm))
+                    throw new M2ModelException("STALE_REVISION", "selected axis Line or linear Edge changed after angle DatumPlane preparation");
+                Ug11P2ReadSupport.ValidateAngleAxisLine(currentAxis, plan.DatumReferenceOrigin, plan.DatumReferenceNormal,
                     out plan.DatumAxisStartMm, out plan.DatumAxisEndMm);
-                plan.DatumAxisLine = currentLine;
-                feature = M3NxFeatureFactory.CreateAngleDatumPlane(state.Part, reference, currentLine, request.AngleDeg);
+                plan.DatumAxisRef = currentAxis;
+                feature = M3NxFeatureFactory.CreateAngleDatumPlane(state.Part, reference, currentAxis.Object, request.AngleDeg);
             }
         }
         else if (String.Equals(request.Mode, "two_lines", StringComparison.Ordinal))
         {
-            Line currentLine1 = Ug11P2ReadSupport.FindLineById(state.Part, request.Line1Id, "line1_id");
-            Line currentLine2 = Ug11P2ReadSupport.FindLineById(state.Part, request.Line2Id, "line2_id");
+            Ug11LinearReference currentLine1 = Ug11P2ReadSupport.FindLinearReferenceById(state.Part, request.Line1Id, "line1_id");
+            Ug11LinearReference currentLine2 = Ug11P2ReadSupport.FindLinearReferenceById(state.Part, request.Line2Id, "line2_id");
             double[] l1Start, l1End, l2Start, l2End, pOrigin, pNormal;
             Ug11P2ReadSupport.ValidateTwoLineDatumPlane(currentLine1, currentLine2,
                 out l1Start, out l1End, out l2Start, out l2End, out pOrigin, out pNormal);
-            List<string> l1Sources = Ug11P2ReadSupport.LineSourceFeatureIds(state.Part, currentLine1);
-            List<string> l2Sources = Ug11P2ReadSupport.LineSourceFeatureIds(state.Part, currentLine2);
-            if (plan.DatumLine1 == null || plan.DatumLine2 == null ||
-                !currentLine1.Tag.Equals(plan.DatumLine1.Tag) || !currentLine2.Tag.Equals(plan.DatumLine2.Tag) ||
+            List<string> l1Sources = Ug11P2ReadSupport.LinearReferenceSourceFeatureIds(state.Part, currentLine1);
+            List<string> l2Sources = Ug11P2ReadSupport.LinearReferenceSourceFeatureIds(state.Part, currentLine2);
+            if (plan.DatumLine1Ref == null || plan.DatumLine2Ref == null ||
+                plan.DatumLine1Ref.Object == null || plan.DatumLine2Ref.Object == null ||
+                !currentLine1.Object.Tag.Equals(plan.DatumLine1Ref.Object.Tag) ||
+                !currentLine2.Object.Tag.Equals(plan.DatumLine2Ref.Object.Tag) ||
                 !Ug11P2ReadSupport.PointNearArray(ToPoint(l1Start), plan.DatumLine1StartMm, Ug11P2ReadSupport.DatumLinePlaneToleranceMm) ||
                 !Ug11P2ReadSupport.PointNearArray(ToPoint(l1End), plan.DatumLine1EndMm, Ug11P2ReadSupport.DatumLinePlaneToleranceMm) ||
                 !Ug11P2ReadSupport.PointNearArray(ToPoint(l2Start), plan.DatumLine2StartMm, Ug11P2ReadSupport.DatumLinePlaneToleranceMm) ||
@@ -1408,10 +1416,10 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                 !Ug11P2ReadSupport.UnitVectorsNearUnoriented(pNormal, plan.DatumTwoLineExpectedNormal, Ug11P2ReadSupport.DatumLineDirectionTolerance) ||
                 !Ug11P2ReadSupport.StringListsEqual(l1Sources, plan.DatumLine1SourceFeatureIds) ||
                 !Ug11P2ReadSupport.StringListsEqual(l2Sources, plan.DatumLine2SourceFeatureIds))
-                throw new M2ModelException("STALE_REVISION", "selected Lines changed after two-line DatumPlane preparation");
-            plan.DatumLine1 = currentLine1;
-            plan.DatumLine2 = currentLine2;
-            feature = M3NxFeatureFactory.CreateTwoLineDatumPlane(state.Part, currentLine1, currentLine2);
+                throw new M2ModelException("STALE_REVISION", "selected Lines or linear Edges changed after two-line DatumPlane preparation");
+            plan.DatumLine1Ref = currentLine1;
+            plan.DatumLine2Ref = currentLine2;
+            feature = M3NxFeatureFactory.CreateTwoLineDatumPlane(state.Part, currentLine1.Object, currentLine2.Object);
         }
         else
         {
@@ -1439,6 +1447,8 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
 
         if (!StringDictionariesEqual(plan.BodySignaturesBefore, Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part)))
             throw new M2ModelException("M3_DATUM_PLANE_CHANGED_BODY", "native DatumPlane unexpectedly changed body geometry");
+
+        SimpleFeatureVerification.RefreshViews(state.Part);
 
         List<object> bodiesNow = Ug11NativeInventory.Bodies(state.Part);
         Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -1493,10 +1503,13 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                     !String.Equals(currentFace.BodyId, plan.SupportFace.BodyId, StringComparison.Ordinal) ||
                     (request.SupportFaceTag != null && !currentFace.Face.Tag.Equals(plan.SupportFace.Face.Tag)))
                     throw new M2ModelException("STALE_REVISION", "selected support face changed after sketch preparation");
-                Ug11P2ReadSupport.ValidateFrameOnFace(currentFace, request.OriginMm, request.Normal);
+                double[] projectedOrigin = (double[])request.OriginMm.Clone();
+                Ug11P2ReadSupport.ValidateFrameOnFace(currentFace, projectedOrigin, request.Normal);
+                request.OriginMm = projectedOrigin;
+                plan.SupportFrameOrigin = (double[])projectedOrigin.Clone();
                 Plane supportPlane;
                 sketch = M3NxFeatureFactory.CreateSketchOnFace(state.Part, currentFace.Face,
-                    ToPoint(request.OriginMm), ToVector(request.XAxis), ToVector(request.Normal), out supportPlane);
+                    ToPoint(projectedOrigin), ToVector(request.XAxis), ToVector(request.Normal), out supportPlane);
                 plan.SupportFace = currentFace;
                 plan.SupportPlane = supportPlane;
             }
@@ -1541,6 +1554,7 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
             bool geometryOnly = request.ConstraintMode == "geometry_only";
             HashSet<string> seenExprNames = new HashSet<string>(StringComparer.Ordinal);
             HashSet<Tag> seenExprTags = new HashSet<Tag>();
+            List<Curve> deferredReferenceCurves = new List<Curve>();
 
             foreach (M3SketchGeometryRequest geom in request.Geometries)
             {
@@ -1606,8 +1620,18 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                     RecordCreatedDimensions(prim, created.DrivingDimensions, created.DrivingDimensionRoles,
                         null, seenExprNames, seenExprTags);
                 }
+                if (geom.IsReference && prim.Curves != null && prim.Curves.Length > 0)
+                {
+                    for (int ci = 0; ci < prim.Curves.Length; ci++)
+                    {
+                        if (prim.Curves[ci] != null) deferredReferenceCurves.Add(prim.Curves[ci]);
+                    }
+                }
                 plan.Primitives.Add(prim);
             }
+
+            if (deferredReferenceCurves.Count > 0)
+                V2SketchFactory.MarkAsReference(state.Part, sketch, deferredReferenceCurves.ToArray());
 
             foreach (M3SketchGeometryRequest geom in request.Geometries)
             {
@@ -1691,7 +1715,7 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
             // NX 11 may compact deleted feature timestamp gaps when SketchInPlaceBuilder2 commits,
             // updating the timestamp suffix in the Tag-verified support feature/face JournalIdentifier.
             if (datumPlaneMode && plan.SupportDatumFeature != null)
-                plan.SupportObjectId = Ug11P2ReadSupport.RequiredJournalId(plan.SupportDatumFeature, "sketch support DatumPlane feature");
+                plan.SupportObjectId = FormatDatumPlaneReferenceId(plan.SupportDatumPlane, plan.SupportDatumFeature);
             else if ((explicitFaceMode || selectorFaceMode) && plan.SupportFace != null && plan.SupportFace.Face != null)
                 plan.SupportObjectId = Ug11P2ReadSupport.RequiredJournalId(plan.SupportFace.Face, "sketch support Face");
 
@@ -1731,6 +1755,7 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
 
             int finalDof;
             Sketch.Status finalStatus = sketch.GetStatus(out finalDof);
+            SimpleFeatureVerification.RefreshViews(state.Part);
             List<object> bodiesNow = Ug11NativeInventory.Bodies(state.Part);
             Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
             result.Add("sketch_id", plan.SketchId);
@@ -2862,7 +2887,7 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                 copy.AxisLineId != null || copy.DistanceMm != 0.0 || copy.AngleDeg != 0.0)
                 throw new M2ModelException("INVALID_REQUEST", "two_lines DatumPlane requires line1_id and line2_id only");
             if (String.Equals(copy.Line1Id, copy.Line2Id, StringComparison.Ordinal))
-                throw new M2ModelException("INVALID_REQUEST", "line1_id and line2_id must identify two distinct Lines");
+                throw new M2ModelException("INVALID_REQUEST", "line1_id and line2_id must identify two distinct Lines or linear Edges");
         }
         else
         {
@@ -2898,7 +2923,9 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
             double exprDist = Convert.ToDouble(def["native_expression_distance_mm"], CultureInfo.InvariantCulture);
             bool supportOk = String.IsNullOrWhiteSpace(req.SupportFaceId)
                 ? (String.Equals(Convert.ToString(def["support_kind"], CultureInfo.InvariantCulture), "DATUM_PLANE", StringComparison.Ordinal) &&
-                   String.Equals(Convert.ToString(def["support_datum_plane_id"], CultureInfo.InvariantCulture), req.SupportDatumPlaneId, StringComparison.Ordinal))
+                   DatumPlaneReferenceIdMatches(
+                       Convert.ToString(def["support_datum_plane_id"], CultureInfo.InvariantCulture),
+                       req.SupportDatumPlaneId, plan.DatumReferencePlane, plan.DatumReferenceFeature))
                 : (String.Equals(Convert.ToString(def["support_kind"], CultureInfo.InvariantCulture), "FACE", StringComparison.Ordinal) &&
                    String.Equals(Convert.ToString(def["support_face_id"], CultureInfo.InvariantCulture), req.SupportFaceId, StringComparison.Ordinal) &&
                    (req.SupportFaceTag == null || String.Equals(Convert.ToString(def["support_face_tag"], CultureInfo.InvariantCulture), req.SupportFaceTag, StringComparison.Ordinal)));
@@ -2923,13 +2950,19 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
             double requestedDeg = Convert.ToDouble(def["requested_angle_deg"], CultureInfo.InvariantCulture);
             bool supportOk = String.IsNullOrWhiteSpace(req.SupportFaceId)
                 ? (String.Equals(Convert.ToString(def["support_kind"], CultureInfo.InvariantCulture), "DATUM_PLANE", StringComparison.Ordinal) &&
-                   String.Equals(Convert.ToString(def["support_datum_plane_id"], CultureInfo.InvariantCulture), req.SupportDatumPlaneId, StringComparison.Ordinal))
+                   DatumPlaneReferenceIdMatches(
+                       Convert.ToString(def["support_datum_plane_id"], CultureInfo.InvariantCulture),
+                       req.SupportDatumPlaneId, plan.DatumReferencePlane, plan.DatumReferenceFeature))
                 : (String.Equals(Convert.ToString(def["support_kind"], CultureInfo.InvariantCulture), "FACE", StringComparison.Ordinal) &&
                    String.Equals(Convert.ToString(def["support_face_id"], CultureInfo.InvariantCulture), req.SupportFaceId, StringComparison.Ordinal) &&
                    (req.SupportFaceTag == null || String.Equals(Convert.ToString(def["support_face_tag"], CultureInfo.InvariantCulture), req.SupportFaceTag, StringComparison.Ordinal)));
             double[] actualNormal = Ug11P2ReadSupport.ReadNumberArray(def["normal"], 3);
+            string actualAxisId = def.ContainsKey("axis_line_id")
+                ? Convert.ToString(def["axis_line_id"], CultureInfo.InvariantCulture) : null;
+            string actualAxisTag = def.ContainsKey("axis_line_tag")
+                ? Convert.ToString(def["axis_line_tag"], CultureInfo.InvariantCulture) : null;
             return supportOk &&
-                String.Equals(Convert.ToString(def["axis_line_id"], CultureInfo.InvariantCulture), req.AxisLineId, StringComparison.Ordinal) &&
+                LinearReferenceIdMatches(actualAxisId, actualAxisTag, req.AxisLineId, plan.DatumAxisRef) &&
                 BoolFlag(def, "parent_reference_matches") &&
                 BoolFlag(def, "native_reference_geometry") &&
                 BoolFlag(def, "normal_matches_angle") &&
@@ -2940,20 +2973,110 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                 actualNormal != null &&
                 Ug11P2ReadSupport.VectorNearArray(actualNormal, plan.DatumExpectedNormal, Ug11P2ReadSupport.VectorTolerance);
         }
-        string actualLine1Id = Convert.ToString(def["line1_id"], CultureInfo.InvariantCulture);
-        string actualLine2Id = Convert.ToString(def["line2_id"], CultureInfo.InvariantCulture);
-        bool sameOrder = String.Equals(actualLine1Id, req.Line1Id, StringComparison.Ordinal) &&
-            String.Equals(actualLine2Id, req.Line2Id, StringComparison.Ordinal);
-        bool reverseOrder = String.Equals(actualLine1Id, req.Line2Id, StringComparison.Ordinal) &&
-            String.Equals(actualLine2Id, req.Line1Id, StringComparison.Ordinal);
+        string actualLine1Id = def.ContainsKey("line1_id")
+            ? Convert.ToString(def["line1_id"], CultureInfo.InvariantCulture) : null;
+        string actualLine2Id = def.ContainsKey("line2_id")
+            ? Convert.ToString(def["line2_id"], CultureInfo.InvariantCulture) : null;
+        string actualLine1Tag = def.ContainsKey("line1_tag")
+            ? Convert.ToString(def["line1_tag"], CultureInfo.InvariantCulture) : null;
+        string actualLine2Tag = def.ContainsKey("line2_tag")
+            ? Convert.ToString(def["line2_tag"], CultureInfo.InvariantCulture) : null;
+        bool sameOrder = LinearReferenceIdMatches(actualLine1Id, actualLine1Tag, req.Line1Id, plan.DatumLine1Ref) &&
+            LinearReferenceIdMatches(actualLine2Id, actualLine2Tag, req.Line2Id, plan.DatumLine2Ref);
+        bool reverseOrder = !sameOrder &&
+            LinearReferenceIdMatches(actualLine1Id, actualLine1Tag, req.Line2Id, plan.DatumLine2Ref) &&
+            LinearReferenceIdMatches(actualLine2Id, actualLine2Tag, req.Line1Id, plan.DatumLine1Ref);
+        double[] actualL1Start = def.ContainsKey("line1_start_mm") ? Ug11P2ReadSupport.ReadNumberArray(def["line1_start_mm"], 3) : null;
+        double[] actualL1End = def.ContainsKey("line1_end_mm") ? Ug11P2ReadSupport.ReadNumberArray(def["line1_end_mm"], 3) : null;
+        double[] actualL2Start = def.ContainsKey("line2_start_mm") ? Ug11P2ReadSupport.ReadNumberArray(def["line2_start_mm"], 3) : null;
+        double[] actualL2End = def.ContainsKey("line2_end_mm") ? Ug11P2ReadSupport.ReadNumberArray(def["line2_end_mm"], 3) : null;
+        bool endpointsMatch = (sameOrder || reverseOrder) &&
+            actualL1Start != null && actualL1End != null && actualL2Start != null && actualL2End != null &&
+            (sameOrder
+                ? (LinearEndpointsMatchUnoriented(actualL1Start, actualL1End, plan.DatumLine1StartMm, plan.DatumLine1EndMm) &&
+                   LinearEndpointsMatchUnoriented(actualL2Start, actualL2End, plan.DatumLine2StartMm, plan.DatumLine2EndMm))
+                : (LinearEndpointsMatchUnoriented(actualL1Start, actualL1End, plan.DatumLine2StartMm, plan.DatumLine2EndMm) &&
+                   LinearEndpointsMatchUnoriented(actualL2Start, actualL2End, plan.DatumLine1StartMm, plan.DatumLine1EndMm)));
         double[] twoLineNormal = Ug11P2ReadSupport.ReadNumberArray(def["normal"], 3);
         return (sameOrder || reverseOrder) &&
+            endpointsMatch &&
             BoolFlag(def, "native_reference_geometry") &&
             BoolFlag(def, "parent_reference_matches") &&
             BoolFlag(def, "all_line_endpoints_on_native_plane") &&
             BoolFlag(def, "normal_matches_plane_unoriented") &&
             twoLineNormal != null &&
             Ug11P2ReadSupport.UnitVectorsNearUnoriented(twoLineNormal, plan.DatumTwoLineExpectedNormal, Ug11P2ReadSupport.DatumLineDirectionTolerance);
+    }
+
+    private static string FormatDatumPlaneReferenceId(DatumPlane datum, Feature feature)
+    {
+        return Ug11P2ReadSupport.FormatDatumPlaneReferenceId(datum, feature);
+    }
+
+    private static bool DatumPlaneReferenceIdMatches(string actualId, string requestedId, DatumPlane datum, Feature feature)
+    {
+        if (String.IsNullOrWhiteSpace(actualId)) return false;
+        if (!Ug11P2ReadSupport.DatumPlaneReferenceIdMatches(datum, feature, actualId, null))
+            return false;
+        if (String.IsNullOrWhiteSpace(requestedId))
+            return true;
+        return Ug11P2ReadSupport.DatumPlaneReferenceIdMatches(datum, feature, requestedId, actualId);
+    }
+
+    private static bool LinearReferenceIdMatches(string actualId, string actualTag, string requestedId, Ug11LinearReference resolvedRef)
+    {
+        if (String.IsNullOrWhiteSpace(actualId)) return false;
+        string expectedTag = (resolvedRef != null && resolvedRef.Object != null)
+            ? ((uint)resolvedRef.Object.Tag).ToString(CultureInfo.InvariantCulture)
+            : null;
+        bool hasActualTag = !String.IsNullOrWhiteSpace(actualTag);
+        if (expectedTag != null && hasActualTag &&
+            !String.Equals(actualTag, expectedTag, StringComparison.Ordinal))
+            return false;
+
+        bool actualMatchesResolved = resolvedRef == null;
+        if (resolvedRef != null)
+        {
+            if (!String.IsNullOrEmpty(resolvedRef.Id) && String.Equals(actualId, resolvedRef.Id, StringComparison.Ordinal))
+                actualMatchesResolved = true;
+            else if (resolvedRef.Object != null)
+            {
+                string jid = resolvedRef.Object.JournalIdentifier;
+                if (!String.IsNullOrEmpty(jid) && String.Equals(actualId, jid, StringComparison.Ordinal))
+                    actualMatchesResolved = true;
+                else if (expectedTag != null && String.Equals(actualId, "tag:" + expectedTag, StringComparison.OrdinalIgnoreCase))
+                    actualMatchesResolved = true;
+            }
+        }
+        if (!actualMatchesResolved) return false;
+
+        if (!String.IsNullOrWhiteSpace(requestedId))
+        {
+            if (requestedId.StartsWith("tag:", StringComparison.OrdinalIgnoreCase))
+            {
+                string requestedTag = requestedId.Substring(4).Trim();
+                if (String.IsNullOrEmpty(requestedTag) || !hasActualTag ||
+                    !String.Equals(actualTag, requestedTag, StringComparison.Ordinal))
+                    return false;
+                if (expectedTag != null && !String.Equals(expectedTag, requestedTag, StringComparison.Ordinal))
+                    return false;
+                return true;
+            }
+            if (!String.Equals(actualId, requestedId, StringComparison.Ordinal))
+                return false;
+        }
+        return true;
+    }
+
+    private static bool LinearEndpointsMatchUnoriented(double[] actualStart, double[] actualEnd,
+        double[] expectedStart, double[] expectedEnd)
+    {
+        if (actualStart == null || actualEnd == null || expectedStart == null || expectedEnd == null)
+            return false;
+        return (Ug11P2ReadSupport.PointNearArray(ToPoint(actualStart), expectedStart, Ug11P2ReadSupport.DatumLinePlaneToleranceMm) &&
+                Ug11P2ReadSupport.PointNearArray(ToPoint(actualEnd), expectedEnd, Ug11P2ReadSupport.DatumLinePlaneToleranceMm)) ||
+               (Ug11P2ReadSupport.PointNearArray(ToPoint(actualStart), expectedEnd, Ug11P2ReadSupport.DatumLinePlaneToleranceMm) &&
+                Ug11P2ReadSupport.PointNearArray(ToPoint(actualEnd), expectedStart, Ug11P2ReadSupport.DatumLinePlaneToleranceMm));
     }
 
     private static bool BoolFlag(Dictionary<string, object> record, string key)
@@ -2967,8 +3090,8 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
         object raw;
         if (report == null || !report.TryGetValue("status", out raw) || raw == null) return false;
         string status = Convert.ToString(raw, CultureInfo.InvariantCulture);
-        if (status != "EMPTY" && status != "OPEN_GEOMETRY" && status != "VALID_CLOSED_PROFILES") return false;
-        if (status == "EMPTY") return true;
+        if (status != "EMPTY" && status != "REFERENCE_ONLY" && status != "OPEN_GEOMETRY" && status != "VALID_CLOSED_PROFILES") return false;
+        if (status == "EMPTY" || status == "REFERENCE_ONLY") return true;
         object intersections;
         if (!report.TryGetValue("native_intersection_check", out intersections) || intersections == null) return false;
         string intersectionStatus = Convert.ToString(intersections, CultureInfo.InvariantCulture);
@@ -3019,7 +3142,7 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
         bool hasV2Curves = false;
         foreach (M3SketchGeometryRequest geom in plan.SketchRequest.Geometries)
         {
-            if (geom.Type != "line" && geom.Type != "rectangle" && geom.Type != "circle")
+            if (geom.IsReference || (geom.Type != "line" && geom.Type != "rectangle" && geom.Type != "circle"))
             {
                 hasV2Curves = true;
                 break;
@@ -3059,8 +3182,13 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
         }
         else if (plan.SupportKind == "DATUM_PLANE")
         {
-            if (!String.Equals(Convert.ToString(assoc["datum_plane_id"], CultureInfo.InvariantCulture), plan.SupportObjectId, StringComparison.Ordinal) ||
-                !BoolFlag(assoc, "native_feature_parent"))
+            string actualDatumId = assoc.ContainsKey("datum_plane_id")
+                ? Convert.ToString(assoc["datum_plane_id"], CultureInfo.InvariantCulture) : null;
+            bool idMatches = DatumPlaneReferenceIdMatches(actualDatumId, plan.SupportObjectId,
+                plan.SupportDatumPlane, plan.SupportDatumFeature) ||
+                (plan.SketchRequest != null && DatumPlaneReferenceIdMatches(actualDatumId,
+                    plan.SketchRequest.SupportDatumPlaneId, plan.SupportDatumPlane, plan.SupportDatumFeature));
+            if (!idMatches || !BoolFlag(assoc, "native_feature_parent"))
                 throw new M2ModelException("M3_SUPPORT_ASSOCIATION_INVALID", "sketch datum_plane_id or parent association mismatch");
         }
     }
@@ -3531,8 +3659,8 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
             {
                 if (geometry.Degree != 3 || geometry.EndpointCondition != "unconstrained" ||
                     geometry.InterpolationPointsMm == null || geometry.InterpolationPointsMm.Length < 4 ||
-                    geometry.InterpolationPointsMm.Length > 32)
-                    throw new M2ModelException("INVALID_REQUEST", "spline requires degree 3, unconstrained endpoints, and 4 through 32 interpolation points");
+                    geometry.InterpolationPointsMm.Length > 256)
+                    throw new M2ModelException("INVALID_REQUEST", "spline requires degree 3, unconstrained endpoints, and 4 through 256 interpolation points");
                 for (int i = 0; i < geometry.InterpolationPointsMm.Length; i++)
                 {
                     double[] pt = geometry.InterpolationPointsMm[i];
@@ -3564,6 +3692,7 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
             Dictionary<string, object> item = new Dictionary<string, object>(StringComparer.Ordinal);
             item.Add("id", g.Id);
             item.Add("type", g.Type);
+            if (g.IsReference) item.Add("is_reference", true);
             if (g.Type == "line")
             {
                 item.Add("start_mm", Ug11P2ReadSupport.NumberList(g.StartMm));
@@ -3745,7 +3874,8 @@ public sealed partial class M2OpenModelAdapter : IM3OperationAdapter, IM2Feature
                     SweepDeg = g.SweepDeg,
                     InterpolationPointsMm = pts,
                     Degree = g.Degree,
-                    EndpointCondition = g.EndpointCondition
+                    EndpointCondition = g.EndpointCondition,
+                    IsReference = g.IsReference
                 });
             }
         }

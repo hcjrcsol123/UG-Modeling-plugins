@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using NXOpen;
 using NXOpen.UF;
 using NXOpen.Utilities;
@@ -14,11 +15,29 @@ public static class V2SketchFactory
         if (part == null) throw new ArgumentNullException("part");
         if (sketch == null) throw new ArgumentNullException("sketch");
         if (geometry == null) throw new ArgumentNullException("geometry");
-        if (geometry.Type == "arc") return CreateArc(part, sketch, geometry);
-        if (geometry.Type == "ellipse") return CreateEllipse(part, sketch, geometry, false);
-        if (geometry.Type == "elliptical_arc") return CreateEllipse(part, sketch, geometry, true);
-        if (geometry.Type == "spline") return CreateSpline(part, sketch, geometry);
-        throw new ArgumentException("Unsupported V2 sketch geometry type " + geometry.Type, "geometry");
+        Curve created;
+        if (geometry.Type == "arc") created = CreateArc(part, sketch, geometry);
+        else if (geometry.Type == "ellipse") created = CreateEllipse(part, sketch, geometry, false);
+        else if (geometry.Type == "elliptical_arc") created = CreateEllipse(part, sketch, geometry, true);
+        else if (geometry.Type == "spline") created = CreateSpline(part, sketch, geometry);
+        else throw new ArgumentException("Unsupported V2 sketch geometry type " + geometry.Type, "geometry");
+        if (geometry.IsReference) MarkAsReference(part, sketch, created);
+        return created;
+    }
+
+    /// <summary>Marks one or more sketch curves as reference curves using NX's dual-SDK ConvertToFromReferenceBuilder.</summary>
+    public static void MarkAsReference(Part part, Sketch sketch, params Curve[] curves)
+    {
+        if (part == null) throw new ArgumentNullException("part");
+        if (sketch == null) throw new ArgumentNullException("sketch");
+        if (curves == null || curves.Length == 0) return;
+        List<NXObject> inputs = new List<NXObject>();
+        for (int i = 0; i < curves.Length; i++)
+        {
+            if (curves[i] != null) inputs.Add(curves[i]);
+        }
+        if (inputs.Count == 0) return;
+        V2SketchReferenceConversionFactory.Execute(part, sketch, inputs.ToArray(), "reference");
     }
 
     private static Arc CreateArc(Part part, Sketch sketch, M3SketchGeometryRequest geometry)

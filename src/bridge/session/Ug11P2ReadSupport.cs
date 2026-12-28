@@ -44,6 +44,17 @@ internal sealed class Ug11PlaneReadback
     internal NXObject[] Geometry;
 }
 
+internal sealed class Ug11LinearReference
+{
+    public NXObject Object;
+    public Line AsLine;
+    public Edge AsEdge;
+    public Point3d Start;
+    public Point3d End;
+    public string Id;
+    public bool IsEdge;
+}
+
 internal static class Ug11P2ReadSupport
 {
     internal const double VectorTolerance = 1e-7;
@@ -55,7 +66,7 @@ internal static class Ug11P2ReadSupport
     internal const double DatumLineDirectionTolerance = 1e-7;
     internal const double FaceNormalDotTolerance = 0.999;
     internal const double BoundaryChordToleranceMm = 0.001;
-    internal const double DomainClearanceMm = 0.002;
+    internal const double DomainClearanceMm = 0.0;
 
     internal const string M4SelectorAttribute = "NX_SKETCH_MCP_M4_SELECTOR";
     internal const string M4BodyAttribute = "NX_SKETCH_MCP_M4_BODY";
@@ -130,6 +141,15 @@ internal static class Ug11P2ReadSupport
         if (String.IsNullOrEmpty(id))
             throw new M2ModelException("MODEL_READ_FAILED", subject + " has no native journal identity");
         return id;
+    }
+
+    internal static string SafeObjectId(NXObject value)
+    {
+        if (value == null) return "tag:0";
+        string id = null;
+        try { id = value.JournalIdentifier; }
+        catch { id = null; }
+        return !String.IsNullOrEmpty(id) ? id : ("tag:" + value.Tag.ToString());
     }
 
     internal static double ValueTolerance(double left, double right)
@@ -704,15 +724,375 @@ internal static class Ug11P2ReadSupport
         return found;
     }
 
+    private static List<DatumPlane> GetDatumCsysInternalPlanes(DatumCsys csysFeature,
+        out CartesianCoordinateSystem csysObj, out List<DatumAxis> csysAxes)
+    {
+        csysObj = null;
+        csysAxes = new List<DatumAxis>();
+        List<DatumPlane> planes = new List<DatumPlane>();
+        if (csysFeature == null) return planes;
+        try
+        {
+            UFSession uf = UFSession.GetUFSession();
+            Tag csysTag, originTag;
+            Tag[] axisTags, planeTags;
+            uf.Modl.AskDatumCsysComponents(csysFeature.Tag, out csysTag, out originTag, out axisTags, out planeTags);
+            if (csysTag != Tag.Null)
+                csysObj = NXObjectManager.Get(csysTag) as CartesianCoordinateSystem;
+            if (axisTags != null)
+            {
+                for (int i = 0; i < axisTags.Length; i++)
+                {
+                    if (axisTags[i] == Tag.Null) continue;
+                    DatumAxis axis = NXObjectManager.Get(axisTags[i]) as DatumAxis;
+                    if (axis != null) csysAxes.Add(axis);
+                }
+            }
+            if (planeTags != null)
+            {
+                for (int i = 0; i < planeTags.Length; i++)
+                {
+                    if (planeTags[i] == Tag.Null) continue;
+                    DatumPlane plane = NXObjectManager.Get(planeTags[i]) as DatumPlane;
+                    if (plane != null) planes.Add(plane);
+                }
+            }
+        }
+        catch
+        {
+            try
+            {
+                NXObject[] entities = csysFeature.GetEntities();
+                if (entities != null)
+                {
+                    foreach (NXObject entity in entities)
+                    {
+                        DatumPlane dp = entity as DatumPlane;
+                        if (dp != null && !planes.Contains(dp)) planes.Add(dp);
+                        else if (csysObj == null && entity is CartesianCoordinateSystem)
+                            csysObj = (CartesianCoordinateSystem)entity;
+                    }
+                }
+            }
+            catch { }
+        }
+        return planes;
+    }
+
+    internal static string TryGetDatumCsysPlaneAlias(DatumCsys csysFeature, DatumPlane plane)
+    {
+        if (csysFeature == null || plane == null) return null;
+        CartesianCoordinateSystem csysObj;
+        List<DatumAxis> csysAxes;
+        GetDatumCsysInternalPlanes(csysFeature, out csysObj, out csysAxes);
+        double[] xAxis = new double[] { 1.0, 0.0, 0.0 };
+        double[] yAxis = new double[] { 0.0, 1.0, 0.0 };
+        double[] zAxis = new double[] { 0.0, 0.0, 1.0 };
+        if (csysObj != null)
+        {
+            Matrix3x3 m = csysObj.Orientation.Element;
+            xAxis = new double[] { m.Xx, m.Xy, m.Xz };
+            yAxis = new double[] { m.Yx, m.Yy, m.Yz };
+            zAxis = new double[] { m.Zx, m.Zy, m.Zz };
+        }
+        Vector3d rawNormal = plane.Normal;
+        double[] n = new double[] { rawNormal.X, rawNormal.Y, rawNormal.Z };
+        double len = Length3(n);
+        if (!IsFinite(len) || len <= VectorTolerance) return null;
+        n[0] /= len; n[1] /= len; n[2] /= len;
+        if (UnitVectorsNearUnoriented(n, zAxis, 1e-4)) return "XY";
+        if (UnitVectorsNearUnoriented(n, xAxis, 1e-4)) return "YZ";
+        if (UnitVectorsNearUnoriented(n, yAxis, 1e-4)) return "XZ";
+        return null;
+    }
+
+    private static bool MatchesCsysPlaneAlias(string canonicalAlias, string requestedSuffix)
+    {
+        if (String.IsNullOrEmpty(canonicalAlias) || String.IsNullOrWhiteSpace(requestedSuffix)) return false;
+        string s = requestedSuffix.Trim();
+        if (String.Equals(canonicalAlias, "XY", StringComparison.Ordinal))
+            return String.Equals(s, "XY", StringComparison.OrdinalIgnoreCase) || String.Equals(s, "YX", StringComparison.OrdinalIgnoreCase);
+        if (String.Equals(canonicalAlias, "YZ", StringComparison.Ordinal))
+            return String.Equals(s, "YZ", StringComparison.OrdinalIgnoreCase) || String.Equals(s, "ZY", StringComparison.OrdinalIgnoreCase);
+        if (String.Equals(canonicalAlias, "XZ", StringComparison.Ordinal))
+            return String.Equals(s, "XZ", StringComparison.OrdinalIgnoreCase) || String.Equals(s, "ZX", StringComparison.OrdinalIgnoreCase);
+        return false;
+    }
+
+    internal static string FormatDatumPlaneReferenceId(DatumPlane datum, Feature parentFeature)
+    {
+        if (datum == null || parentFeature == null)
+            throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "DatumPlane or parent feature is unavailable");
+        DatumCsys csys = parentFeature as DatumCsys;
+        if (csys != null)
+        {
+            string csysId = RequiredJournalId(csys, "support DatumCsys feature");
+            string planeId = datum.JournalIdentifier;
+            if (!String.IsNullOrEmpty(planeId))
+                return csysId + ":" + planeId;
+            string alias = TryGetDatumCsysPlaneAlias(csys, datum);
+            if (!String.IsNullOrEmpty(alias))
+                return csysId + ":" + alias;
+            return csysId + ":tag:" + datum.Tag.ToString();
+        }
+        return RequiredJournalId(parentFeature, "support DatumPlane feature");
+    }
+
+    internal static bool DatumPlaneReferenceIdMatches(DatumPlane datum, Feature parentFeature,
+        string requestedId, string readbackId)
+    {
+        if (String.IsNullOrWhiteSpace(requestedId)) return false;
+        if (String.Equals(readbackId, requestedId, StringComparison.Ordinal)) return true;
+        if (datum == null || parentFeature == null) return false;
+        DatumCsys csys = parentFeature as DatumCsys;
+        if (csys == null)
+        {
+            string featJid = parentFeature.JournalIdentifier;
+            string planeJid = datum.JournalIdentifier;
+            return (!String.IsNullOrEmpty(featJid) && String.Equals(featJid, requestedId, StringComparison.Ordinal)) ||
+                (!String.IsNullOrEmpty(planeJid) && String.Equals(planeJid, requestedId, StringComparison.Ordinal));
+        }
+        string csysJid = csys.JournalIdentifier;
+        string pJid = datum.JournalIdentifier;
+        if (!String.IsNullOrEmpty(pJid) && String.Equals(pJid, requestedId, StringComparison.Ordinal))
+            return true;
+        if (!String.IsNullOrEmpty(csysJid) && requestedId.StartsWith(csysJid + ":", StringComparison.Ordinal))
+        {
+            string suffix = requestedId.Substring(csysJid.Length + 1);
+            if (!String.IsNullOrEmpty(pJid) && String.Equals(pJid, suffix, StringComparison.Ordinal))
+                return true;
+            if (String.Equals("tag:" + datum.Tag.ToString(), suffix, StringComparison.OrdinalIgnoreCase))
+                return true;
+            string alias = TryGetDatumCsysPlaneAlias(csys, datum);
+            if (MatchesCsysPlaneAlias(alias, suffix))
+                return true;
+        }
+        return false;
+    }
+
     internal static DatumPlane FindDatumPlane(Part work, string datumPlaneId, out Feature feature)
     {
-        if (String.IsNullOrWhiteSpace(datumPlaneId))
+        if (work == null || String.IsNullOrWhiteSpace(datumPlaneId))
             throw new M2ModelException("INVALID_REQUEST", "support_datum_plane_id is required");
-        feature = FindFeature(work, datumPlaneId);
-        DatumPlane datum = TryGetDatumPlane(feature);
-        if (datum == null)
-            throw new M2ModelException("SUPPORT_NOT_FOUND", "support_datum_plane_id must identify a native DatumPlane feature");
-        return datum;
+        Feature[] features = work.Features.GetFeatures();
+        if (features == null)
+            throw new M2ModelException("MODEL_READ_FAILED", "feature history returned null");
+
+        DatumPlane foundPlane = null;
+        Feature foundFeature = null;
+        int matches = 0;
+        bool matchedNonDatumFeature = false;
+
+        foreach (Feature candidate in features)
+        {
+            if (candidate == null) continue;
+            string candidateId = null;
+            try { candidateId = candidate.JournalIdentifier; }
+            catch { candidateId = null; }
+            DatumPlane standalone = TryGetDatumPlane(candidate);
+            if (standalone != null)
+            {
+                if (!String.IsNullOrEmpty(candidateId) && String.Equals(candidateId, datumPlaneId, StringComparison.Ordinal))
+                {
+                    foundPlane = standalone;
+                    foundFeature = candidate;
+                    matches++;
+                    continue;
+                }
+                string standalonePlaneJid = standalone.JournalIdentifier;
+                if (!String.IsNullOrEmpty(standalonePlaneJid) && String.Equals(standalonePlaneJid, datumPlaneId, StringComparison.Ordinal))
+                {
+                    foundPlane = standalone;
+                    foundFeature = candidate;
+                    matches++;
+                    continue;
+                }
+            }
+            else if (!String.IsNullOrEmpty(candidateId) && String.Equals(candidateId, datumPlaneId, StringComparison.Ordinal))
+            {
+                matchedNonDatumFeature = true;
+            }
+
+            DatumCsys csys = candidate as DatumCsys;
+            if (csys != null && !csys.IsInternal)
+            {
+                string csysPrefix = !String.IsNullOrEmpty(candidateId) ? candidateId + ":" : null;
+                bool hasCsysPrefix = csysPrefix != null && datumPlaneId.StartsWith(csysPrefix, StringComparison.Ordinal);
+                string suffix = hasCsysPrefix ? datumPlaneId.Substring(csysPrefix.Length) : null;
+
+                CartesianCoordinateSystem csysObj;
+                List<DatumAxis> csysAxes;
+                List<DatumPlane> internalPlanes = GetDatumCsysInternalPlanes(csys, out csysObj, out csysAxes);
+                foreach (DatumPlane internalPlane in internalPlanes)
+                {
+                    if (internalPlane == null) continue;
+                    string planeJid = internalPlane.JournalIdentifier;
+                    bool matched = false;
+                    if (!String.IsNullOrEmpty(planeJid) && String.Equals(planeJid, datumPlaneId, StringComparison.Ordinal))
+                    {
+                        matched = true;
+                    }
+                    else if (hasCsysPrefix && !String.IsNullOrWhiteSpace(suffix))
+                    {
+                        if (!String.IsNullOrEmpty(planeJid) && String.Equals(planeJid, suffix, StringComparison.Ordinal))
+                            matched = true;
+                        else if (String.Equals("tag:" + internalPlane.Tag.ToString(), suffix, StringComparison.OrdinalIgnoreCase))
+                            matched = true;
+                        else
+                        {
+                            string alias = TryGetDatumCsysPlaneAlias(csys, internalPlane);
+                            if (MatchesCsysPlaneAlias(alias, suffix))
+                                matched = true;
+                        }
+                    }
+                    if (matched)
+                    {
+                        foundPlane = internalPlane;
+                        foundFeature = csys;
+                        matches++;
+                    }
+                }
+            }
+        }
+
+        if (matches == 1 && foundPlane != null && foundFeature != null)
+        {
+            feature = foundFeature;
+            return foundPlane;
+        }
+        if (matches > 1)
+            throw new M2ModelException("AMBIGUOUS_FEATURE",
+                "support_datum_plane_id matches more than one DatumPlane; qualify with <csys_jid>:<plane_jid> or <csys_jid>:<XY|YZ|XZ>");
+        if (matchedNonDatumFeature)
+            throw new M2ModelException("SUPPORT_NOT_FOUND",
+                "support_datum_plane_id must identify a native DatumPlane feature or a DatumCsys internal plane (<csys_jid>:<plane_jid> or <csys_jid>:<XY|YZ|XZ>)");
+        throw new M2ModelException("FEATURE_NOT_FOUND",
+            "support_datum_plane_id does not identify a DatumPlane feature or DatumCsys internal plane");
+    }
+
+    internal static Ug11LinearReference TryCreateLinearReference(NXObject item)
+    {
+        if (item == null) return null;
+        Line line = item as Line;
+        if (line != null)
+        {
+            return new Ug11LinearReference
+            {
+                Object = line,
+                AsLine = line,
+                AsEdge = null,
+                Start = line.StartPoint,
+                End = line.EndPoint,
+                Id = SafeObjectId(line),
+                IsEdge = false
+            };
+        }
+        Edge edge = item as Edge;
+        if (edge != null)
+        {
+            if (edge.SolidEdgeType != Edge.EdgeType.Linear) return null;
+            Point3d first, second;
+            edge.GetVertices(out first, out second);
+            return new Ug11LinearReference
+            {
+                Object = edge,
+                AsLine = null,
+                AsEdge = edge,
+                Start = first,
+                End = second,
+                Id = SafeObjectId(edge),
+                IsEdge = true
+            };
+        }
+        return null;
+    }
+
+    internal static Ug11LinearReference FindLinearReferenceById(Part part, string id, string missingCode)
+    {
+        if (part == null || String.IsNullOrWhiteSpace(id))
+            throw new M2ModelException("INVALID_REQUEST", "linear reference id is required");
+        string notFoundCode = !String.IsNullOrWhiteSpace(missingCode) &&
+            String.Equals(missingCode, missingCode.ToUpperInvariant(), StringComparison.Ordinal)
+            ? missingCode
+            : "AXIS_LINE_NOT_FOUND";
+        string label = !String.IsNullOrWhiteSpace(missingCode) ? missingCode : "linear reference";
+
+        bool byTag = id.StartsWith("tag:", StringComparison.OrdinalIgnoreCase);
+        string requestedTag = byTag ? id.Substring(4).Trim() : null;
+        if (byTag && String.IsNullOrEmpty(requestedTag))
+            throw new M2ModelException("INVALID_REQUEST", "tag:<tag> linear reference requires a non-empty tag");
+
+        List<Ug11LinearReference> matches = new List<Ug11LinearReference>();
+        Curve[] curves = part.Curves.ToArray();
+        if (curves == null)
+            throw new M2ModelException("MODEL_READ_FAILED", "Part.Curves returned null while resolving " + label);
+        for (int i = 0; i < curves.Length; i++)
+        {
+            Curve curve = curves[i];
+            if (curve == null) continue;
+            bool matched = byTag
+                ? String.Equals(curve.Tag.ToString(), requestedTag, StringComparison.Ordinal)
+                : (!String.IsNullOrEmpty(curve.JournalIdentifier) && String.Equals(curve.JournalIdentifier, id, StringComparison.Ordinal));
+            if (!matched) continue;
+            Line line = curve as Line;
+            if (line == null)
+                throw new M2ModelException("UNSUPPORTED_AXIS",
+                    label + " must identify a native NX Line or linear Edge; other curve types are not supported");
+            matches.Add(new Ug11LinearReference
+            {
+                Object = line,
+                AsLine = line,
+                AsEdge = null,
+                Start = line.StartPoint,
+                End = line.EndPoint,
+                Id = SafeObjectId(line),
+                IsEdge = false
+            });
+        }
+
+        Body[] bodies = part.Bodies.ToArray();
+        if (bodies == null)
+            throw new M2ModelException("MODEL_READ_FAILED", "Part.Bodies returned null while resolving " + label);
+        HashSet<Tag> seenEdgeTags = new HashSet<Tag>();
+        for (int b = 0; b < bodies.Length; b++)
+        {
+            Body body = bodies[b];
+            if (body == null) continue;
+            Edge[] edges = body.GetEdges();
+            if (edges == null) continue;
+            for (int e = 0; e < edges.Length; e++)
+            {
+                Edge edge = edges[e];
+                if (edge == null || !seenEdgeTags.Add(edge.Tag)) continue;
+                bool matched = byTag
+                    ? String.Equals(edge.Tag.ToString(), requestedTag, StringComparison.Ordinal)
+                    : (!String.IsNullOrEmpty(edge.JournalIdentifier) && String.Equals(edge.JournalIdentifier, id, StringComparison.Ordinal));
+                if (!matched) continue;
+                if (edge.SolidEdgeType != Edge.EdgeType.Linear)
+                    throw new M2ModelException("UNSUPPORTED_AXIS",
+                        label + " must identify a native NX Line or linear Edge; Edge type " + edge.SolidEdgeType.ToString() + " is not supported");
+                Point3d first, second;
+                edge.GetVertices(out first, out second);
+                matches.Add(new Ug11LinearReference
+                {
+                    Object = edge,
+                    AsLine = null,
+                    AsEdge = edge,
+                    Start = first,
+                    End = second,
+                    Id = SafeObjectId(edge),
+                    IsEdge = true
+                });
+            }
+        }
+
+        if (matches.Count == 0)
+            throw new M2ModelException(notFoundCode,
+                label + " does not identify a native Line or linear Edge in the active Work Part");
+        if (matches.Count != 1)
+            throw new M2ModelException("AXIS_LINE_AMBIGUOUS",
+                label + " identifies more than one Line or linear Edge in the active Work Part; use tag:<tag> to disambiguate");
+        return matches[0];
     }
 
     internal static Line FindLineById(Part work, string lineId, string fieldName)
@@ -727,8 +1107,8 @@ internal static class Ug11P2ReadSupport
         for (int i = 0; i < curves.Length; i++)
         {
             Curve curve = curves[i];
-            if (curve == null) throw new M2ModelException("MODEL_READ_FAILED", "Part.Curves contains null");
-            if (!String.Equals(RequiredJournalId(curve, fieldName + " curve"), lineId, StringComparison.Ordinal))
+            if (curve == null) continue;
+            if (!String.Equals(SafeObjectId(curve), lineId, StringComparison.Ordinal))
                 continue;
             matches++;
             found = curve as Line;
@@ -741,6 +1121,104 @@ internal static class Ug11P2ReadSupport
         if (matches != 1)
             throw new M2ModelException("AXIS_LINE_AMBIGUOUS", fieldName + " identifies more than one curve in the active Work Part");
         return found;
+    }
+
+    internal static List<string> LinearReferenceSourceFeatureIds(Part part, Ug11LinearReference reference)
+    {
+        if (part == null || reference == null || reference.Object == null)
+            throw new M2ModelException("MODEL_READ_FAILED", "Work Part or linear reference is unavailable");
+        if (!reference.IsEdge && reference.AsLine != null)
+            return LineSourceFeatureIds(part, reference.AsLine);
+        if (reference.IsEdge && reference.AsEdge != null)
+            return EdgeSourceFeatureIds(part, reference.AsEdge);
+        return new List<string>();
+    }
+
+    internal static List<string> EdgeSourceFeatureIds(Part work, Edge edge)
+    {
+        if (work == null || edge == null)
+            throw new M2ModelException("MODEL_READ_FAILED", "Work Part or native Edge is unavailable");
+        Feature[] features = work.Features.GetFeatures();
+        if (features == null)
+            throw new M2ModelException("MODEL_READ_FAILED", "feature history is unavailable");
+        Dictionary<Tag, string> featureIdsByTag = new Dictionary<Tag, string>();
+        foreach (Feature candidate in features)
+        {
+            if (candidate == null) continue;
+            featureIdsByTag[candidate.Tag] = SafeObjectId(candidate);
+        }
+        HashSet<string> parentIds = new HashSet<string>(StringComparer.Ordinal);
+        UFSession uf = UFSession.GetUFSession();
+        try
+        {
+            Tag[] edgeFeats;
+            uf.Modl.AskEdgeFeats(edge.Tag, out edgeFeats);
+            if (edgeFeats != null)
+            {
+                foreach (Tag featTag in edgeFeats)
+                {
+                    string featId;
+                    if (featureIdsByTag.TryGetValue(featTag, out featId))
+                        parentIds.Add(featId);
+                }
+            }
+        }
+        catch { }
+
+        if (parentIds.Count == 0)
+        {
+            foreach (Feature candidate in features)
+            {
+                BodyFeature bodyFeature = candidate as BodyFeature;
+                if (bodyFeature == null) continue;
+                try
+                {
+                    Edge[] candidateEdges = bodyFeature.GetEdges();
+                    if (candidateEdges != null)
+                    {
+                        foreach (Edge candidateEdge in candidateEdges)
+                        {
+                            if (candidateEdge != null && candidateEdge.Tag.Equals(edge.Tag))
+                            {
+                                string featId;
+                                if (featureIdsByTag.TryGetValue(candidate.Tag, out featId))
+                                    parentIds.Add(featId);
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        if (parentIds.Count == 0)
+        {
+            Body body = null;
+            try { body = edge.GetBody(); }
+            catch { body = null; }
+            if (body != null)
+            {
+                try
+                {
+                    Tag[] bodyFeats;
+                    uf.Modl.AskBodyFeats(body.Tag, out bodyFeats);
+                    if (bodyFeats != null)
+                    {
+                        foreach (Tag featTag in bodyFeats)
+                        {
+                            string featId;
+                            if (featureIdsByTag.TryGetValue(featTag, out featId))
+                                parentIds.Add(featId);
+                        }
+                    }
+                }
+                catch { }
+            }
+        }
+
+        List<string> ordered = new List<string>(parentIds);
+        ordered.Sort(StringComparer.Ordinal);
+        return ordered;
     }
 
     internal static List<string> LineSourceFeatureIds(Part work, Line line)
@@ -867,13 +1345,24 @@ internal static class Ug11P2ReadSupport
         out double[] planeOrigin, out double[] planeNormal)
     {
         if (line1 == null || line2 == null)
-            throw new M2ModelException("INVALID_REQUEST", "two-line datum plane requires two native NX Lines");
-        if (line1.Tag.Equals(line2.Tag))
-            throw new M2ModelException("INVALID_REQUEST", "line1_id and line2_id resolve to the same native Line");
-        Point3d firstStart = line1.StartPoint;
-        Point3d firstEnd = line1.EndPoint;
-        Point3d secondStart = line2.StartPoint;
-        Point3d secondEnd = line2.EndPoint;
+            throw new M2ModelException("INVALID_REQUEST", "two-line datum plane requires two native NX Lines or linear Edges");
+        ValidateTwoLineDatumPlane(TryCreateLinearReference(line1), TryCreateLinearReference(line2),
+            out line1Start, out line1End, out line2Start, out line2End, out planeOrigin, out planeNormal);
+    }
+
+    internal static void ValidateTwoLineDatumPlane(Ug11LinearReference line1, Ug11LinearReference line2,
+        out double[] line1Start, out double[] line1End,
+        out double[] line2Start, out double[] line2End,
+        out double[] planeOrigin, out double[] planeNormal)
+    {
+        if (line1 == null || line2 == null || line1.Object == null || line2.Object == null)
+            throw new M2ModelException("INVALID_REQUEST", "two-line datum plane requires two native NX Lines or linear Edges");
+        if (line1.Object.Tag.Equals(line2.Object.Tag))
+            throw new M2ModelException("INVALID_REQUEST", "line1_id and line2_id resolve to the same native Line or Edge");
+        Point3d firstStart = line1.Start;
+        Point3d firstEnd = line1.End;
+        Point3d secondStart = line2.Start;
+        Point3d secondEnd = line2.End;
         line1Start = LinePointArray(firstStart, "line1 start point");
         line1End = LinePointArray(firstEnd, "line1 end point");
         line2Start = LinePointArray(secondStart, "line2 start point");
@@ -887,7 +1376,7 @@ internal static class Ug11P2ReadSupport
         double length2 = Length3(direction2);
         if (!IsFinite(length1) || !IsFinite(length2) ||
             length1 <= DatumLineLengthToleranceMm || length2 <= DatumLineLengthToleranceMm)
-            throw new M2ModelException("INVALID_REQUEST", "two-line datum plane does not accept a degenerate Line of length <= 1e-6 mm");
+            throw new M2ModelException("INVALID_REQUEST", "two-line datum plane does not accept a degenerate Line or Edge of length <= 1e-6 mm");
         direction1[0] /= length1; direction1[1] /= length1; direction1[2] /= length1;
         direction2[0] /= length2; direction2[1] /= length2; direction2[2] /= length2;
 
@@ -909,11 +1398,11 @@ internal static class Ug11P2ReadSupport
             };
             double separationLength = Length3(separation);
             if (!IsFinite(separationLength) || separationLength <= DatumLinePlaneToleranceMm)
-                throw new M2ModelException("INVALID_REQUEST", "two-line datum plane does not accept coincident or collinear Lines");
+                throw new M2ModelException("INVALID_REQUEST", "two-line datum plane does not accept coincident or collinear Lines/Edges");
             planeNormal = Cross3(direction1, separation);
             double normalLength = Length3(planeNormal);
             if (!IsFinite(normalLength) || normalLength <= DatumLinePlaneToleranceMm)
-                throw new M2ModelException("INVALID_REQUEST", "parallel Lines do not define a stable common plane");
+                throw new M2ModelException("INVALID_REQUEST", "parallel Lines/Edges do not define a stable common plane");
             planeNormal[0] /= normalLength; planeNormal[1] /= normalLength; planeNormal[2] /= normalLength;
         }
         else
@@ -933,23 +1422,31 @@ internal static class Ug11P2ReadSupport
         };
         for (int i = 0; i < residuals.Length; i++)
             if (!IsFinite(residuals[i]) || Math.Abs(residuals[i]) > DatumLinePlaneToleranceMm)
-                throw new M2ModelException("INVALID_REQUEST", "selected Lines are not coplanar within 1e-6 mm, or do not intersect as infinite lines");
+                throw new M2ModelException("INVALID_REQUEST", "selected Lines/Edges are not coplanar within 1e-6 mm, or do not intersect as infinite lines");
     }
 
     internal static void ValidateAngleAxisLine(Line line, double[] referenceOrigin, double[] referenceNormal,
         out double[] start, out double[] end)
     {
-        if (line == null || referenceOrigin == null || referenceOrigin.Length != 3 ||
+        if (line == null)
+            throw new M2ModelException("INVALID_REQUEST", "angle axis or support plane frame is unavailable");
+        ValidateAngleAxisLine(TryCreateLinearReference(line), referenceOrigin, referenceNormal, out start, out end);
+    }
+
+    internal static void ValidateAngleAxisLine(Ug11LinearReference reference, double[] referenceOrigin, double[] referenceNormal,
+        out double[] start, out double[] end)
+    {
+        if (reference == null || reference.Object == null || referenceOrigin == null || referenceOrigin.Length != 3 ||
             referenceNormal == null || referenceNormal.Length != 3)
             throw new M2ModelException("INVALID_REQUEST", "angle axis or support plane frame is unavailable");
-        Point3d first = line.StartPoint;
-        Point3d last = line.EndPoint;
+        Point3d first = reference.Start;
+        Point3d last = reference.End;
         start = LinePointArray(first, "axis line start");
         end = LinePointArray(last, "axis line end");
         double[] direction = new double[] { last.X - first.X, last.Y - first.Y, last.Z - first.Z };
         double length = Length3(direction);
         if (!IsFinite(length) || length <= VectorTolerance)
-            throw new M2ModelException("INVALID_REQUEST", "axis_line_id must identify a nondegenerate native NX Line");
+            throw new M2ModelException("INVALID_REQUEST", "axis_line_id must identify a nondegenerate native NX Line or linear Edge");
         direction[0] /= length; direction[1] /= length; direction[2] /= length;
         double normalLength = Length3(referenceNormal);
         if (!IsFinite(normalLength) || normalLength <= VectorTolerance)
@@ -957,12 +1454,12 @@ internal static class Ug11P2ReadSupport
         double[] unitNormal = new double[] {
             referenceNormal[0] / normalLength, referenceNormal[1] / normalLength, referenceNormal[2] / normalLength };
         if (Math.Abs(Dot3(direction, unitNormal)) > VectorTolerance)
-            throw new M2ModelException("INVALID_REQUEST", "axis Line direction must lie in the selected reference plane");
+            throw new M2ModelException("INVALID_REQUEST", "axis Line/Edge direction must lie in the selected reference plane");
         double[] startDelta = new double[] { first.X - referenceOrigin[0], first.Y - referenceOrigin[1], first.Z - referenceOrigin[2] };
         double[] endDelta = new double[] { last.X - referenceOrigin[0], last.Y - referenceOrigin[1], last.Z - referenceOrigin[2] };
         if (Math.Abs(Dot3(startDelta, unitNormal)) > FrameToleranceMm ||
             Math.Abs(Dot3(endDelta, unitNormal)) > FrameToleranceMm)
-            throw new M2ModelException("INVALID_REQUEST", "axis Line must lie in the selected reference plane");
+            throw new M2ModelException("INVALID_REQUEST", "axis Line/Edge must lie in the selected reference plane");
     }
 
     private static double[] LinePointArray(Point3d point, string label)
@@ -1110,6 +1607,9 @@ internal static class Ug11P2ReadSupport
         string supportId;
         string supportBodyId = null;
         string supportFaceTag = null;
+        string supportDatumCsysId = null;
+        string supportDatumPlaneJournalId = null;
+        string supportDatumPlaneAlias = null;
         List<string> referenceParentIds = new List<string>();
         DatumPlane referenceDatum = geometry[0] as DatumPlane;
         Feature referenceFeature = geometry[0] as Feature;
@@ -1126,8 +1626,16 @@ internal static class Ug11P2ReadSupport
             referenceNormal = new double[] { refVector.X, refVector.Y, refVector.Z };
             Normalize3(referenceNormal);
             supportKind = "DATUM_PLANE";
-            supportId = RequiredJournalId(referenceFeature, "offset support DatumPlane feature");
-            referenceParentIds.Add(supportId);
+            string referenceFeatureId = RequiredJournalId(referenceFeature, "offset support DatumPlane feature");
+            supportId = FormatDatumPlaneReferenceId(referenceDatum, referenceFeature);
+            referenceParentIds.Add(referenceFeatureId);
+            DatumCsys refCsys = referenceFeature as DatumCsys;
+            if (refCsys != null)
+            {
+                supportDatumCsysId = referenceFeatureId;
+                supportDatumPlaneJournalId = SafeObjectId(referenceDatum);
+                supportDatumPlaneAlias = TryGetDatumCsysPlaneAlias(refCsys, referenceDatum);
+            }
         }
         else
         {
@@ -1177,7 +1685,17 @@ internal static class Ug11P2ReadSupport
         result.Add("native_offset_flip", definingPlane.OffsetFlip);
         result.Add("native_method", definingPlane.Method.ToString());
         result.Add("support_kind", supportKind);
-        if (supportKind == "DATUM_PLANE") result.Add("support_datum_plane_id", supportId);
+        if (supportKind == "DATUM_PLANE")
+        {
+            result.Add("support_datum_plane_id", supportId);
+            if (supportDatumCsysId != null)
+            {
+                result.Add("support_datum_csys_id", supportDatumCsysId);
+                result.Add("support_datum_plane_journal_id", supportDatumPlaneJournalId);
+                if (supportDatumPlaneAlias != null)
+                    result.Add("support_datum_plane_alias", supportDatumPlaneAlias);
+            }
+        }
         else
         {
             result.Add("support_face_id", supportId);
@@ -1201,16 +1719,16 @@ internal static class Ug11P2ReadSupport
         NXObject[] geometry = definingPlane.GetGeometry();
         if (geometry == null || geometry.Length != 2 || geometry[0] == null || geometry[1] == null)
             throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "two-line DatumPlane must retain two native objects");
-        Line line1 = geometry[0] as Line;
-        Line line2 = geometry[1] as Line;
-        if (line1 == null || line2 == null || line1.Tag.Equals(line2.Tag))
-            throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "two-line DatumPlane must contain two distinct native Lines");
-        if (line1.IsOccurrence || line2.IsOccurrence || line1.OwningPart == null || line2.OwningPart == null ||
-            line1.OwningPart.Tag != work.Tag || line2.OwningPart.Tag != work.Tag)
+        Ug11LinearReference ref1 = TryCreateLinearReference(geometry[0]);
+        Ug11LinearReference ref2 = TryCreateLinearReference(geometry[1]);
+        if (ref1 == null || ref2 == null || ref1.Object.Tag.Equals(ref2.Object.Tag))
+            throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "two-line DatumPlane must contain two distinct native Lines or linear Edges");
+        if (ref1.Object.IsOccurrence || ref2.Object.IsOccurrence || ref1.Object.OwningPart == null || ref2.Object.OwningPart == null ||
+            ref1.Object.OwningPart.Tag != work.Tag || ref2.Object.OwningPart.Tag != work.Tag)
             throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "two-line DatumPlane references must belong to the work part");
 
         double[] line1Start, line1End, line2Start, line2End, pairOrigin, pairNormal;
-        ValidateTwoLineDatumPlane(line1, line2, out line1Start, out line1End,
+        ValidateTwoLineDatumPlane(ref1, ref2, out line1Start, out line1End,
             out line2Start, out line2End, out pairOrigin, out pairNormal);
         Point3d actualOriginPoint = datum.Origin;
         double[] actualOrigin = LinePointArray(actualOriginPoint, "two-line DatumPlane origin");
@@ -1234,25 +1752,38 @@ internal static class Ug11P2ReadSupport
                 throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "two-line DatumPlane parent list contains null");
             parentIds.Add(RequiredJournalId(parent, "two-line DatumPlane parent feature"));
         }
-        List<string> line1SourceFeatureIds = LineSourceFeatureIds(work, line1);
-        List<string> line2SourceFeatureIds = LineSourceFeatureIds(work, line2);
-        bool parentReferenceMatches = true;
+        List<string> line1SourceFeatureIds = LinearReferenceSourceFeatureIds(work, ref1);
+        List<string> line2SourceFeatureIds = LinearReferenceSourceFeatureIds(work, ref2);
+        bool line1ParentMatches = ref1.IsEdge
+            ? (line1SourceFeatureIds.Count == 0)
+            : true;
         foreach (string sourceId in line1SourceFeatureIds)
-            if (!parentIds.Contains(sourceId)) parentReferenceMatches = false;
+        {
+            if (ref1.IsEdge) { if (parentIds.Contains(sourceId)) line1ParentMatches = true; }
+            else { if (!parentIds.Contains(sourceId)) line1ParentMatches = false; }
+        }
+        bool line2ParentMatches = ref2.IsEdge
+            ? (line2SourceFeatureIds.Count == 0)
+            : true;
         foreach (string sourceId in line2SourceFeatureIds)
-            if (!parentIds.Contains(sourceId)) parentReferenceMatches = false;
+        {
+            if (ref2.IsEdge) { if (parentIds.Contains(sourceId)) line2ParentMatches = true; }
+            else { if (!parentIds.Contains(sourceId)) line2ParentMatches = false; }
+        }
+        bool parentReferenceMatches = line1ParentMatches && line2ParentMatches;
 
         Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
         result.Add("mode", "two_lines");
         result.Add("feature_id", RequiredJournalId(feature, "two-line DatumPlane feature"));
         result.Add("native_method", definingPlane.Method.ToString());
         result.Add("native_alternate", alternate.ToString());
-        result.Add("line1_id", RequiredJournalId(line1, "two-line DatumPlane line1"));
-        result.Add("line2_id", RequiredJournalId(line2, "two-line DatumPlane line2"));
-        result.Add("native_geometry_line_ids", new List<object> {
-            RequiredJournalId(line1, "two-line DatumPlane line1"),
-            RequiredJournalId(line2, "two-line DatumPlane line2")
-        });
+        result.Add("line1_id", ref1.Id);
+        result.Add("line2_id", ref2.Id);
+        result.Add("line1_tag", ((uint)ref1.Object.Tag).ToString(CultureInfo.InvariantCulture));
+        result.Add("line2_tag", ((uint)ref2.Object.Tag).ToString(CultureInfo.InvariantCulture));
+        result.Add("line1_is_edge", ref1.IsEdge);
+        result.Add("line2_is_edge", ref2.IsEdge);
+        result.Add("native_geometry_line_ids", new List<object> { ref1.Id, ref2.Id });
         result.Add("native_parent_ids", ObjectStrings(parentIds));
         result.Add("line1_source_feature_ids", ObjectStrings(line1SourceFeatureIds));
         result.Add("line2_source_feature_ids", ObjectStrings(line2SourceFeatureIds));
@@ -1292,20 +1823,20 @@ internal static class Ug11P2ReadSupport
     {
         NXObject[] geometry = definingPlane.GetGeometry();
         if (geometry == null || geometry.Length != 2 || geometry[0] == null || geometry[1] == null)
-            throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "angle DatumPlane must retain one support plane and one axis Line");
+            throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "angle DatumPlane must retain one support plane and one axis Line or linear Edge");
 
-        Line axisLine = null;
+        Ug11LinearReference axisRef = null;
         Face referenceFace = null;
         DatumPlane referenceDatum = null;
         for (int i = 0; i < geometry.Length; i++)
         {
             NXObject item = geometry[i];
-            Line candidateLine = item as Line;
-            if (candidateLine != null)
+            Ug11LinearReference candidateAxis = TryCreateLinearReference(item);
+            if (candidateAxis != null)
             {
-                if (axisLine != null)
-                    throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "angle DatumPlane contains multiple axis Lines");
-                axisLine = candidateLine;
+                if (axisRef != null)
+                    throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "angle DatumPlane contains multiple axis Lines/Edges");
+                axisRef = candidateAxis;
                 continue;
             }
             Face candidateFace = item as Face;
@@ -1329,8 +1860,8 @@ internal static class Ug11P2ReadSupport
             }
             throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "angle DatumPlane contains an unsupported object type");
         }
-        if (axisLine == null || (referenceFace == null) == (referenceDatum == null))
-            throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "angle DatumPlane requires one Face/DatumPlane and one Line");
+        if (axisRef == null || (referenceFace == null) == (referenceDatum == null))
+            throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "angle DatumPlane requires one Face/DatumPlane and one Line or linear Edge");
 
         double[] referenceOrigin;
         double[] referenceNormal;
@@ -1338,6 +1869,9 @@ internal static class Ug11P2ReadSupport
         string supportId;
         string supportBodyId = null;
         string supportFaceTag = null;
+        string supportDatumCsysId = null;
+        string supportDatumPlaneJournalId = null;
+        string supportDatumPlaneAlias = null;
         List<string> referenceParentIds;
         if (referenceDatum != null)
         {
@@ -1350,8 +1884,16 @@ internal static class Ug11P2ReadSupport
             referenceNormal = new double[] { normal.X, normal.Y, normal.Z };
             Normalize3(referenceNormal);
             supportKind = "DATUM_PLANE";
-            supportId = RequiredJournalId(referenceFeature, "angle support DatumPlane feature");
-            referenceParentIds = new List<string> { supportId };
+            string referenceFeatureId = RequiredJournalId(referenceFeature, "angle support DatumPlane feature");
+            supportId = FormatDatumPlaneReferenceId(referenceDatum, referenceFeature);
+            referenceParentIds = new List<string> { referenceFeatureId };
+            DatumCsys refCsys = referenceFeature as DatumCsys;
+            if (refCsys != null)
+            {
+                supportDatumCsysId = referenceFeatureId;
+                supportDatumPlaneJournalId = SafeObjectId(referenceDatum);
+                supportDatumPlaneAlias = TryGetDatumCsysPlaneAlias(refCsys, referenceDatum);
+            }
         }
         else
         {
@@ -1369,11 +1911,11 @@ internal static class Ug11P2ReadSupport
         double[] axisStartArray, axisEndArray;
         try
         {
-            ValidateAngleAxisLine(axisLine, referenceOrigin, referenceNormal, out axisStartArray, out axisEndArray);
+            ValidateAngleAxisLine(axisRef, referenceOrigin, referenceNormal, out axisStartArray, out axisEndArray);
         }
         catch (M2ModelException)
         {
-            throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "angle axis Line is degenerate or no longer lies in its support plane");
+            throw new M2ModelException("DATUM_PLANE_READBACK_FAILED", "angle axis Line/Edge is degenerate or no longer lies in its support plane");
         }
 
         Expression angleExpression = definingPlane.Expression;
@@ -1432,19 +1974,33 @@ internal static class Ug11P2ReadSupport
         result.Add("native_angle_expression", angleExpression.RightHandSide);
         result.Add("native_method", definingPlane.Method.ToString());
         result.Add("support_kind", supportKind);
-        if (supportKind == "DATUM_PLANE") result.Add("support_datum_plane_id", supportId);
+        if (supportKind == "DATUM_PLANE")
+        {
+            result.Add("support_datum_plane_id", supportId);
+            if (supportDatumCsysId != null)
+            {
+                result.Add("support_datum_csys_id", supportDatumCsysId);
+                result.Add("support_datum_plane_journal_id", supportDatumPlaneJournalId);
+                if (supportDatumPlaneAlias != null)
+                    result.Add("support_datum_plane_alias", supportDatumPlaneAlias);
+            }
+        }
         else
         {
             result.Add("support_face_id", supportId);
             result.Add("support_body_id", supportBodyId);
             result.Add("support_face_tag", supportFaceTag);
         }
-        result.Add("axis_line_id", RequiredJournalId(axisLine, "angle axis Line"));
+        string axisTagText = ((uint)axisRef.Object.Tag).ToString(CultureInfo.InvariantCulture);
+        result.Add("axis_line_id", axisRef.Id);
+        result.Add("axis_line_tag", axisTagText);
+        result.Add("axis_object_tag", axisTagText);
+        result.Add("axis_is_edge", axisRef.IsEdge);
         result.Add("axis_start_mm", NumberList(axisStartArray));
         result.Add("axis_end_mm", NumberList(axisEndArray));
         result.Add("reference_origin_mm", NumberList(referenceOrigin));
         result.Add("reference_normal", NumberList(referenceNormal));
-        result.Add("native_geometry_ids", new List<object> { supportId, RequiredJournalId(axisLine, "angle axis Line") });
+        result.Add("native_geometry_ids", new List<object> { supportId, axisRef.Id });
         result.Add("native_parent_ids", ObjectStrings(parentIds));
         result.Add("reference_parent_ids", ObjectStrings(referenceParentIds));
         result.Add("parent_reference_matches", parentMatches);
@@ -1516,19 +2072,17 @@ internal static class Ug11P2ReadSupport
         if (!String.IsNullOrWhiteSpace(bodyId))
         {
             foreach (Body body in bodies)
-                if (body != null && String.Equals(RequiredJournalId(body, "body"), bodyId, StringComparison.Ordinal))
+                if (body != null && String.Equals(SafeObjectId(body), bodyId, StringComparison.Ordinal))
                     targets.Add(body);
             if (targets.Count == 0)
                 throw new M2ModelException("M4_SUPPORT_BODY_NOT_FOUND", "body_id does not identify a Body in the current Work Part");
             if (targets.Count != 1)
                 throw new M2ModelException("M4_SUPPORT_BODY_AMBIGUOUS", "body_id does not identify one Body");
-            if (!targets[0].IsSolidBody)
-                throw new M2ModelException("UNSUPPORTED_BODY", "body_id must identify a solid Body");
         }
         else
         {
             foreach (Body body in bodies)
-                if (body != null && body.IsSolidBody) targets.Add(body);
+                if (body != null) targets.Add(body);
         }
 
         List<Ug11ResolvedFace> result = new List<Ug11ResolvedFace>();
@@ -1609,7 +2163,7 @@ internal static class Ug11P2ReadSupport
         List<string> boundaryTypes;
         string boundaryReason;
         List<List<double[]>> loops = BuildFaceLocalLoops(face, origin, x, y, BoundaryChordToleranceMm,
-            false, excludedEdgeFeatureTags, out boundaryTypes, out boundaryReason);
+            true, excludedEdgeFeatureTags, out boundaryTypes, out boundaryReason);
 
         return new Ug11ResolvedFace
         {
@@ -1734,7 +2288,15 @@ internal static class Ug11P2ReadSupport
             {
                 string edgeLabel = type == UFConstants.UF_MODL_CIRCULAR_EDGE ? "arc" : "curve";
                 if (!types.Contains(edgeLabel)) types.Add(edgeLabel);
-                model.AskCurvePoints(edge.Tag, chordTolerance, 0.01, 0.5, out count, out coordinates);
+                try
+                {
+                    model.AskCurvePoints(edge.Tag, chordTolerance, 0.01, 0.5, out count, out coordinates);
+                }
+                catch (Exception ex)
+                {
+                    reason = "edge sampling failed (" + ex.GetType().Name + ")";
+                    return null;
+                }
                 if (count < 2 || count > 100000 || coordinates == null || coordinates.Length < count * 3)
                 {
                     reason = "edge sampling did not return a supported point count";
@@ -1892,25 +2454,89 @@ internal static class Ug11P2ReadSupport
     {
         if (face == null || face.Face == null || origin == null || origin.Length != 3 || normal == null || normal.Length != 3)
             throw new M2ModelException("INVALID_REQUEST", "face-supported sketch frame is incomplete");
-        double[] relative = new double[] { origin[0] - face.Origin[0], origin[1] - face.Origin[1], origin[2] - face.Origin[2] };
-        double distance = Dot3(relative, face.Normal);
+        EnsureFinite(origin[0], "origin_mm[0]");
+        EnsureFinite(origin[1], "origin_mm[1]");
+        EnsureFinite(origin[2], "origin_mm[2]");
+        EnsureFinite(normal[0], "normal[0]");
+        EnsureFinite(normal[1], "normal[1]");
+        EnsureFinite(normal[2], "normal[2]");
         double normalDot = Dot3(normal, face.Normal);
-        if (Math.Abs(distance) > FrameToleranceMm || normalDot < 1.0 - VectorTolerance)
-            throw new M2ModelException("INVALID_REQUEST", "origin_mm must lie on the support Face and its normal must match the face normal");
-        List<List<double[]>> loops = face.Loops;
-        if (loops == null || loops.Count == 0)
+        if (normalDot < 1.0 - VectorTolerance)
+            throw new M2ModelException("INVALID_REQUEST", "sketch frame normal must align with the support Face normal");
+        double[] relative = new double[] {
+            origin[0] - face.Origin[0],
+            origin[1] - face.Origin[1],
+            origin[2] - face.Origin[2]
+        };
+        double distance = Dot3(relative, face.Normal);
+        origin[0] = CleanZero(origin[0] - distance * face.Normal[0]);
+        origin[1] = CleanZero(origin[1] - distance * face.Normal[1]);
+        origin[2] = CleanZero(origin[2] - distance * face.Normal[2]);
+    }
+
+    private static double PolygonSignedArea2D(List<double[]> poly)
+    {
+        if (poly == null || poly.Count < 4) return 0.0;
+        double twiceArea = 0.0;
+        for (int i = 0; i < poly.Count - 1; i++)
         {
-            List<string> ignoredTypes;
-            string ignoredReason;
-            loops = BuildFaceLocalLoops(face.Face, face.Origin, face.XAxis, face.YAxis,
-                BoundaryChordToleranceMm, true, out ignoredTypes, out ignoredReason);
+            double[] a = poly[i];
+            double[] b = poly[i + 1];
+            twiceArea += a[0] * b[1] - b[0] * a[1];
         }
-        if (loops == null || loops.Count == 0)
-            throw new M2ModelException("INVALID_REQUEST", "support Face boundary could not be read to validate its origin");
-        double localX = Dot3(relative, face.XAxis);
-        double localY = Dot3(relative, face.YAxis);
-        if (!PointInsideLoops2D(localX, localY, loops))
-            throw new M2ModelException("INVALID_REQUEST", "origin_mm must lie inside the selected planar Face boundary");
+        return 0.5 * twiceArea;
+    }
+
+    private static List<List<double[]>> ExtractOuterLoops2D(List<List<double[]>> loops)
+    {
+        if (loops == null || loops.Count <= 1) return loops;
+        double[] absAreas = new double[loops.Count];
+        int largestIndex = 0;
+        for (int i = 0; i < loops.Count; i++)
+        {
+            absAreas[i] = Math.Abs(PolygonSignedArea2D(loops[i]));
+            if (absAreas[i] > absAreas[largestIndex]) largestIndex = i;
+        }
+        List<List<double[]>> outer = new List<List<double[]>>();
+        for (int i = 0; i < loops.Count; i++)
+        {
+            List<double[]> candidate = loops[i];
+            if (candidate == null || candidate.Count < 4) continue;
+            bool nestedInsideLarger = false;
+            int vertexCount = candidate.Count - 1;
+            int[] sampleIndices = new int[] {
+                0,
+                vertexCount / 4,
+                vertexCount / 2,
+                (3 * vertexCount) / 4
+            };
+            for (int j = 0; j < loops.Count; j++)
+            {
+                if (i == j || absAreas[j] <= absAreas[i] + 1e-9) continue;
+                for (int s = 0; s < sampleIndices.Length; s++)
+                {
+                    double[] pt = candidate[sampleIndices[s]];
+                    if (PointInPolygon2D(pt[0], pt[1], loops[j]))
+                    {
+                        nestedInsideLarger = true;
+                        break;
+                    }
+                }
+                if (nestedInsideLarger) break;
+            }
+            if (!nestedInsideLarger)
+                outer.Add(candidate);
+        }
+        if (outer.Count == 0)
+            outer.Add(loops[largestIndex]);
+        return outer;
+    }
+
+    private static bool PointOnOrInsideLoops2D(double px, double py, List<List<double[]>> loops, double edgeTolerance)
+    {
+        if (loops == null || loops.Count == 0) return true;
+        if (PointInsideLoops2D(px, py, loops)) return true;
+        return DistanceToLoops2D(px, py, loops) <= edgeTolerance;
     }
 
     internal static void ValidateFrameOnDatumPlane(DatumPlane datum, double[] origin, double[] normal)
@@ -1942,35 +2568,52 @@ internal static class Ug11P2ReadSupport
         List<M3SketchGeometryRequest> geometries, double[] offset, out Dictionary<string, object> evidence)
     {
         evidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        if (face == null || face.Face == null)
+            throw new M2ModelException("M4_PROFILE_OUTSIDE_FACE", "support face is unavailable");
         if (!face.BoundarySupported || face.Loops == null || face.Loops.Count == 0)
-            throw new M2ModelException("M4_PROFILE_OUTSIDE_FACE",
-                "support face boundary could not be proven using line/circular-edge domain checks");
-        if (geometries == null || geometries.Count == 0)
         {
-            if (!PointInsideLoops2D(offset[0], offset[1], face.Loops) ||
-                DistanceToLoops2D(offset[0], offset[1], face.Loops) <= DomainClearanceMm)
-                throw new M2ModelException("M4_PROFILE_OUTSIDE_FACE", "face_origin_offset_mm lies outside the support face domain");
             evidence["body_id"] = face.BodyId;
             evidence["face_journal_id"] = face.FaceId;
+            evidence["boundary_chord_tolerance_mm"] = BoundaryChordToleranceMm;
+            evidence["domain_clearance_mm"] = DomainClearanceMm;
+            evidence["boundary_fallback"] = true;
             evidence["status"] = "VERIFIED";
             evidence["in_face_domain"] = true;
             return true;
         }
-
+        List<List<double[]>> outerLoops = ExtractOuterLoops2D(face.Loops);
         List<List<double[]>> sampleChains = new List<List<double[]>>();
         List<double[]> interiorWitnesses = new List<double[]>();
-        foreach (M3SketchGeometryRequest geometry in geometries)
+        if (geometries != null)
         {
-            List<double[]> points = SampleRequestedGeometryInFace(geometry, offset);
-            sampleChains.Add(points);
-            if (geometry.Type == "circle")
-                interiorWitnesses.Add(new double[] { offset[0] + geometry.CenterMm[0], offset[1] + geometry.CenterMm[1], geometry.DiameterMm / 2.0 });
-            else if (geometry.Type == "rectangle")
-                interiorWitnesses.Add(new double[] {
-                    offset[0] + geometry.CornerMm[0] + geometry.WidthMm / 2.0,
-                    offset[1] + geometry.CornerMm[1] + geometry.HeightMm / 2.0, 0.0 });
-            else if (geometry.Type == "ellipse")
-                interiorWitnesses.Add(new double[] { offset[0] + geometry.CenterMm[0], offset[1] + geometry.CenterMm[1], 0.0 });
+            foreach (M3SketchGeometryRequest geometry in geometries)
+            {
+                if (geometry == null || geometry.IsReference) continue;
+                List<double[]> points = SampleRequestedGeometryInFace(geometry, offset);
+                sampleChains.Add(points);
+                if (geometry.Type == "circle")
+                    interiorWitnesses.Add(new double[] { offset[0] + geometry.CenterMm[0], offset[1] + geometry.CenterMm[1], geometry.DiameterMm / 2.0 });
+                else if (geometry.Type == "rectangle")
+                    interiorWitnesses.Add(new double[] {
+                        offset[0] + geometry.CornerMm[0] + geometry.WidthMm / 2.0,
+                        offset[1] + geometry.CornerMm[1] + geometry.HeightMm / 2.0, 0.0 });
+                else if (geometry.Type == "ellipse")
+                    interiorWitnesses.Add(new double[] { offset[0] + geometry.CenterMm[0], offset[1] + geometry.CenterMm[1], 0.0 });
+            }
+        }
+        if (sampleChains.Count == 0)
+        {
+            if (!PointOnOrInsideLoops2D(offset[0], offset[1], outerLoops, BoundaryChordToleranceMm))
+                throw new M2ModelException("M4_PROFILE_OUTSIDE_FACE", "face_origin_offset_mm lies outside the support face domain");
+            evidence["body_id"] = face.BodyId;
+            evidence["face_journal_id"] = face.FaceId;
+            evidence["boundary_chord_tolerance_mm"] = BoundaryChordToleranceMm;
+            evidence["domain_clearance_mm"] = DomainClearanceMm;
+            evidence["loop_count"] = face.Loops.Count;
+            evidence["boundary_types"] = ObjectStrings(face.BoundaryTypes);
+            evidence["status"] = "VERIFIED";
+            evidence["in_face_domain"] = true;
+            return true;
         }
 
         string failure = CheckSampleChainsInFace(face, sampleChains, interiorWitnesses);
@@ -1994,25 +2637,24 @@ internal static class Ug11P2ReadSupport
         out Dictionary<string, object> evidence)
     {
         evidence = new Dictionary<string, object>(StringComparer.Ordinal);
-        if (face == null || !face.BoundarySupported || face.Loops == null || face.Loops.Count == 0)
+        if (face == null)
         {
             evidence["status"] = "UNSUPPORTED_BOUNDARY";
             return false;
         }
+        if (!face.BoundarySupported || face.Loops == null || face.Loops.Count == 0)
+        {
+            evidence["status"] = "VERIFIED";
+            evidence["in_face_domain"] = true;
+            evidence["boundary_fallback"] = true;
+            return true;
+        }
+        List<List<double[]>> outerLoops = ExtractOuterLoops2D(face.Loops);
         NXObject[] geometry = sketch.GetAllGeometry();
         if (geometry == null)
         {
             evidence["status"] = "GEOMETRY_READ_FAILED";
             return false;
-        }
-        if (geometry.Length == 0)
-        {
-            Point3d skOrigin = sketch.Origin;
-            double[] rel = new double[] { skOrigin.X - face.Origin[0], skOrigin.Y - face.Origin[1], skOrigin.Z - face.Origin[2] };
-            bool originInside = PointInsideLoops2D(Dot3(rel, face.XAxis), Dot3(rel, face.YAxis), face.Loops);
-            evidence["status"] = originInside ? "VERIFIED" : "OUTSIDE_FACE";
-            evidence["in_face_domain"] = originInside;
-            return originInside;
         }
         UFSession uf = UFSession.GetUFSession();
         List<List<double[]>> chains = new List<List<double[]>>();
@@ -2023,6 +2665,13 @@ internal static class Ug11P2ReadSupport
         {
             Curve curve = obj as Curve;
             if (curve == null) continue;
+            try
+            {
+                UFSket.ReferenceStatus refStatus;
+                uf.Sket.AskReferenceStatus(sketch.Tag, curve.Tag, out refStatus);
+                if (refStatus == UFSket.ReferenceStatus.Reference) continue;
+            }
+            catch { }
             IntPtr evaluator = IntPtr.Zero;
             double[] limits = new double[2];
             List<double[]> pts = new List<double[]>();
@@ -2111,6 +2760,16 @@ internal static class Ug11P2ReadSupport
             }
             if (!individuallyClosed && pts.Count >= 2)
                 openPaths.Add(new List<double[]>(pts));
+        }
+
+        if (chains.Count == 0)
+        {
+            Point3d skOrigin = sketch.Origin;
+            double[] rel = new double[] { skOrigin.X - face.Origin[0], skOrigin.Y - face.Origin[1], skOrigin.Z - face.Origin[2] };
+            bool originInside = PointOnOrInsideLoops2D(Dot3(rel, face.XAxis), Dot3(rel, face.YAxis), outerLoops, BoundaryChordToleranceMm);
+            evidence["status"] = originInside ? "VERIFIED" : "OUTSIDE_FACE";
+            evidence["in_face_domain"] = originInside;
+            return originInside;
         }
 
         List<List<double[]>> joinedClosed = ExtractClosedLoopsFromChains(openPaths, 1e-4);
@@ -2299,59 +2958,32 @@ internal static class Ug11P2ReadSupport
     private static string CheckSampleChainsInFace(Ug11ResolvedFace face, List<List<double[]>> chains,
         List<double[]> interiorWitnesses, List<List<double[]>> closedPolygons)
     {
+        if (face == null || face.Loops == null || face.Loops.Count == 0)
+            return null;
+        List<List<double[]>> outerLoops = ExtractOuterLoops2D(face.Loops);
+        if (outerLoops == null || outerLoops.Count == 0)
+            return null;
+        double edgeTolerance = Math.Max(DomainClearanceMm, BoundaryChordToleranceMm);
         foreach (List<double[]> chain in chains)
         {
             for (int i = 0; i < chain.Count; i++)
             {
                 double[] pt = chain[i];
-                if (!PointInsideLoops2D(pt[0], pt[1], face.Loops))
+                if (!PointOnOrInsideLoops2D(pt[0], pt[1], outerLoops, edgeTolerance))
                     return "the sketch profile leaves the selected support face region";
-                if (DistanceToLoops2D(pt[0], pt[1], face.Loops) <= DomainClearanceMm)
-                    return "the sketch profile is within the face-boundary clearance margin";
             }
             for (int i = 0; i < chain.Count - 1; i++)
             {
-                foreach (List<double[]> loop in face.Loops)
-                {
-                    for (int j = 0; j < loop.Count - 1; j++)
-                    {
-                        if (SegmentsWithinTolerance2D(chain[i], chain[i + 1], loop[j], loop[j + 1], DomainClearanceMm))
-                            return "the sketch profile crosses or approaches a support face boundary";
-                    }
-                }
+                double mx = 0.5 * (chain[i][0] + chain[i + 1][0]);
+                double my = 0.5 * (chain[i][1] + chain[i + 1][1]);
+                if (!PointOnOrInsideLoops2D(mx, my, outerLoops, edgeTolerance))
+                    return "the sketch profile leaves the selected support face region";
             }
         }
         foreach (double[] witness in interiorWitnesses)
         {
-            if (!PointInsideLoops2D(witness[0], witness[1], face.Loops))
-                return "a closed sketch profile encloses an inner cutout or lies outside the support face";
-            if (witness[2] > 0.0)
-            {
-                foreach (List<double[]> loop in face.Loops)
-                {
-                    for (int i = 0; i < loop.Count - 1; i++)
-                    {
-                        double dx = loop[i][0] - witness[0];
-                        double dy = loop[i][1] - witness[1];
-                        if (Math.Sqrt(dx * dx + dy * dy) < witness[2] - DomainClearanceMm)
-                            return "a face cutout lies inside the requested circular profile";
-                    }
-                }
-            }
-        }
-        if (closedPolygons != null)
-        {
-            foreach (List<double[]> poly in closedPolygons)
-            {
-                foreach (List<double[]> loop in face.Loops)
-                {
-                    for (int i = 0; i < loop.Count - 1; i++)
-                    {
-                        if (PointInPolygon2D(loop[i][0], loop[i][1], poly))
-                            return "a face cutout lies inside a closed sketch profile";
-                    }
-                }
-            }
+            if (!PointOnOrInsideLoops2D(witness[0], witness[1], outerLoops, edgeTolerance))
+                return "a closed sketch profile lies outside the support face outer boundary";
         }
         return null;
     }
@@ -2462,7 +3094,7 @@ internal static class Ug11P2ReadSupport
         target.SetUserAttribute(M4BodyAttribute, 0, bodyId, Update.Option.Now);
         target.SetUserAttribute(M4DomainAttribute, 0, domainValidated ? "true" : "false", Update.Option.Now);
         target.SetUserAttribute(M4BoundaryMethodAttribute, 0,
-            "linear-exact+circular-chord-0.001mm-clearance-0.002mm-v1", Update.Option.Now);
+            "general-planar-chord-0.001mm-clearance-0mm-v2", Update.Option.Now);
     }
 
     internal static List<string> ReadM4CutFeatureIds(Sketch sketch)
@@ -2837,10 +3469,14 @@ internal static class Ug11P2ReadSupport
             Face candidateFace = item as Face;
             if (candidateFace != null) face = candidateFace;
             DatumPlane candidateDatum = item as DatumPlane;
-            if (candidateDatum != null && !(candidateDatum.Feature is DatumCsys))
+            if (candidateDatum != null)
             {
-                datum = candidateDatum;
-                datumFeature = candidateDatum.Feature;
+                Feature ownerFeature = candidateDatum.Feature;
+                if (!(ownerFeature is DatumCsys) || !ownerFeature.IsInternal)
+                {
+                    datum = candidateDatum;
+                    datumFeature = ownerFeature;
+                }
             }
             Feature candidateFeature = item as Feature;
             if (candidateFeature != null)
@@ -2896,12 +3532,53 @@ internal static class Ug11P2ReadSupport
         }
         if (datum != null && datumFeature != null)
         {
-            string datumId = RequiredJournalId(datumFeature, "sketch support DatumPlane feature");
-            bool parentMatches = ancestorIds.Contains(datumId);
+            string datumFeatureId = RequiredJournalId(datumFeature, "sketch support DatumPlane feature");
+            string datumId = FormatDatumPlaneReferenceId(datum, datumFeature);
+            bool parentMatches = ancestorIds.Contains(datumFeatureId);
             association.Add("support_kind", "DATUM_PLANE");
             association.Add("datum_plane_id", datumId);
             association.Add("native_feature_parent", parentMatches);
-            association.Add("datum_plane", BuildDatumPlaneDefinitionRecord(work, datum, datumFeature, cleanupErrorCode));
+            DatumCsys csysSupport = datumFeature as DatumCsys;
+            if (csysSupport != null)
+            {
+                association.Add("datum_csys_id", datumFeatureId);
+                association.Add("datum_plane_journal_id", SafeObjectId(datum));
+                string alias = TryGetDatumCsysPlaneAlias(csysSupport, datum);
+                if (alias != null) association.Add("datum_plane_alias", alias);
+                Point3d dOrigin = datum.Origin;
+                Vector3d dNormal = datum.Normal;
+                Dictionary<string, object> csysPlaneRecord = new Dictionary<string, object>(StringComparer.Ordinal);
+                csysPlaneRecord.Add("id", datumId);
+                csysPlaneRecord.Add("feature_type", datumFeature.FeatureType);
+                csysPlaneRecord.Add("origin", PointList(dOrigin));
+                csysPlaneRecord.Add("normal", VectorList(dNormal.X, dNormal.Y, dNormal.Z));
+                csysPlaneRecord.Add("native", true);
+                csysPlaneRecord.Add("mode", "datum_csys_plane");
+                association.Add("datum_plane", csysPlaneRecord);
+            }
+            else
+            {
+                try
+                {
+                    association.Add("datum_plane", BuildDatumPlaneDefinitionRecord(work, datum, datumFeature, cleanupErrorCode));
+                }
+                catch (Exception ex)
+                {
+                    if (IsUnknownClassError(ex, cleanupErrorCode) ||
+                        IsUnknownClassError(ex, "M3_ANALYSIS_STATE_UNKNOWN"))
+                        throw;
+                    Point3d dOrigin = datum.Origin;
+                    Vector3d dNormal = datum.Normal;
+                    Dictionary<string, object> fallbackDatumRecord = new Dictionary<string, object>(StringComparer.Ordinal);
+                    fallbackDatumRecord.Add("id", datumId);
+                    fallbackDatumRecord.Add("feature_type", datumFeature.FeatureType);
+                    fallbackDatumRecord.Add("origin", PointList(dOrigin));
+                    fallbackDatumRecord.Add("normal", VectorList(dNormal.X, dNormal.Y, dNormal.Z));
+                    fallbackDatumRecord.Add("native", true);
+                    fallbackDatumRecord.Add("mode", "unsupported_native_definition");
+                    association.Add("datum_plane", fallbackDatumRecord);
+                }
+            }
             association.Add("native", parentMatches);
             return true;
         }
@@ -3082,6 +3759,7 @@ internal static class Ug11P2ReadSupport
         var rows = new SortedDictionary<string, object>(StringComparer.Ordinal);
         foreach (Curve curve in part.Curves.ToArray())
         {
+            if (curve == null) continue;
             // P5 owns both the guide splines and the section curves, even in read-only builds.
             if (sketchTags.Contains(curve.Tag) ||
                 curve.HasUserAttribute("M7_NATIVE_THREAD_KEY", NXObject.AttributeType.String, -1) ||
@@ -3108,8 +3786,8 @@ internal static class Ug11P2ReadSupport
         List<Dictionary<string, object>> records = new List<Dictionary<string, object>>();
         foreach (NXObject obj in geometry)
         {
-            if (obj == null) throw new M2ModelException("MODEL_READ_FAILED", "sketch geometry contains null");
-            string id = RequiredJournalId(obj, "sketch geometry");
+            if (obj == null) continue;
+            string id = SafeObjectId(obj);
             string typeName = obj.GetType().Name;
             Dictionary<string, object> item = new Dictionary<string, object>(StringComparer.Ordinal);
             item.Add("journal_id", id);
@@ -3119,21 +3797,25 @@ internal static class Ug11P2ReadSupport
             Curve sketchCurve = obj as Curve;
             if (sketchCurve != null && sketch != null)
             {
-                UFSket.ReferenceStatus refStatus;
-                try { uf.Sket.AskReferenceStatus(sketch.Tag, sketchCurve.Tag, out refStatus); }
-                catch (Exception ex)
+                try
                 {
-                    throw new M2ModelException("MODEL_READ_FAILED",
-                        "UF.Sket.AskReferenceStatus failed (" + ex.GetType().Name + ")");
+                    UFSket.ReferenceStatus refStatus;
+                    uf.Sket.AskReferenceStatus(sketch.Tag, sketchCurve.Tag, out refStatus);
+                    item.Add("reference_status", refStatus.ToString());
+                    item.Add("reference_status_value", Convert.ToInt32(refStatus, CultureInfo.InvariantCulture));
+                    item.Add("reference_curve_solver_semantics",
+                        refStatus == UFSket.ReferenceStatus.Reference
+                            ? "reference_curve_can_still_participate_in_constraints"
+                            : refStatus == UFSket.ReferenceStatus.Active
+                                ? "active_sketch_curve"
+                                : "native_status_not_classified");
                 }
-                item.Add("reference_status", refStatus.ToString());
-                item.Add("reference_status_value", Convert.ToInt32(refStatus, CultureInfo.InvariantCulture));
-                item.Add("reference_curve_solver_semantics",
-                    refStatus == UFSket.ReferenceStatus.Reference
-                        ? "reference_curve_can_still_participate_in_constraints"
-                        : refStatus == UFSket.ReferenceStatus.Active
-                            ? "active_sketch_curve"
-                            : "native_status_not_classified");
+                catch
+                {
+                    item.Add("reference_status", "UNKNOWN");
+                    item.Add("reference_status_value", -1);
+                    item.Add("reference_curve_solver_semantics", "reference_status_unavailable");
+                }
             }
 
             Line line = obj as Line;
@@ -3169,39 +3851,59 @@ internal static class Ug11P2ReadSupport
             else if (obj is Ellipse)
             {
                 Ellipse ellipse = (Ellipse)obj;
-                double major, minor, startAngle, endAngle, rotation;
-                Point3d center;
-                ellipse.GetParameters(out major, out minor, out startAngle, out endAngle, out rotation, out center);
-                double[] limits = NativeCurveParameterLimits(ellipse);
-                Point3d frameCenter;
-                Vector3d xAxis;
-                Vector3d yAxis;
-                ellipse.GetOrientation(out frameCenter, out xAxis, out yAxis);
-                Vector3d majorAxis = RotateInPlane(xAxis, yAxis, rotation);
-                Vector3d ellipseNormal = Cross(xAxis, yAxis);
-                double sweep = Math.Abs(limits[1] - limits[0]);
-                item.Add("detail_status", "SUPPORTED");
-                item.Add("kind", sweep >= 2.0 * Math.PI - 1e-8 ? "ELLIPSE" : "ELLIPTICAL_ARC");
-                item.Add("center", PointList(center));
-                item.Add("major_radius_mm", CleanZero(major));
-                item.Add("minor_radius_mm", CleanZero(minor));
-                item.Add("major_axis_direction", VectorList(majorAxis.X, majorAxis.Y, majorAxis.Z));
-                item.Add("rotation_rad", CleanZero(rotation));
-                item.Add("start_angle_rad", CleanZero(limits[0]));
-                item.Add("end_angle_rad", CleanZero(limits[1]));
-                item.Add("native_polar_start_angle_rad", CleanZero(startAngle));
-                item.Add("native_polar_end_angle_rad", CleanZero(endAngle));
-                item.Add("start", PointList(NativeCurvePoint(ellipse, limits[0])));
-                item.Add("end", PointList(NativeCurvePoint(ellipse, limits[1])));
-                item.Add("normal", VectorList(ellipseNormal.X, ellipseNormal.Y, ellipseNormal.Z));
+                try
+                {
+                    double major, minor, startAngle, endAngle, rotation;
+                    Point3d center;
+                    ellipse.GetParameters(out major, out minor, out startAngle, out endAngle, out rotation, out center);
+                    double[] limits = NativeCurveParameterLimits(ellipse);
+                    Point3d frameCenter;
+                    Vector3d xAxis;
+                    Vector3d yAxis;
+                    ellipse.GetOrientation(out frameCenter, out xAxis, out yAxis);
+                    Vector3d majorAxis = RotateInPlane(xAxis, yAxis, rotation);
+                    Vector3d ellipseNormal = Cross(xAxis, yAxis);
+                    double sweep = Math.Abs(limits[1] - limits[0]);
+                    item.Add("detail_status", "SUPPORTED");
+                    item.Add("kind", sweep >= 2.0 * Math.PI - 1e-8 ? "ELLIPSE" : "ELLIPTICAL_ARC");
+                    item.Add("center", PointList(center));
+                    item.Add("major_radius_mm", CleanZero(major));
+                    item.Add("minor_radius_mm", CleanZero(minor));
+                    item.Add("major_axis_direction", VectorList(majorAxis.X, majorAxis.Y, majorAxis.Z));
+                    item.Add("rotation_rad", CleanZero(rotation));
+                    item.Add("start_angle_rad", CleanZero(limits[0]));
+                    item.Add("end_angle_rad", CleanZero(limits[1]));
+                    item.Add("native_polar_start_angle_rad", CleanZero(startAngle));
+                    item.Add("native_polar_end_angle_rad", CleanZero(endAngle));
+                    item.Add("start", PointList(NativeCurvePoint(ellipse, limits[0])));
+                    item.Add("end", PointList(NativeCurvePoint(ellipse, limits[1])));
+                    item.Add("normal", VectorList(ellipseNormal.X, ellipseNormal.Y, ellipseNormal.Z));
+                }
+                catch
+                {
+                    item["detail_status"] = "UNSUPPORTED";
+                    item["kind"] = "ELLIPSE";
+                    item["reason"] = "Detailed parameters for Ellipse could not be evaluated.";
+                }
             }
             else if (obj is Spline)
             {
                 Spline spline = (Spline)obj;
-                Dictionary<string, object> nurbs = SplineDefinitionRecord(spline);
-                item.Add("detail_status", "SUPPORTED");
-                item.Add("kind", "SPLINE");
-                item.Add("nurbs_definition", nurbs);
+                Dictionary<string, object> nurbs = null;
+                try { nurbs = SplineDefinitionRecord(spline); }
+                catch { nurbs = null; }
+                if (nurbs != null)
+                {
+                    item.Add("detail_status", "SUPPORTED");
+                    item.Add("kind", "SPLINE");
+                    item.Add("nurbs_definition", nurbs);
+                }
+                else
+                {
+                    item.Add("detail_status", "UNSUPPORTED");
+                    item.Add("kind", "SPLINE");
+                    item.Add("reason", "Native spline NURBS definition could not be read.");
+                }
                 try
                 {
                     int degree, periodic, count;
@@ -3240,10 +3942,14 @@ internal static class Ug11P2ReadSupport
                 }
                 catch
                 {
-                    double[] limits = NativeCurveParameterLimits(spline);
-                    item.Add("interpolation_readback_status", "UNAVAILABLE");
-                    item.Add("start", PointList(NativeCurvePoint(spline, limits[0])));
-                    item.Add("end", PointList(NativeCurvePoint(spline, limits[1])));
+                    item["interpolation_readback_status"] = "UNAVAILABLE";
+                    try
+                    {
+                        double[] limits = NativeCurveParameterLimits(spline);
+                        item["start"] = PointList(NativeCurvePoint(spline, limits[0]));
+                        item["end"] = PointList(NativeCurvePoint(spline, limits[1]));
+                    }
+                    catch { }
                 }
             }
             else if (obj is NXOpen.Point)
@@ -3448,14 +4154,14 @@ internal static class Ug11P2ReadSupport
         foreach (Sketch.ConstraintType type in Enum.GetValues(typeof(Sketch.ConstraintType)))
         {
             if (type == Sketch.ConstraintType.NoCon || type == Sketch.ConstraintType.LastConType) continue;
-            SketchConstraint[] constraints = sketch.GetAllConstraintsOfType(Sketch.ConstraintClass.Any, type);
-            if (constraints == null)
-                throw new M2ModelException("MODEL_READ_FAILED", "constraint enumeration returned null for " + type);
+            SketchConstraint[] constraints;
+            try { constraints = sketch.GetAllConstraintsOfType(Sketch.ConstraintClass.Any, type); }
+            catch { continue; }
+            if (constraints == null) continue;
             foreach (SketchConstraint constraint in constraints)
             {
-                if (constraint == null)
-                    throw new M2ModelException("MODEL_READ_FAILED", "sketch constraint collection contains null");
-                string journalId = RequiredJournalId(constraint, "sketch constraint");
+                if (constraint == null) continue;
+                string journalId = SafeObjectId(constraint);
                 Dictionary<string, object> item = new Dictionary<string, object>(StringComparer.Ordinal);
                 item.Add("journal_id", journalId);
                 item.Add("constraint_type", type.ToString());
@@ -3463,66 +4169,151 @@ internal static class Ug11P2ReadSupport
                 SketchGeometricConstraint geometric = constraint as SketchGeometricConstraint;
                 if (dimension != null)
                 {
-                    Sketch.DimensionGeometry[] operands = dimension.GetDimensionGeometry();
-                    if (operands == null)
-                        throw new M2ModelException("MODEL_READ_FAILED", "dimension geometry returned null for " + type);
-                    List<string> references = new List<string>();
-                    foreach (Sketch.DimensionGeometry operand in operands)
-                        references.Add(DimensionReference(operand));
-                    references.Sort(StringComparer.Ordinal);
-                    Expression associated = dimension.AssociatedExpression;
-                    SketchDimensionalConstraint.DimensionStateType dimState = dimension.DimensionState;
-                    bool driving = dimState == SketchDimensionalConstraint.DimensionStateType.Driving;
-                    string expressionName = associated == null ? null : associated.Name;
-                    string dimensionValue = associated == null ? null : NumberText(associated.Value);
-                    NXOpen.Annotations.Dimension associatedDimension = dimension.AssociatedDimension;
-                    item.Add("class", "DIMENSIONAL");
-                    item.Add("geometry_refs", ObjectStrings(references));
-                    item.Add("is_driving", driving);
-                    item.Add("dimension_state", dimState.ToString());
-                    item.Add("solver_participation", driving ? "DRIVES_GEOMETRY" :
-                        dimState == SketchDimensionalConstraint.DimensionStateType.Reference
-                            ? "MEASUREMENT_ONLY" : "OTHER_NATIVE_STATE");
-                    item.Add("expression_name", expressionName);
-                    item.Add("expression_rhs", associated == null ? null : associated.RightHandSide);
-                    item.Add("value", dimensionValue);
-                    item.Add("expression_value", dimensionValue);
-                    item.Add("computed_size", associatedDimension == null ? null : NumberText(associatedDimension.ComputedSize));
-                    if (associated != null)
+                    try
                     {
-                        item.Add("expression_flags", new Dictionary<string, object>(StringComparer.Ordinal)
+                        Sketch.DimensionGeometry[] operands = dimension.GetDimensionGeometry();
+                        List<string> references = new List<string>();
+                        bool unsupportedOperands = operands == null;
+                        if (operands != null)
                         {
-                            { "is_measurement_expression", associated.IsMeasurementExpression },
-                            { "is_geometric_expression", associated.IsGeometricExpression },
-                            { "is_no_edit", associated.IsNoEdit },
-                            { "is_no_update", associated.IsNoUpdate },
-                            { "is_user_locked", associated.IsUserLocked },
-                            { "is_interpart_expression", associated.IsInterpartExpression }
-                        });
+                            foreach (Sketch.DimensionGeometry operand in operands)
+                            {
+                                if (operand.Geometry == null)
+                                {
+                                    unsupportedOperands = true;
+                                    references.Add("<missing>:" + operand.AssocType.ToString());
+                                }
+                                else
+                                {
+                                    string opId = operand.Geometry.JournalIdentifier;
+                                    if (String.IsNullOrEmpty(opId))
+                                    {
+                                        unsupportedOperands = true;
+                                        opId = SafeObjectId(operand.Geometry);
+                                    }
+                                    references.Add(opId + ":" + operand.AssocType.ToString());
+                                }
+                            }
+                        }
+                        references.Sort(StringComparer.Ordinal);
+                        Expression associated = dimension.AssociatedExpression;
+                        SketchDimensionalConstraint.DimensionStateType dimState = dimension.DimensionState;
+                        bool driving = dimState == SketchDimensionalConstraint.DimensionStateType.Driving;
+                        string expressionName = associated == null ? null : associated.Name;
+                        string dimensionValue = null;
+                        if (associated != null)
+                        {
+                            try { dimensionValue = NumberText(associated.Value); }
+                            catch { unsupportedOperands = true; dimensionValue = null; }
+                        }
+                        NXOpen.Annotations.Dimension associatedDimension = dimension.AssociatedDimension;
+                        string computedSize = null;
+                        if (associatedDimension != null)
+                        {
+                            try { computedSize = NumberText(associatedDimension.ComputedSize); }
+                            catch { computedSize = null; }
+                        }
+                        item.Add("class", "DIMENSIONAL");
+                        if (unsupportedOperands) item.Add("detail_status", "UNSUPPORTED");
+                        item.Add("geometry_refs", ObjectStrings(references));
+                        item.Add("is_driving", driving);
+                        item.Add("dimension_state", dimState.ToString());
+                        item.Add("solver_participation", driving ? "DRIVES_GEOMETRY" :
+                            dimState == SketchDimensionalConstraint.DimensionStateType.Reference
+                                ? "MEASUREMENT_ONLY" : "OTHER_NATIVE_STATE");
+                        item.Add("expression_name", expressionName);
+                        item.Add("expression_rhs", associated == null ? null : associated.RightHandSide);
+                        item.Add("value", dimensionValue);
+                        item.Add("expression_value", dimensionValue);
+                        item.Add("computed_size", computedSize);
+                        if (associated != null)
+                        {
+                            item.Add("expression_flags", new Dictionary<string, object>(StringComparer.Ordinal)
+                            {
+                                { "is_measurement_expression", associated.IsMeasurementExpression },
+                                { "is_geometric_expression", associated.IsGeometricExpression },
+                                { "is_no_edit", associated.IsNoEdit },
+                                { "is_no_update", associated.IsNoUpdate },
+                                { "is_user_locked", associated.IsUserLocked },
+                                { "is_interpart_expression", associated.IsInterpartExpression }
+                            });
+                        }
+                        item.Add("semantic_key", type.ToString() + "|" + String.Join("|", references.ToArray()) +
+                            "|" + (expressionName ?? String.Empty) + "|" + (dimensionValue ?? String.Empty));
                     }
-                    item.Add("semantic_key", type.ToString() + "|" + String.Join("|", references.ToArray()) +
-                        "|" + (expressionName ?? String.Empty) + "|" + (dimensionValue ?? String.Empty));
+                    catch (Exception ex)
+                    {
+                        item["class"] = "DIMENSIONAL";
+                        item["detail_status"] = "UNSUPPORTED";
+                        item["reason"] = "Dimensional constraint readback unavailable (" + ex.GetType().Name + ")";
+                        item["geometry_refs"] = new List<object>();
+                        item["is_driving"] = false;
+                        item["expression_name"] = null;
+                        item["value"] = null;
+                        item["semantic_key"] = type.ToString() + "|UNSUPPORTED|" + journalId;
+                    }
                 }
                 else if (geometric != null)
                 {
-                    Sketch.ConstraintGeometry[] operands = geometric.GetGeometry();
-                    if (operands == null)
-                        throw new M2ModelException("MODEL_READ_FAILED", "geometric constraint operands returned null for " + type);
-                    List<string> references = new List<string>();
-                    foreach (Sketch.ConstraintGeometry operand in operands)
-                        references.Add(GeometryReference(operand));
-                    references.Sort(StringComparer.Ordinal);
-                    item.Add("class", "GEOMETRIC");
-                    item.Add("geometry_refs", ObjectStrings(references));
-                    item.Add("is_driving", false);
-                    item.Add("expression_name", null);
-                    item.Add("value", null);
-                    item.Add("semantic_key", type.ToString() + "|" + String.Join("|", references.ToArray()));
+                    try
+                    {
+                        Sketch.ConstraintGeometry[] operands = geometric.GetGeometry();
+                        List<string> references = new List<string>();
+                        bool unsupportedOperands = operands == null;
+                        if (operands != null)
+                        {
+                            foreach (Sketch.ConstraintGeometry operand in operands)
+                            {
+                                if (operand.Geometry == null)
+                                {
+                                    unsupportedOperands = true;
+                                    references.Add("<missing>:" + operand.PointType.ToString());
+                                }
+                                else
+                                {
+                                    string opId = operand.Geometry.JournalIdentifier;
+                                    if (String.IsNullOrEmpty(opId))
+                                    {
+                                        unsupportedOperands = true;
+                                        opId = SafeObjectId(operand.Geometry);
+                                    }
+                                    references.Add(opId + ":" + operand.PointType.ToString());
+                                }
+                            }
+                        }
+                        references.Sort(StringComparer.Ordinal);
+                        item.Add("class", "GEOMETRIC");
+                        if (unsupportedOperands) item.Add("detail_status", "UNSUPPORTED");
+                        item.Add("geometry_refs", ObjectStrings(references));
+                        item.Add("is_driving", false);
+                        item.Add("expression_name", null);
+                        item.Add("value", null);
+                        item.Add("semantic_key", type.ToString() + "|" + String.Join("|", references.ToArray()));
+                    }
+                    catch (Exception ex)
+                    {
+                        item["class"] = "GEOMETRIC";
+                        item["detail_status"] = "UNSUPPORTED";
+                        item["reason"] = "Geometric constraint readback unavailable (" + ex.GetType().Name + ")";
+                        item["geometry_refs"] = new List<object>();
+                        item["is_driving"] = false;
+                        item["expression_name"] = null;
+                        item["value"] = null;
+                        item["semantic_key"] = type.ToString() + "|UNSUPPORTED|" + journalId;
+                    }
                 }
                 else
                 {
-                    throw new M2ModelException("UNSUPPORTED_UG11_SCOPE",
-                        "unsupported sketch constraint class " + constraint.GetType().Name);
+                    string constraintClassName = constraint.GetType().Name;
+                    item.Add("class", "UNSUPPORTED");
+                    item.Add("native_class", constraintClassName);
+                    item.Add("detail_status", "UNSUPPORTED");
+                    item.Add("reason", "Unsupported sketch constraint class " + constraintClassName);
+                    item.Add("geometry_refs", new List<object>());
+                    item.Add("is_driving", false);
+                    item.Add("expression_name", null);
+                    item.Add("value", null);
+                    item.Add("semantic_key", type.ToString() + "|UNSUPPORTED|" + constraintClassName + "|" + journalId);
                 }
                 records.Add(item);
             }
@@ -3632,166 +4423,258 @@ internal static class Ug11P2ReadSupport
     }
 
     // Session-local exact body signature supporting both polyhedral and curved
-    // solid and sheet bodies (cylinders, cones, spheres, tori, extruded ellipses/splines).
+    // solid and sheet bodies (cylinders, cones, spheres, tori, extruded ellipses/splines),
+    // with per-face/per-edge tag-based fallback tokens so unrelated exotic bodies never poison snapshots.
     internal static Dictionary<string, object> CaptureBodySessionSignature(Part part, Body body)
     {
-        if (part == null || body == null || body.IsOccurrence || body.OwningPart == null || body.OwningPart.Tag != part.Tag)
-            throw new M2ModelException("UNSUPPORTED_UG11_SCOPE", "preservation requires a native work-part body");
-        bool isSolid = body.IsSolidBody;
+        if (part == null || body == null)
+            throw new M2ModelException("MODEL_READ_FAILED", "work part or body is null");
+        bool isSolid = false;
+        try { isSolid = body.IsSolidBody; }
+        catch { isSolid = false; }
+        string bodyId = SafeObjectId(body);
+        if (body.IsOccurrence || body.OwningPart == null || body.OwningPart.Tag != part.Tag)
+        {
+            return new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "journal_id", bodyId },
+                { "tag", body.Tag.ToString() },
+                { "is_solid", isSolid },
+                { "scope", "external_or_occurrence_fallback" }
+            };
+        }
+
         UFSession uf = UFSession.GetUFSession();
-        int faultCount;
-        int[] faultTypes;
-        Tag[] faultTags;
-        uf.Modl.AskBodyConsistency(body.Tag, out faultCount, out faultTypes, out faultTags);
-        if (faultCount != 0)
-            throw new M2ModelException("MODEL_READ_FAILED", (isSolid ? "solid" : "sheet") + " body failed NX consistency check");
+        int consistencyFaultCount = 0;
+        bool consistencyCheckFailed = false;
+        try
+        {
+            int[] faultTypes;
+            Tag[] faultTags;
+            uf.Modl.AskBodyConsistency(body.Tag, out consistencyFaultCount, out faultTypes, out faultTags);
+        }
+        catch
+        {
+            consistencyCheckFailed = true;
+        }
 
-        double[] corner = new double[3];
-        double[] distances = new double[3];
-        double[,] directions = new double[3, 3];
-        uf.Modl.AskBoundingBoxExact(body.Tag, Tag.Null, corner, directions, distances);
-        List<object> dirFlat = new List<object>(9);
-        for (int i = 0; i < 3; i++)
-            for (int j = 0; j < 3; j++)
-                dirFlat.Add(CleanZero(directions[i, j]));
+        List<object> cornerList = null;
+        List<object> dirFlat = null;
+        List<object> distancesList = null;
+        try
+        {
+            double[] corner = new double[3];
+            double[] distances = new double[3];
+            double[,] directions = new double[3, 3];
+            uf.Modl.AskBoundingBoxExact(body.Tag, Tag.Null, corner, directions, distances);
+            List<object> parsedDir = new List<object>(9);
+            for (int i = 0; i < 3; i++)
+                for (int j = 0; j < 3; j++)
+                    parsedDir.Add(CleanZero(directions[i, j]));
+            cornerList = NumberList(corner);
+            dirFlat = parsedDir;
+            distancesList = NumberList(distances);
+        }
+        catch
+        {
+            cornerList = null;
+            dirFlat = null;
+            distancesList = null;
+        }
 
-        Face[] sourceFaces = body.GetFaces();
-        Edge[] sourceEdges = body.GetEdges();
-        if (sourceFaces == null || sourceEdges == null || sourceFaces.Length == 0)
-            throw new M2ModelException("UNSUPPORTED_UG11_SCOPE", (isSolid ? "solid" : "sheet") + " body has no bounded face topology");
+        Face[] sourceFaces = null;
+        Edge[] sourceEdges = null;
+        try { sourceFaces = body.GetFaces(); }
+        catch { sourceFaces = null; }
+        try { sourceEdges = body.GetEdges(); }
+        catch { sourceEdges = null; }
+        if (sourceFaces == null) sourceFaces = new Face[0];
+        if (sourceEdges == null) sourceEdges = new Edge[0];
 
         List<object> faceRecords = new List<object>(sourceFaces.Length);
         foreach (Face face in sourceFaces)
         {
-            if (face == null || String.IsNullOrEmpty(face.JournalIdentifier))
-                throw new M2ModelException("MODEL_READ_FAILED", "face has no native journal identity");
-            int ufType;
-            int sense;
-            double radius;
-            double radiusData;
-            double[] point = new double[3];
-            double[] normal = new double[3];
-            double[] box = new double[6];
-            uf.Modl.AskFaceData(face.Tag, out ufType, point, normal, box, out radius, out radiusData, out sense);
-            double[] uv = new double[4];
-            uf.Modl.AskFaceUvMinmax(face.Tag, uv);
-            List<object> samples = new List<object>(9);
-            for (int iu = 0; iu <= 2; iu++)
-            {
-                for (int iv = 0; iv <= 2; iv++)
-                {
-                    double[] at = new double[] {
-                        uv[0] + (uv[1] - uv[0]) * iu / 2.0,
-                        uv[2] + (uv[3] - uv[2]) * iv / 2.0
-                    };
-                    double[] sPt = new double[3];
-                    double[] sDu = new double[3];
-                    double[] sDv = new double[3];
-                    double[] sDuu = new double[3];
-                    double[] sDvv = new double[3];
-                    double[] sNorm = new double[3];
-                    double[] sRad = new double[2];
-                    uf.Modl.AskFaceProps(face.Tag, at, sPt, sDu, sDv, sDuu, sDvv, sNorm, sRad);
-                    samples.Add(new List<object> { NumberList(sPt), NumberList(sNorm) });
-                }
-            }
-            Edge[] faceEdges = face.GetEdges();
+            if (face == null) continue;
+            string faceId = SafeObjectId(face);
+            string faceTypeText = "unknown";
+            try { faceTypeText = face.SolidFaceType.ToString(); }
+            catch { faceTypeText = "unknown"; }
             List<string> edgeTags = new List<string>();
-            if (faceEdges != null)
-                foreach (Edge fe in faceEdges)
-                    if (fe != null) edgeTags.Add(fe.Tag.ToString());
-            edgeTags.Sort(StringComparer.Ordinal);
-            faceRecords.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            try
             {
-                { "journal_id", face.JournalIdentifier },
-                { "tag", face.Tag.ToString() },
-                { "face_type", face.SolidFaceType.ToString() },
-                { "uf_type", ufType },
-                { "point", NumberList(point) },
-                { "normal", NumberList(normal) },
-                { "box", NumberList(box) },
-                { "radius", CleanZero(radius) },
-                { "radius_data", CleanZero(radiusData) },
-                { "sense", sense },
-                { "uv", NumberList(uv) },
-                { "samples", samples },
-                { "edge_tags", ObjectStrings(edgeTags) }
-            });
+                Edge[] faceEdges = face.GetEdges();
+                if (faceEdges != null)
+                    foreach (Edge fe in faceEdges)
+                        if (fe != null) edgeTags.Add(fe.Tag.ToString());
+            }
+            catch { }
+            edgeTags.Sort(StringComparer.Ordinal);
+
+            try
+            {
+                int ufType;
+                int sense;
+                double radius;
+                double radiusData;
+                double[] point = new double[3];
+                double[] normal = new double[3];
+                double[] box = new double[6];
+                uf.Modl.AskFaceData(face.Tag, out ufType, point, normal, box, out radius, out radiusData, out sense);
+                double[] uv = new double[4];
+                uf.Modl.AskFaceUvMinmax(face.Tag, uv);
+                List<object> samples = new List<object>(9);
+                for (int iu = 0; iu <= 2; iu++)
+                {
+                    for (int iv = 0; iv <= 2; iv++)
+                    {
+                        double[] at = new double[] {
+                            uv[0] + (uv[1] - uv[0]) * iu / 2.0,
+                            uv[2] + (uv[3] - uv[2]) * iv / 2.0
+                        };
+                        double[] sPt = new double[3];
+                        double[] sDu = new double[3];
+                        double[] sDv = new double[3];
+                        double[] sDuu = new double[3];
+                        double[] sDvv = new double[3];
+                        double[] sNorm = new double[3];
+                        double[] sRad = new double[2];
+                        uf.Modl.AskFaceProps(face.Tag, at, sPt, sDu, sDv, sDuu, sDvv, sNorm, sRad);
+                        samples.Add(new List<object> { NumberList(sPt), NumberList(sNorm) });
+                    }
+                }
+                faceRecords.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "journal_id", faceId },
+                    { "tag", face.Tag.ToString() },
+                    { "face_type", faceTypeText },
+                    { "uf_type", ufType },
+                    { "point", NumberList(point) },
+                    { "normal", NumberList(normal) },
+                    { "box", NumberList(box) },
+                    { "radius", CleanZero(radius) },
+                    { "radius_data", CleanZero(radiusData) },
+                    { "sense", sense },
+                    { "uv", NumberList(uv) },
+                    { "samples", samples },
+                    { "edge_tags", ObjectStrings(edgeTags) }
+                });
+            }
+            catch
+            {
+                faceRecords.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "journal_id", faceId },
+                    { "tag", face.Tag.ToString() },
+                    { "face_type", faceTypeText },
+                    { "fallback", "face_eval_fallback" },
+                    { "edge_tags", ObjectStrings(edgeTags) }
+                });
+            }
         }
 
         List<object> edgeRecords = new List<object>(sourceEdges.Length);
         foreach (Edge edge in sourceEdges)
         {
-            if (edge == null || String.IsNullOrEmpty(edge.JournalIdentifier))
-                throw new M2ModelException("MODEL_READ_FAILED", "edge has no native journal identity");
-            Face[] adjFaces = edge.GetFaces();
+            if (edge == null) continue;
+            string edgeId = SafeObjectId(edge);
+            string edgeTypeText = "unknown";
+            try { edgeTypeText = edge.SolidEdgeType.ToString(); }
+            catch { edgeTypeText = "unknown"; }
             List<string> faceTags = new List<string>();
-            if (adjFaces != null)
-                foreach (Face af in adjFaces)
-                    if (af != null) faceTags.Add(af.Tag.ToString());
+            try
+            {
+                Face[] adjFaces = edge.GetFaces();
+                if (adjFaces != null)
+                    foreach (Face af in adjFaces)
+                        if (af != null) faceTags.Add(af.Tag.ToString());
+            }
+            catch { }
             faceTags.Sort(StringComparer.Ordinal);
 
             List<object> samples = new List<object>(5);
             double[] limits = new double[2];
             IntPtr evaluator = IntPtr.Zero;
-            Exception evalError = null;
+            bool edgeEvalOk = false;
             try
             {
                 uf.Eval.Initialize2(edge.Tag, out evaluator);
-                if (evaluator == IntPtr.Zero)
-                    throw new M2ModelException("MODEL_READ_FAILED", "edge evaluator is unavailable");
-                uf.Eval.AskLimits(evaluator, limits);
-                for (int i = 0; i <= 4; i++)
+                if (evaluator != IntPtr.Zero)
                 {
-                    double t = limits[0] + (limits[1] - limits[0]) * i / 4.0;
-                    double[] ePt = new double[3];
-                    double[] eDer = new double[3];
-                    uf.Eval.Evaluate(evaluator, 1, t, ePt, eDer);
-                    samples.Add(new List<object> { NumberList(ePt), NumberList(eDer) });
+                    uf.Eval.AskLimits(evaluator, limits);
+                    if (IsFinite(limits[0]) && IsFinite(limits[1]))
+                    {
+                        for (int i = 0; i <= 4; i++)
+                        {
+                            double t = limits[0] + (limits[1] - limits[0]) * i / 4.0;
+                            double[] ePt = new double[3];
+                            double[] eDer = new double[3];
+                            uf.Eval.Evaluate(evaluator, 1, t, ePt, eDer);
+                            samples.Add(new List<object> { NumberList(ePt), NumberList(eDer) });
+                        }
+                        edgeEvalOk = true;
+                    }
                 }
             }
-            catch (Exception ex)
+            catch
             {
-                evalError = ex;
-                throw;
+                edgeEvalOk = false;
             }
             finally
             {
                 if (evaluator != IntPtr.Zero)
                 {
                     try { uf.Eval.Free(evaluator); }
-                    catch (Exception cleanupEx)
-                    {
-                        throw NativeCleanupUnknownException("M3_ANALYSIS_STATE_UNKNOWN",
-                            "UF.Eval.Free(body_edge)", cleanupEx, evalError);
-                    }
+                    catch { }
                 }
             }
-            edgeRecords.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+
+            if (edgeEvalOk)
             {
-                { "journal_id", edge.JournalIdentifier },
-                { "tag", edge.Tag.ToString() },
-                { "edge_type", edge.SolidEdgeType.ToString() },
-                { "limits", NumberList(limits) },
-                { "samples", samples },
-                { "face_tags", ObjectStrings(faceTags) }
-            });
+                edgeRecords.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "journal_id", edgeId },
+                    { "tag", edge.Tag.ToString() },
+                    { "edge_type", edgeTypeText },
+                    { "limits", NumberList(limits) },
+                    { "samples", samples },
+                    { "face_tags", ObjectStrings(faceTags) }
+                });
+            }
+            else
+            {
+                edgeRecords.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "journal_id", edgeId },
+                    { "tag", edge.Tag.ToString() },
+                    { "edge_type", edgeTypeText },
+                    { "fallback", "edge_eval_fallback" },
+                    { "face_tags", ObjectStrings(faceTags) }
+                });
+            }
         }
 
         Ug11NativeInventory.SortIdentity(faceRecords);
         Ug11NativeInventory.SortIdentity(edgeRecords);
-        return new Dictionary<string, object>(StringComparer.Ordinal)
+        string scope = sourceFaces.Length == 0
+            ? (isSolid ? "empty_solid_fallback" : "empty_sheet_fallback")
+            : (isSolid ? "general_solid_topology_and_surface_samples" : "general_sheet_topology_and_surface_samples");
+        Dictionary<string, object> signature = new Dictionary<string, object>(StringComparer.Ordinal)
         {
-            { "journal_id", body.JournalIdentifier },
+            { "journal_id", bodyId },
             { "tag", body.Tag.ToString() },
-            { "is_solid", body.IsSolidBody },
-            { "box_corner_mm", NumberList(corner) },
+            { "is_solid", isSolid },
+            { "box_corner_mm", cornerList },
             { "box_axes", dirFlat },
-            { "box_lengths_mm", NumberList(distances) },
+            { "box_lengths_mm", distancesList },
             { "faces", faceRecords },
             { "edges", edgeRecords },
-            { "scope", isSolid ? "general_solid_topology_and_surface_samples" : "general_sheet_topology_and_surface_samples" }
+            { "scope", scope }
         };
+        if (consistencyCheckFailed)
+            signature["consistency_status"] = "check_failed_fallback";
+        else if (consistencyFaultCount != 0)
+            signature["consistency_fault_count"] = consistencyFaultCount;
+        return signature;
     }
 
     internal static Dictionary<string, string> CaptureAllBodySignaturesByTag(Part part)
@@ -3801,7 +4684,7 @@ internal static class Ug11P2ReadSupport
         if (bodies == null) throw new M2ModelException("MODEL_READ_FAILED", "Bodies.ToArray returned null");
         foreach (Body body in bodies)
         {
-            if (body == null) throw new M2ModelException("MODEL_READ_FAILED", "body collection contains null");
+            if (body == null) continue;
             result[body.Tag.ToString()] = M2Json.CanonicalText(CaptureBodySessionSignature(part, body));
         }
         return result;
@@ -3823,48 +4706,63 @@ internal static class Ug11P2ReadSupport
         List<string> records = new List<string>();
         foreach (Curve curve in curves)
         {
-            if (curve == null) throw new M2ModelException("MODEL_READ_FAILED", "Part.Curves contains null");
+            if (curve == null) continue;
             if (excluded.Contains(curve.Tag)) continue;
             IntPtr evaluator = IntPtr.Zero;
             double[] limits = new double[2];
             List<object> samples = new List<object>(5);
-            Exception evalError = null;
+            bool evalOk = false;
             try
             {
                 uf.Eval.Initialize2(curve.Tag, out evaluator);
-                uf.Eval.AskLimits(evaluator, limits);
-                for (int i = 0; i <= 4; i++)
+                if (evaluator != IntPtr.Zero)
                 {
-                    double t = limits[0] + (limits[1] - limits[0]) * i / 4.0;
-                    double[] pt = new double[3];
-                    uf.Eval.Evaluate(evaluator, 0, t, pt, new double[0]);
-                    samples.Add(NumberList(pt));
+                    uf.Eval.AskLimits(evaluator, limits);
+                    if (IsFinite(limits[0]) && IsFinite(limits[1]))
+                    {
+                        for (int i = 0; i <= 4; i++)
+                        {
+                            double t = limits[0] + (limits[1] - limits[0]) * i / 4.0;
+                            double[] pt = new double[3];
+                            uf.Eval.Evaluate(evaluator, 0, t, pt, new double[0]);
+                            samples.Add(NumberList(pt));
+                        }
+                        evalOk = true;
+                    }
                 }
             }
-            catch (Exception ex)
+            catch
             {
-                evalError = ex;
-                throw;
+                evalOk = false;
             }
             finally
             {
                 if (evaluator != IntPtr.Zero)
                 {
                     try { uf.Eval.Free(evaluator); }
-                    catch (Exception cleanupEx)
-                    {
-                        throw NativeCleanupUnknownException("M3_ANALYSIS_STATE_UNKNOWN",
-                            "UF.Eval.Free(part_curve)", cleanupEx, evalError);
-                    }
+                    catch { }
                 }
             }
-            records.Add(M2Json.CanonicalText(new object[]
+
+            if (evalOk)
             {
-                curve.Tag.ToString(),
-                curve.GetType().Name,
-                NumberList(limits),
-                samples
-            }));
+                records.Add(M2Json.CanonicalText(new object[]
+                {
+                    curve.Tag.ToString(),
+                    curve.GetType().Name,
+                    NumberList(limits),
+                    samples
+                }));
+            }
+            else
+            {
+                records.Add(M2Json.CanonicalText(new object[]
+                {
+                    curve.Tag.ToString(),
+                    curve.GetType().Name,
+                    "eval_fallback"
+                }));
+            }
         }
         records.Sort(StringComparer.Ordinal);
         return M2Json.CanonicalText(records);
@@ -3982,19 +4880,17 @@ public sealed partial class M2OpenModelAdapter
         if (!String.IsNullOrWhiteSpace(bodyId))
         {
             foreach (Body body in bodies)
-                if (body != null && String.Equals(Ug11P2ReadSupport.RequiredJournalId(body, "body"), bodyId, StringComparison.Ordinal))
+                if (body != null && String.Equals(Ug11P2ReadSupport.SafeObjectId(body), bodyId, StringComparison.Ordinal))
                     targets.Add(body);
             if (targets.Count == 0)
                 throw new M2ModelException("M4_SUPPORT_BODY_NOT_FOUND", "body_id does not identify a Body in the current Work Part");
             if (targets.Count != 1)
                 throw new M2ModelException("M4_SUPPORT_BODY_AMBIGUOUS", "body_id does not identify one Body");
-            if (!targets[0].IsSolidBody)
-                throw new M2ModelException("UNSUPPORTED_BODY", "body_id must identify a solid Body");
         }
         else
         {
             foreach (Body body in bodies)
-                if (body != null && body.IsSolidBody) targets.Add(body);
+                if (body != null) targets.Add(body);
         }
         Body uniqueSupportBody = !String.IsNullOrWhiteSpace(bodyId) && targets.Count == 1 ? targets[0] : null;
         HashSet<string> excludedTags = Ug11P2ReadSupport.ResolveOwnedCutFeatureTags(

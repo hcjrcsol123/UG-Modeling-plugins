@@ -160,7 +160,7 @@ public static class M3NxFeatureFactory
         }
     }
 
-    /// <summary>Creates a native associative offset DatumPlane from a planar Face or DatumPlane.</summary>
+    /// <summary>Creates a native associative offset DatumPlane from a planar Face (solid or sheet) or DatumPlane (including DatumCsys internal planes).</summary>
     public static Feature CreateOffsetDatumPlane(Part part, NXObject reference, double signedDistanceMm)
     {
         RequirePart(part);
@@ -199,8 +199,8 @@ public static class M3NxFeatureFactory
         }
     }
 
-    /// <summary>Creates an associative native angle DatumPlane with a right-hand signed angle about a native Line.</summary>
-    public static Feature CreateAngleDatumPlane(Part part, NXObject reference, Line axisLine, double rightHandAngleDeg)
+    /// <summary>Creates an associative native angle DatumPlane with a right-hand signed angle about a native Line or linear Edge.</summary>
+    public static Feature CreateAngleDatumPlane(Part part, NXObject reference, NXObject axisObject, double rightHandAngleDeg)
     {
         RequirePart(part);
         RequireFinite(rightHandAngleDeg, "angle DatumPlane angle");
@@ -208,7 +208,7 @@ public static class M3NxFeatureFactory
             throw new ArgumentOutOfRangeException("rightHandAngleDeg", "angle DatumPlane angle must be between -180 and 180 degrees");
         if (!(reference is Face) && !(reference is DatumPlane))
             throw new ArgumentException("angle DatumPlane reference must be a planar Face or DatumPlane", "reference");
-        if (axisLine == null) throw new ArgumentNullException("axisLine");
+        RequireLinearGeometry(axisObject, "axisObject");
 
         string stage = "CreateDatumPlaneBuilder";
         DatumPlaneBuilder builder = null;
@@ -221,7 +221,7 @@ public static class M3NxFeatureFactory
             stage = "SetMethod(Angle)";
             plane.SetMethod(PlaneTypes.MethodType.Angle);
             stage = "SetGeometry";
-            plane.SetGeometry(new NXObject[] { reference, axisLine });
+            plane.SetGeometry(new NXObject[] { reference, axisObject });
             stage = "SetExpression";
             // NX's native positive angle rotates opposite the public right-hand convention.
             string expression = (-rightHandAngleDeg).ToString("R", CultureInfo.InvariantCulture);
@@ -244,14 +244,14 @@ public static class M3NxFeatureFactory
         }
     }
 
-    /// <summary>Creates a native associative TwoLines DatumPlane using NX's verified Three alternate.</summary>
-    public static Feature CreateTwoLineDatumPlane(Part part, Line line1, Line line2)
+    /// <summary>Creates a native associative TwoLines DatumPlane from two distinct native Lines or linear Edges using NX's verified Three alternate.</summary>
+    public static Feature CreateTwoLineDatumPlane(Part part, NXObject line1, NXObject line2)
     {
         RequirePart(part);
-        if (line1 == null) throw new ArgumentNullException("line1");
-        if (line2 == null) throw new ArgumentNullException("line2");
+        RequireLinearGeometry(line1, "line1");
+        RequireLinearGeometry(line2, "line2");
         if (line1.Tag.Equals(line2.Tag))
-            throw new ArgumentException("two-line DatumPlane requires two distinct native NX Lines");
+            throw new ArgumentException("two-line DatumPlane requires two distinct native NX Lines or linear Edges");
 
         string stage = "CreateDatumPlaneBuilder";
         DatumPlaneBuilder builder = null;
@@ -860,6 +860,15 @@ public static class M3NxFeatureFactory
     private static void RequirePart(Part part)
     {
         if (part == null) throw new ArgumentNullException("part");
+    }
+
+    private static void RequireLinearGeometry(NXObject geometry, string paramName)
+    {
+        if (geometry == null) throw new ArgumentNullException(paramName);
+        if (geometry is Line) return;
+        Edge edge = geometry as Edge;
+        if (edge != null && edge.SolidEdgeType == Edge.EdgeType.Linear) return;
+        throw new ArgumentException(paramName + " must be a native Line or linear Edge", paramName);
     }
 
     private static void RequireTargetBody(Part part, Body targetBody)
