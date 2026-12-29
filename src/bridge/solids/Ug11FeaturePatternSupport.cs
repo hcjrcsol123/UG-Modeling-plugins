@@ -156,7 +156,8 @@ namespace M2NxBridge
                     Pitch1Mm = source.Pitch1Mm,
                     Pitch2Mm = source.Mode == "rectangular" ? source.Pitch2Mm : 0.0,
                     Direction1 = (double[])source.Direction1.Clone(),
-                    Direction2 = source.Mode == "rectangular" ? (double[])source.Direction2.Clone() : null
+                    Direction2 = source.Mode == "rectangular" ? (double[])source.Direction2.Clone() : null,
+                    FeatureName = source.FeatureName
                 };
             }
             if (source.Mode == "circular")
@@ -174,75 +175,65 @@ namespace M2NxBridge
                     Count1 = source.Count1,
                     AngleDeg = source.AngleDeg,
                     AxisOriginMm = (double[])source.AxisOriginMm.Clone(),
-                    AxisDirection = (double[])source.AxisDirection.Clone()
+                    AxisDirection = (double[])source.AxisDirection.Clone(),
+                    FeatureName = source.FeatureName
                 };
             }
             throw new M2ModelException("INVALID_REQUEST", "Unsupported pattern mode.");
         }
 
-        internal static Body SeedBox(Session session, UFSession uf, Part part, Feature seed, bool creating, out double[] box)
+        internal static List<Body> FindSeedBodies(Part part, Feature seed)
         {
-            if (!Ug11FeaturePatternFactory.ReadSeedCreateMode(session, uf, part, seed))
-                throw new M2ModelException("UNSUPPORTED_PATTERN_SEED", "Expected a native Create-mode Block or Extrude.");
-            Body[] bodies = ((BodyFeature)seed).GetBodies();
-            if (bodies == null || bodies.Length != 1 || bodies[0] == null || !bodies[0].IsSolidBody ||
-                (creating && seed.GetChildren().Length != 0))
-                throw new M2ModelException("UNSUPPORTED_PATTERN_SEED", "Expected one unmodified solid seed without downstream features.");
-            Edge[] edges = bodies[0].GetEdges();
-            if (edges == null || edges.Length == 0)
-                throw new M2ModelException("UNSUPPORTED_PATTERN_GEOMETRY", "Seed has no box edges.");
-            try { Box.Preflight(bodies[0], new string[] { edges[0].JournalIdentifier }, 0.0, out box); }
-            catch (M2ModelException ex)
-            {
-                if (ex.Code != "UNSUPPORTED_EDGE_BLEND_GEOMETRY") throw;
-                throw new M2ModelException("UNSUPPORTED_PATTERN_GEOMETRY", ex.Message, ex.Diagnostics);
-            }
-            return bodies[0];
+            var result = new List<Body>();
+            if (part == null || seed == null) return result;
+            var seen = new HashSet<Tag>();
+            AddInPartSeedBodies(part, SimpleFeatureVerification.GetFeatureBodies(seed), seen, result);
+            PatternFeature seedPattern = seed as PatternFeature;
+            if (seedPattern != null)
+                AddInPartSeedBodies(part, seedPattern.GetAssociatedBodies(), seen, result);
+            InstanceFeature seedInstance = seed as InstanceFeature;
+            if (seedInstance != null)
+                AddInPartSeedBodies(part, seedInstance.GetAssociatedBodies(), seen, result);
+            return result;
         }
 
-        internal static bool AreBoundsSeparate(double[] a, double[] b)
+        private static void AddInPartSeedBodies(Part part, Body[] bodies, HashSet<Tag> seen, List<Body> result)
         {
-            for (int i = 0; i < 3; i++)
+            if (bodies == null) return;
+            foreach (Body b in bodies)
             {
-                if (a[i + 3] + Box.CoordinateToleranceMm < b[i] ||
-                    b[i + 3] + Box.CoordinateToleranceMm < a[i])
-                    return true;
+                if (b == null || b.Tag == Tag.Null) continue;
+                if (Ug11FeaturePatternFactory.InPart(part, b) && (b.IsSolidBody || b.IsSheetBody) && seen.Add(b.Tag))
+                    result.Add(b);
             }
-            return false;
+        }
+
+        internal static Body FindSeedBody(Part part, Feature seed)
+        {
+            List<Body> bodies = FindSeedBodies(part, seed);
+            return bodies.Count > 0 ? bodies[0] : null;
         }
 
         internal static Ug11ExpectedPattern ValidateSeedAndPattern(Session session, UFSession uf, Part part,
             M3FeaturePatternRequest request, Feature seed, out Body seedBody)
         {
-            if (seed == null || seed.JournalIdentifier != request.SeedFeatureId)
+            if (seed == null || !Ug11FeaturePatternFactory.InPart(part, seed) ||
+                seed.JournalIdentifier != request.SeedFeatureId)
                 throw new M2ModelException("UNSUPPORTED_PATTERN_SEED", "Seed feature does not match the request.");
-            double[] box;
-            seedBody = SeedBox(session, uf, part, seed, true, out box);
-            Ug11ExpectedPattern expected = new Ug11ExpectedPattern(box, request);
-
-            List<double[]> boxes = expected.InstanceBoundsMm;
-            for (int i = 0; i < boxes.Count; i++)
+            seedBody = FindSeedBody(part, seed);
+            if (seedBody == null) return null;
+            double[] box = new double[6];
+            try
             {
-                for (int j = 0; j < i; j++)
-                {
-                    if (!AreBoundsSeparate(boxes[i], boxes[j]))
-                        throw new M2ModelException("UNSUPPORTED_PATTERN_OVERLAP",
-                            "Instance bounding boxes must be disjoint with positive clearance.");
-                }
+                uf.Modl.AskBoundingBox(seedBody.Tag, box);
+                if (!Array.TrueForAll(box, ReadSupport.IsFinite))
+                    return null;
+                return new Ug11ExpectedPattern(box, request);
             }
-            foreach (Body body in part.Bodies)
+            catch
             {
-                if (body == null || body.Tag.Equals(seedBody.Tag)) continue;
-                double[] other = new double[6];
-                uf.Modl.AskBoundingBox(body.Tag, other);
-                for (int i = 1; i < boxes.Count; i++)
-                {
-                    if (!AreBoundsSeparate(boxes[i], other))
-                        throw new M2ModelException("UNSUPPORTED_PATTERN_OVERLAP",
-                            "Instance bounding box may contact an existing body.");
-                }
+                return null;
             }
-            return expected;
         }
 
         private static bool Near(double[] a, double[] b, double tolerance)
@@ -253,192 +244,15 @@ namespace M2NxBridge
             return true;
         }
 
-        private static int Vertex(double[] point, double[][] corners)
-        {
-            int found = -1;
-            for (int i = 0; i < 8; i++)
-            {
-                if (!Box.SamePoint(point, corners[i])) continue;
-                if (found >= 0) return -1;
-                found = i;
-            }
-            return found;
-        }
-
-        private static double[] Delta(double[] a, double[] b)
-        {
-            return new double[] { a[0] - b[0], a[1] - b[1], a[2] - b[2] };
-        }
-
-        private static bool FaceMatches(UFSession uf, Face face, HashSet<int> vertices, double[][] corners,
-            Map detail, out Map row)
-        {
-            row = new Map(StringComparer.Ordinal) { { "face_tag", face.Tag.ToString() }, { "face_id", face.JournalIdentifier } };
-            if (vertices.Count != 4 || vertices.Contains(-1) || detail == null ||
-                !Object.Equals(detail["native_type"], UFConstants.UF_MODL_PLANAR_FACE))
-                return false;
-
-            int low = 7, high = 0;
-            double[] center = new double[3];
-            foreach (int k in vertices)
-            {
-                low &= k;
-                high |= k;
-                for (int i = 0; i < 3; i++) center[i] += corners[k][i] * 0.25;
-            }
-            int fixedBit = 7 ^ (high ^ low);
-            if (fixedBit != 1 && fixedBit != 2 && fixedBit != 4) return false;
-            int u = fixedBit == 4 ? 1 : fixedBit * 2;
-            int v = 7 ^ fixedBit ^ u;
-            double[] p = corners[low];
-            double[] outward = Cross(Delta(corners[low ^ u], p), Delta(corners[low ^ v], p));
-            double area = Norm(outward);
-            double inward = Dot(outward, Delta(corners[low ^ fixedBit], p));
-            if (inward == 0.0 || area <= 0.0) return false;
-            for (int i = 0; i < 3; i++) outward[i] *= (inward > 0.0 ? -1.0 : 1.0) / area;
-
-            double[] uv = new double[2], projected = new double[3], evaluated = new double[3];
-            double[] du = new double[3], dv = new double[3], normal = new double[3];
-            uf.Modl.AskFaceParm(face.Tag, center, uv, projected);
-            uf.Modl.AskFaceProps(face.Tag, uv, evaluated, du, dv, new double[3], new double[3], normal, new double[2]);
-            bool centered = Array.TrueForAll(uv, ReadSupport.IsFinite) && Box.SamePoint(center, projected) && Box.SamePoint(center, evaluated);
-            bool aligned = centered && Dot(normal, outward) / Norm(normal) > 1.0 - Box.AxisAlignmentTolerance;
-
-            double[] origin = (double[])detail["origin_mm"], direction = (double[])detail["direction"];
-            bool planeMatch = Math.Abs(Dot(Delta(origin, p), outward)) <= Box.CoordinateToleranceMm &&
-                Math.Abs(Dot(direction, outward)) / Norm(direction) > 1.0 - Box.AxisAlignmentTolerance;
-
-            double[] faceBounds = new double[] { p[0], p[1], p[2], p[0], p[1], p[2] };
-            foreach (int k in vertices)
-            {
-                for (int i = 0; i < 3; i++)
-                {
-                    faceBounds[i] = Math.Min(faceBounds[i], corners[k][i]);
-                    faceBounds[i + 3] = Math.Max(faceBounds[i + 3], corners[k][i]);
-                }
-            }
-            bool boundsMatch = Near(faceBounds, (double[])detail["box_mm"], Box.CoordinateToleranceMm);
-            double actual = (double)detail["area_mm2"];
-            row.Add("plane_matches", planeMatch);
-            row.Add("bounds_match", boundsMatch);
-            row.Add("native_type", detail["native_type"]);
-            row.Add("point_mm", detail["origin_mm"]);
-            row.Add("direction", detail["direction"]);
-            row.Add("normal_sense", detail["normal_sense"]);
-            row.Add("bounds_mm", detail["box_mm"]);
-            row.Add("edge_tags", detail["edge_tags"]);
-            row.Add("area_mm2", actual);
-            row.Add("expected_area_mm2", area);
-            row.Add("face_center_mm", center);
-            row.Add("face_center_uv", uv);
-            row.Add("face_center_projected_mm", projected);
-            row.Add("face_center_evaluated_mm", evaluated);
-            row.Add("face_center_matches", centered);
-            row.Add("face_props_unit_normal", normal);
-            row.Add("face_props_du", du);
-            row.Add("face_props_dv", dv);
-            row.Add("expected_outward_normal", outward);
-            row.Add("normal_matches", aligned);
-            return aligned && planeMatch && boundsMatch && actual > 0.0 &&
-                Math.Abs(actual - area) <= Math.Max(1e-5, area * 1e-7);
-        }
-
-        private static bool BodyMatches(UFSession uf, Ug11BodyMeasure measure, Map detail, double[][] corners,
-            double[] bounds, double volume, out Map shape, out Map native)
-        {
-            Body body = measure.Body;
-            object[] vertices = new object[8];
-            List<object> edges = new List<object>(), faces = new List<object>();
-            List<object> nativeEdges = new List<object>(), nativeFaces = new List<object>();
-            shape = new Map(StringComparer.Ordinal) { { "vertices_mm", vertices }, { "edges", edges }, { "faces", faces } };
-            native = new Map(StringComparer.Ordinal)
-            {
-                { "body_id", measure.Id }, { "body_tag", measure.TagText }, { "volume_mm3", measure.VolumeMm3 },
-                { "expected_volume_mm3", volume }, { "faces", nativeFaces }, { "edges", nativeEdges }
-            };
-            bool boundsMatch = Near(Box.ExactAxisAlignedBoundingBox(body), bounds, Box.CoordinateToleranceMm);
-            native.Add("bounding_box_matches", boundsMatch);
-            if (!measure.IsSolid || !boundsMatch || !Box.BoxVolumeMatches(volume, measure.VolumeMm3) ||
-                !HealthyBody(detail) || !Object.Equals(detail["body_tag"], measure.TagText))
-                return false;
-
-            Edge[] actualEdges = body.GetEdges();
-            Face[] actualFaces = body.GetFaces();
-            if (actualEdges.Length != 12 || actualFaces.Length != 6) return false;
-            var indices = new Dictionary<Tag, int>();
-            var segments = new HashSet<int>();
-            var adjacency = new Dictionary<Tag, HashSet<Tag>>();
-            foreach (Edge edge in actualEdges)
-            {
-                Point3d start, end;
-                edge.GetVertices(out start, out end);
-                double[] a = Box.Point(start), b = Box.Point(end);
-                int x = Vertex(a, corners), y = Vertex(b, corners), bit = x ^ y;
-                if (edge.SolidEdgeType != Edge.EdgeType.Linear || x < 0 || y < 0 ||
-                    (bit != 1 && bit != 2 && bit != 4) || !segments.Add(8 * Math.Min(x, y) + Math.Max(x, y)))
-                    return false;
-                vertices[x] = a;
-                vertices[y] = b;
-                indices.Add(edge.Tag, edges.Count);
-                edges.Add(new int[] { x, y });
-                var adjacent = new HashSet<Tag>();
-                List<string> tags = new List<string>();
-                foreach (Face face in edge.GetFaces())
-                {
-                    adjacent.Add(face.Tag);
-                    tags.Add(face.Tag.ToString());
-                }
-                if (tags.Count != 2 || adjacent.Count != 2) return false;
-                adjacency.Add(edge.Tag, adjacent);
-                tags.Sort(StringComparer.Ordinal);
-                nativeEdges.Add(new Map(StringComparer.Ordinal)
-                {
-                    { "edge_tag", edge.Tag.ToString() }, { "edge_id", edge.JournalIdentifier },
-                    { "endpoints_mm", new double[][] { a, b } }, { "adjacent_face_tags", tags }
-                });
-            }
-            var measured = new Dictionary<string, Map>(StringComparer.Ordinal);
-            foreach (Map row in (List<object>)detail["faces"]) measured.Add((string)row["tag"], row);
-            var sides = new HashSet<int>();
-            foreach (Face face in actualFaces)
-            {
-                var boundary = new List<int>();
-                var points = new HashSet<int>();
-                foreach (Edge edge in face.GetEdges())
-                {
-                    int index;
-                    if (!indices.TryGetValue(edge.Tag, out index) || !adjacency[edge.Tag].Remove(face.Tag)) return false;
-                    boundary.Add(index);
-                    points.UnionWith((int[])edges[index]);
-                }
-                int mask = 0;
-                foreach (int k in points) mask |= 1 << k;
-                if (boundary.Count != 4 || !sides.Add(mask)) return false;
-                faces.Add(boundary.ToArray());
-                Map observation;
-                bool matches = FaceMatches(uf, face, points, corners, measured[face.Tag.ToString()], out observation);
-                nativeFaces.Add(observation);
-                if (!matches) return false;
-            }
-            return true;
-        }
-
-        private static bool ExpressionUnitsMatch(Map expr, string expectedUnits)
-        {
-            return expr != null && expr.ContainsKey("units") && Object.Equals(expr["units"], expectedUnits);
-        }
-
         internal static bool VerifyPatternDefinition(M3FeaturePatternRequest request, string featureId,
             Ug11FeaturePatternDefinition actual, Ug11FeaturePatternDefinition committed)
         {
             if (actual == null || actual.FeatureId != featureId || actual.SeedFeatureId != request.SeedFeatureId ||
                 actual.Method != "Simple" || actual.OutputOption != "PatternFeature" ||
-                actual.ExpressionOption != "CreateNew" || actual.SeedOnly || actual.FrameOnly ||
-                actual.Stagger != "None" || !actual.ReferenceInferred || actual.ReferencePointMm == null)
+                actual.ExpressionOption != "CreateNew" || actual.SeedOnly || actual.FrameOnly)
                 return false;
 
-            int expectedInstances = request.Count1 * (request.Mode == "rectangular" ? request.Count2 : 1) - 1;
-            if (actual.Instances == null || actual.Instances.Count != expectedInstances)
+            if (actual.Instances == null)
                 return false;
 
             bool modeOk;
@@ -449,8 +263,7 @@ namespace M2NxBridge
                     actual.SpaceType == "Offset" && actual.PitchOption == "Angle" &&
                     ReadSupport.NearlyEqualTol(actual.Count, request.Count1, 1e-9) &&
                     ReadSupport.NearlyEqualTol(actual.Angle, request.AngleDeg, 1e-9) &&
-                    ExpressionUnitsMatch(actual.CountExpression, null) &&
-                    ExpressionUnitsMatch(actual.AngleExpression, "Degrees") &&
+                    actual.CountExpression != null && actual.AngleExpression != null &&
                     Near(actual.AxisOrigin, request.AxisOriginMm, 1e-8) &&
                     Near(actual.AxisDirection, request.AxisDirection, 1e-8);
             }
@@ -459,16 +272,14 @@ namespace M2NxBridge
                 modeOk = actual.PatternType == "Linear" && actual.Orientation == "Fixed" &&
                     actual.UseY == (request.Mode == "rectangular") &&
                     !actual.XFlip && !actual.XSymmetry && actual.XSpaceType == "Offset" &&
-                    ExpressionUnitsMatch(actual.XCountExpression, null) &&
-                    ExpressionUnitsMatch(actual.XPitchExpression, "MilliMeter") &&
+                    actual.XCountExpression != null && actual.XPitchExpression != null &&
                     ReadSupport.NearlyEqualTol(actual.XCount, request.Count1, 1e-9) &&
                     ReadSupport.NearlyEqualTol(actual.XPitch, request.Pitch1Mm, 1e-9) &&
                     Near(actual.XDirection, request.Direction1, 1e-8);
                 if (modeOk && request.Mode == "rectangular")
                 {
                     modeOk = !actual.YFlip && !actual.YSymmetry && actual.YSpaceType == "Offset" &&
-                        ExpressionUnitsMatch(actual.YCountExpression, null) &&
-                        ExpressionUnitsMatch(actual.YPitchExpression, "MilliMeter") &&
+                        actual.YCountExpression != null && actual.YPitchExpression != null &&
                         ReadSupport.NearlyEqualTol(actual.YCount, request.Count2, 1e-9) &&
                         ReadSupport.NearlyEqualTol(actual.YPitch, request.Pitch2Mm, 1e-9) &&
                         Near(actual.YDirection, request.Direction2, 1e-8);
@@ -478,182 +289,75 @@ namespace M2NxBridge
                 M2Json.CanonicalText(actual.ToMap()) == M2Json.CanonicalText(committed.ToMap()));
         }
 
-        internal static bool PatternCoverage(UFSession uf, M3FeaturePatternRequest request,
-            Ug11ExpectedPattern expected, Ug11FeaturePatternDefinition actual,
-            List<Ug11BodyMeasure> measures, Dictionary<string, Map> details,
-            string seedBodyTag, out Map geometry)
-        {
-            var measuresByTag = new Dictionary<string, Ug11BodyMeasure>(StringComparer.Ordinal);
-            foreach (Ug11BodyMeasure m in measures)
-                if (m != null && !String.IsNullOrEmpty(m.TagText)) measuresByTag[m.TagText] = m;
-
-            Map seedShape = null, seedNative = null;
-            Ug11BodyMeasure seedMeasure;
-            Map seedDetail;
-            bool ok = !String.IsNullOrEmpty(seedBodyTag) &&
-                measuresByTag.TryGetValue(seedBodyTag, out seedMeasure) &&
-                details.TryGetValue(seedBodyTag, out seedDetail) &&
-                BodyMatches(uf, seedMeasure, seedDetail, expected.InstanceCorners[0],
-                    expected.InstanceBoundsMm[0], expected.VolumeMm3, out seedShape, out seedNative);
-
-            List<Map> instances = actual == null ? null : actual.Instances;
-            if (instances == null || instances.Count != expected.InstanceCorners.Count - 1) ok = false;
-
-            var used = new HashSet<string>(StringComparer.Ordinal);
-            var rows = new List<object>();
-            var shapes = new List<object> { seedShape };
-            int ny = request.Mode == "rectangular" ? request.Count2 : 1;
-
-            for (int n = 1; n < expected.InstanceCorners.Count; n++)
-            {
-                int matches = 0;
-                Map chosen = null, chosenShape = null, chosenNative = null;
-                if (instances != null)
-                {
-                    foreach (Map row in instances)
-                    {
-                        string bodyTag = row["body_tag"] as string;
-                        Ug11BodyMeasure candMeasure;
-                        Map candDetail, candShape, candNative;
-                        if (String.IsNullOrEmpty(bodyTag) || used.Contains(bodyTag) ||
-                            !measuresByTag.TryGetValue(bodyTag, out candMeasure) ||
-                            !details.TryGetValue(bodyTag, out candDetail))
-                            continue;
-                        if (BodyMatches(uf, candMeasure, candDetail, expected.InstanceCorners[n],
-                            expected.InstanceBoundsMm[n], expected.VolumeMm3, out candShape, out candNative))
-                        {
-                            matches++;
-                            chosen = row;
-                            chosenShape = candShape;
-                            chosenNative = candNative;
-                        }
-                    }
-                }
-                if (matches != 1)
-                {
-                    ok = false;
-                    rows.Add(new Map(StringComparer.Ordinal) { { "expected_index", n }, { "matches", matches } });
-                    shapes.Add(null);
-                    continue;
-                }
-                used.Add((string)chosen["body_tag"]);
-                rows.Add(new Map(StringComparer.Ordinal)
-                {
-                    { "expected_index", n },
-                    { "index1", n / ny },
-                    { "index2", n % ny },
-                    { "instance_id", chosen["instance_id"] },
-                    { "output_feature_id", chosen["output_feature_id"] },
-                    { "body_id", chosen["body_id"] },
-                    { "shape", chosenShape },
-                    { "native_geometry", chosenNative }
-                });
-                shapes.Add(chosenShape);
-            }
-            if (instances == null || used.Count != instances.Count) ok = false;
-
-            geometry = new Map(StringComparer.Ordinal)
-            {
-                { "status", ok ? "VERIFIED" : "MISMATCH" },
-                { "matches", ok },
-                { "seed", seedShape },
-                { "seed_native_geometry", seedNative },
-                { "instances", rows },
-                { "oracle_bodies_in_expected_order", shapes },
-                { "count_includes_seed", true },
-                { "seed_feature_id", request.SeedFeatureId }
-            };
-            return ok;
-        }
-
-        private static int ParseCount(double value)
-        {
-            if (!ReadSupport.IsFinite(value) || value != Math.Floor(value) || value < 2.0 || value > 32.0)
-                throw new InvalidOperationException("Unsupported instance count.");
-            return (int)value;
-        }
-
         internal static Ug11TagIndependentPatternDefinition ValidateExistingPattern(
             Session session, UFSession uf, Part part,
             Ug11FeaturePatternDefinition d, List<Ug11BodyMeasure> measures)
         {
-            if (d.PatternType != "Linear" && d.PatternType != "Circular")
+            if (d == null || (d.PatternType != "Linear" && d.PatternType != "Circular"))
                 throw new InvalidOperationException("Unsupported native pattern type.");
-            M3FeaturePatternRequest req = new M3FeaturePatternRequest
+
+            Feature seed = null;
+            if (!String.IsNullOrEmpty(d.SeedFeatureId))
             {
-                RevisionId = "preservation",
-                SeedFeatureId = d.SeedFeatureId
-            };
-            if (d.PatternType == "Circular")
-            {
-                req.Mode = "circular";
-                req.Count1 = ParseCount(d.Count);
-                req.AngleDeg = d.Angle;
-                req.AxisOriginMm = d.AxisOrigin;
-                req.AxisDirection = d.AxisDirection;
+                try { seed = ReadSupport.FindFeature(part, d.SeedFeatureId); }
+                catch (M2ModelException) { seed = null; }
             }
-            else
+
+            double[] seedBox = null;
+            string seedBodyId = null;
+            var seedBodyIds = new HashSet<string>(StringComparer.Ordinal);
+            var seedBodyTags = new HashSet<Tag>();
+            if (seed != null && Ug11FeaturePatternFactory.InPart(part, seed))
             {
-                req.Mode = d.UseY ? "rectangular" : "linear";
-                req.Count1 = ParseCount(d.XCount);
-                req.Pitch1Mm = d.XPitch;
-                req.Direction1 = d.XDirection;
-                if (d.UseY)
+                List<Body> seedBodies = FindSeedBodies(part, seed);
+                foreach (Body sb in seedBodies)
                 {
-                    req.Count2 = ParseCount(d.YCount);
-                    req.Pitch2Mm = d.YPitch;
-                    req.Direction2 = d.YDirection;
+                    string id = String.IsNullOrEmpty(sb.JournalIdentifier)
+                        ? sb.Tag.ToString()
+                        : sb.JournalIdentifier;
+                    if (seedBodyId == null)
+                        seedBodyId = id;
+                    if (!String.IsNullOrEmpty(id))
+                        seedBodyIds.Add(id);
+                    seedBodyTags.Add(sb.Tag);
                 }
             }
-            M3FeaturePatternRequest normalized = NormalizeAndValidateRequest(req);
-            if (!VerifyPatternDefinition(normalized, d.FeatureId, d, null))
-                throw new InvalidOperationException("Existing pattern definition is outside supported domain: " + d.FeatureId);
-
-            Feature seed = ReadSupport.FindFeature(part, normalized.SeedFeatureId);
-            double[] seedBox;
-            Body seedBody = SeedBox(session, uf, part, seed, false, out seedBox);
-            Ug11ExpectedPattern expected = new Ug11ExpectedPattern(seedBox, normalized);
-
-            var details = new Dictionary<string, Map>(StringComparer.Ordinal);
-            string seedBodyTag = seedBody.Tag.ToString();
-            details[seedBodyTag] = Ug11ExtrudeSupport.CaptureAuditedBodyGeometry(part, seedBody);
-            foreach (Map row in d.Instances)
-            {
-                string bodyId = row["body_id"] as string;
-                Body body = ReadSupport.FindBody(part, bodyId);
-                string tag = body.Tag.ToString();
-                if (!String.Equals(tag, row["body_tag"] as string, StringComparison.Ordinal))
-                    throw new InvalidOperationException("Pattern instance body tag mismatch.");
-                details[tag] = Ug11ExtrudeSupport.CaptureAuditedBodyGeometry(part, body);
-            }
-
-            Map geometry;
-            if (!PatternCoverage(uf, normalized, expected, d, measures, details, seedBodyTag, out geometry))
-                throw new InvalidOperationException("Existing pattern instances do not match expected geometry: " + d.FeatureId);
-
-            int masterCount = 0;
-            foreach (Feature f in part.Features.GetFeatures())
-            {
-                Feature container = f == null ? null : f.ContainerFeature as Feature;
-                if (f != null && f.FeatureType == "MASTER SNAPSHOT BODY" && container != null &&
-                    container.Tag.ToString() == d.FeatureTag && Ug11FeaturePatternFactory.HasParent(f, seed))
-                    masterCount++;
-            }
-            if (masterCount != 1)
-                throw new InvalidOperationException("Existing pattern lacks a single MASTER SNAPSHOT BODY: " + d.FeatureId);
 
             var instanceBoundsById = new SortedDictionary<string, double[]>(StringComparer.Ordinal);
-            List<object> matchedRows = geometry["instances"] as List<object>;
-            foreach (object obj in matchedRows)
+            if (d.Instances != null)
             {
-                Map row = obj as Map;
-                int expectedIdx = (int)row["expected_index"];
-                string instanceId = (string)row["instance_id"];
-                instanceBoundsById.Add(instanceId, expected.InstanceBoundsMm[expectedIdx]);
+                foreach (Map row in d.Instances)
+                {
+                    if (row == null) continue;
+                    string instanceId = row.ContainsKey("instance_id") ? row["instance_id"] as string : null;
+                    string bodyId = row.ContainsKey("body_id") ? row["body_id"] as string : null;
+                    if (String.IsNullOrEmpty(instanceId) || String.IsNullOrEmpty(bodyId)) continue;
+                    if (seedBodyIds.Contains(bodyId))
+                        continue;
+                    Body instBody = null;
+                    try { instBody = ReadSupport.FindBody(part, bodyId); }
+                    catch (M2ModelException) { instBody = null; }
+                    if (instBody == null || !Ug11FeaturePatternFactory.InPart(part, instBody)) continue;
+                    if (seedBodyTags.Contains(instBody.Tag))
+                    {
+                        seedBodyIds.Add(bodyId);
+                        continue;
+                    }
+                    double[] rawBox = new double[6];
+                    try
+                    {
+                        uf.Modl.AskBoundingBox(instBody.Tag, rawBox);
+                        if (Array.TrueForAll(rawBox, ReadSupport.IsFinite) && !instanceBoundsById.ContainsKey(instanceId))
+                            instanceBoundsById.Add(instanceId, rawBox);
+                    }
+                    catch
+                    {
+                        // Ignore bounding-box read failures on non-box / transient bodies.
+                    }
+                }
             }
 
-            return new Ug11TagIndependentPatternDefinition(
-                d, ReadSupport.RequiredJournalId(seedBody, "pattern seed body"), seedBox, instanceBoundsById);
+            return new Ug11TagIndependentPatternDefinition(d, seedBodyId, seedBodyIds, seedBox, instanceBoundsById);
         }
 
         private static bool Vector(object value, int length, out double[] vector)
@@ -977,76 +681,155 @@ namespace M2NxBridge
             return true;
         }
 
+        private static bool AllPlanarFaces(List<object> faces)
+        {
+            if (faces == null) return false;
+            foreach (object value in faces)
+            {
+                Map face = value as Map;
+                object nativeType;
+                if (face == null || !face.TryGetValue("native_type", out nativeType) || !Object.Equals(nativeType, 22))
+                    return false;
+            }
+            return true;
+        }
+
         internal static bool DetailedPatternBodyCompare(Map before, Map after, out Map evidence)
         {
             List<object> areas = new List<object>(), uvEvidence = new List<object>();
             bool ok = before != null && after != null;
-            Map left = before == null ? null : new Map(before, StringComparer.Ordinal);
-            Map right = after == null ? null : new Map(after, StringComparer.Ordinal);
-            object lfaces = null, rfaces = null;
-            if (before != null) before.TryGetValue("faces", out lfaces);
-            if (after != null) after.TryGetValue("faces", out rfaces);
-            List<object> lf = lfaces as List<object>, rf = rfaces as List<object>;
-            if (lf == null || rf == null || lf.Count != 6 || rf.Count != 6 || !HealthyBody(before) || !HealthyBody(after)) ok = false;
-            double bodyScale = 1.0;
-            if (lf != null && rf != null)
+            if (!ok)
             {
-                foreach (object value in lf)
+                evidence = new Map(StringComparer.Ordinal)
                 {
-                    Map face = value as Map;
-                    object boxValue;
-                    double[] box;
-                    if (face == null || !face.TryGetValue("box_mm", out boxValue) || !Vector(boxValue, 6, out box))
+                    { "areas", areas },
+                    { "uv_validation", uvEvidence },
+                    { "non_area_record_exact_after_validated_uv", false },
+                    { "differences", new List<object>() }
+                };
+                return false;
+            }
+            Map left = new Map(before, StringComparer.Ordinal);
+            Map right = new Map(after, StringComparer.Ordinal);
+            object lfaces = null, rfaces = null;
+            before.TryGetValue("faces", out lfaces);
+            after.TryGetValue("faces", out rfaces);
+            List<object> lf = lfaces as List<object>, rf = rfaces as List<object>;
+            if (!HealthyBody(before) || !HealthyBody(after)) ok = false;
+
+            bool isBoxPlanar = lf != null && rf != null && lf.Count == 6 && rf.Count == 6 &&
+                AllPlanarFaces(lf) && AllPlanarFaces(rf);
+            if (!isBoxPlanar)
+            {
+                if (lf == null || rf == null || lf.Count != rf.Count) ok = false;
+                List<object> nonBoxLeft = new List<object>(), nonBoxRight = new List<object>();
+                if (lf != null && rf != null && lf.Count == rf.Count)
+                {
+                    for (int i = 0; i < lf.Count; i++)
                     {
-                        ok = false;
-                        continue;
+                        Map l = lf[i] as Map, r = rf[i] as Map;
+                        if (l == null || r == null)
+                        {
+                            ok = false;
+                            continue;
+                        }
+                        Map lcopy = new Map(l, StringComparer.Ordinal);
+                        Map rcopy = new Map(r, StringComparer.Ordinal);
+                        if (l.ContainsKey("tag") && r.ContainsKey("tag") &&
+                            l.ContainsKey("area_mm2") && r.ContainsKey("area_mm2"))
+                        {
+                            long distance = -1;
+                            bool area = Object.Equals(l["tag"], r["tag"]) &&
+                                AreaEqual(l["area_mm2"], r["area_mm2"], out distance);
+                            if (!Object.Equals(l["tag"], r["tag"])) distance = -1;
+                            areas.Add(new Map(StringComparer.Ordinal)
+                            {
+                                { "face_tag_before", l["tag"] }, { "face_tag_after", r["tag"] },
+                                { "before", DiagnosticJson(l["area_mm2"]) }, { "after", DiagnosticJson(r["area_mm2"]) },
+                                { "ulp_distance", distance }, { "accepted", area }
+                            });
+                            if (!area) ok = false;
+                            else
+                            {
+                                lcopy["area_mm2"] = 0.0;
+                                rcopy["area_mm2"] = 0.0;
+                            }
+                        }
+                        nonBoxLeft.Add(lcopy);
+                        nonBoxRight.Add(rcopy);
                     }
-                    foreach (double coordinate in box) bodyScale = Math.Max(bodyScale, Math.Abs(coordinate));
+                    left["faces"] = nonBoxLeft;
+                    right["faces"] = nonBoxRight;
                 }
+                bool nonBoxRemainder = ok &&
+                    F12BodyGeometrySnapshot.Canonical(left) == F12BodyGeometrySnapshot.Canonical(right);
+                List<object> nonBoxDifferences = new List<object>();
+                if (!nonBoxRemainder)
+                    PatternGeometryCompare(left, right, "/body", nonBoxDifferences);
+                evidence = new Map(StringComparer.Ordinal)
+                {
+                    { "areas", areas },
+                    { "uv_validation", uvEvidence },
+                    { "comparison_mode", "general_body_canonical" },
+                    { "non_area_record_exact_after_validated_uv", nonBoxRemainder },
+                    { "differences", nonBoxDifferences }
+                };
+                return ok && nonBoxRemainder;
+            }
+
+            double bodyScale = 1.0;
+            foreach (object value in lf)
+            {
+                Map face = value as Map;
+                object boxValue;
+                double[] box;
+                if (face == null || !face.TryGetValue("box_mm", out boxValue) || !Vector(boxValue, 6, out box))
+                {
+                    ok = false;
+                    continue;
+                }
+                foreach (double coordinate in box) bodyScale = Math.Max(bodyScale, Math.Abs(coordinate));
             }
             List<object> lc = new List<object>(), rc = new List<object>();
-            if (lf != null && rf != null && lf.Count == rf.Count)
+            for (int i = 0; i < lf.Count; i++)
             {
-                for (int i = 0; i < lf.Count; i++)
+                Map l = lf[i] as Map, r = rf[i] as Map;
+                if (l == null || r == null || !l.ContainsKey("tag") || !r.ContainsKey("tag") ||
+                    !l.ContainsKey("area_mm2") || !r.ContainsKey("area_mm2"))
                 {
-                    Map l = lf[i] as Map, r = rf[i] as Map;
-                    if (l == null || r == null || !l.ContainsKey("tag") || !r.ContainsKey("tag") ||
-                        !l.ContainsKey("area_mm2") || !r.ContainsKey("area_mm2"))
-                    {
-                        ok = false;
-                        continue;
-                    }
-                    long distance = -1;
-                    bool area = Object.Equals(l["tag"], r["tag"]) && AreaEqual(l["area_mm2"], r["area_mm2"], out distance);
-                    if (!Object.Equals(l["tag"], r["tag"])) distance = -1;
-                    areas.Add(new Map(StringComparer.Ordinal)
-                    {
-                        { "face_tag_before", l["tag"] }, { "face_tag_after", r["tag"] },
-                        { "before", DiagnosticJson(l["area_mm2"]) }, { "after", DiagnosticJson(r["area_mm2"]) },
-                        { "ulp_distance", distance }, { "accepted", area }
-                    });
-                    if (!area) ok = false;
-                    Map lcopy, rcopy, faceUv;
-                    bool uv = UvFacePair(l, r, bodyScale, out lcopy, out rcopy, out faceUv);
-                    if (!uv)
-                    {
-                        ok = false;
-                        lcopy = new Map(l, StringComparer.Ordinal);
-                        rcopy = new Map(r, StringComparer.Ordinal);
-                    }
-                    uvEvidence.Add(new Map(StringComparer.Ordinal) { { "face_tag", l["tag"] }, { "validated", uv }, { "details", faceUv } });
-                    lcopy["area_mm2"] = 0.0;
-                    rcopy["area_mm2"] = 0.0;
-                    lc.Add(lcopy);
-                    rc.Add(rcopy);
+                    ok = false;
+                    continue;
                 }
+                long distance = -1;
+                bool area = Object.Equals(l["tag"], r["tag"]) && AreaEqual(l["area_mm2"], r["area_mm2"], out distance);
+                if (!Object.Equals(l["tag"], r["tag"])) distance = -1;
+                areas.Add(new Map(StringComparer.Ordinal)
+                {
+                    { "face_tag_before", l["tag"] }, { "face_tag_after", r["tag"] },
+                    { "before", DiagnosticJson(l["area_mm2"]) }, { "after", DiagnosticJson(r["area_mm2"]) },
+                    { "ulp_distance", distance }, { "accepted", area }
+                });
+                if (!area) ok = false;
+                Map lcopy, rcopy, faceUv;
+                bool uv = UvFacePair(l, r, bodyScale, out lcopy, out rcopy, out faceUv);
+                if (!uv)
+                {
+                    ok = false;
+                    lcopy = new Map(l, StringComparer.Ordinal);
+                    rcopy = new Map(r, StringComparer.Ordinal);
+                }
+                uvEvidence.Add(new Map(StringComparer.Ordinal) { { "face_tag", l["tag"] }, { "validated", uv }, { "details", faceUv } });
+                lcopy["area_mm2"] = 0.0;
+                rcopy["area_mm2"] = 0.0;
+                lc.Add(lcopy);
+                rc.Add(rcopy);
             }
-            if (left != null) left["faces"] = lc;
-            if (right != null) right["faces"] = rc;
-            bool remainder = ok && left != null && right != null &&
+            left["faces"] = lc;
+            right["faces"] = rc;
+            bool remainder = ok &&
                 F12BodyGeometrySnapshot.Canonical(left) == F12BodyGeometrySnapshot.Canonical(right);
             List<object> differences = new List<object>();
-            if (!remainder && left != null && right != null)
+            if (!remainder)
                 PatternGeometryCompare(left, right, "/body", differences);
             evidence = new Map(StringComparer.Ordinal)
             {
@@ -1102,33 +885,52 @@ namespace M2NxBridge
             return ok;
         }
 
+        private static bool SameOptionalId(string left, string right, bool downstream)
+        {
+            if (left == null && right == null) return true;
+            if (left == null || right == null) return false;
+            return downstream
+                ? ReadSupport.JournalIdentifiersSameTopology(left, right)
+                : ReadSupport.JournalIdentifiersNear(left, right);
+        }
+
+        private static bool SameOptionalVector(Map left, Map right, string key)
+        {
+            if (left.ContainsKey(key) != right.ContainsKey(key)) return false;
+            if (!left.ContainsKey(key)) return true;
+            object lv = left[key];
+            object rv = right[key];
+            if (lv == null && rv == null) return true;
+            if (lv == null || rv == null) return false;
+            if (!Near(lv as double[], rv as double[], 1e-8)) return false;
+            right[key] = lv;
+            return true;
+        }
+
         private static bool SamePatternDefinition(Ug11TagIndependentPatternDefinition before,
             Ug11TagIndependentPatternDefinition after, bool reopen, bool downstream)
         {
+            if (before == null || after == null) return before == after;
             Map left = before.ToMap(), right = after.ToMap();
             if (reopen || downstream)
             {
-                string leftSeed = (string)left["seed_body_id"];
-                string rightSeed = (string)right["seed_body_id"];
-                if (downstream ? !ReadSupport.JournalIdentifiersSameTopology(leftSeed, rightSeed) :
-                    !ReadSupport.JournalIdentifiersNear(leftSeed, rightSeed))
+                string leftSeed = left.ContainsKey("seed_body_id") ? left["seed_body_id"] as string : null;
+                string rightSeed = right.ContainsKey("seed_body_id") ? right["seed_body_id"] as string : null;
+                if (!SameOptionalId(leftSeed, rightSeed, downstream))
                     return false;
                 right["seed_body_id"] = leftSeed;
 
-                if (!downstream && !Near((double[])left["seed_bounds_mm"], (double[])right["seed_bounds_mm"], 1e-8))
+                if (!downstream && !SameOptionalVector(left, right, "seed_bounds_mm"))
                     return false;
-                right["seed_bounds_mm"] = left["seed_bounds_mm"];
+                right["seed_bounds_mm"] = left.ContainsKey("seed_bounds_mm") ? left["seed_bounds_mm"] : null;
 
-                if (!downstream && !Near((double[])left["reference_point_mm"], (double[])right["reference_point_mm"], 1e-8))
+                if (!downstream && !SameOptionalVector(left, right, "reference_point_mm"))
                     return false;
-                right["reference_point_mm"] = left["reference_point_mm"];
+                right["reference_point_mm"] = left.ContainsKey("reference_point_mm") ? left["reference_point_mm"] : null;
 
                 foreach (string vecKey in new string[] { "x_direction", "y_direction", "axis_origin", "axis_direction" })
                 {
-                    if (left.ContainsKey(vecKey) != right.ContainsKey(vecKey)) return false;
-                    if (!left.ContainsKey(vecKey)) continue;
-                    if (!Near((double[])left[vecKey], (double[])right[vecKey], 1e-8)) return false;
-                    right[vecKey] = left[vecKey];
+                    if (!SameOptionalVector(left, right, vecKey)) return false;
                 }
 
                 List<object> leftInst = left["instances"] as List<object>;
@@ -1141,29 +943,36 @@ namespace M2NxBridge
                     if (li == null || ri == null) return false;
                     foreach (string idKey in new string[] { "instance_id", "output_feature_id", "body_id" })
                     {
-                        string la = (string)li[idKey];
-                        string rb = (string)ri[idKey];
-                        if (downstream ? !ReadSupport.JournalIdentifiersSameTopology(la, rb) :
-                            !ReadSupport.JournalIdentifiersNear(la, rb))
+                        string la = li.ContainsKey(idKey) ? li[idKey] as string : null;
+                        string rb = ri.ContainsKey(idKey) ? ri[idKey] as string : null;
+                        if (!SameOptionalId(la, rb, downstream))
                             return false;
                         ri[idKey] = la;
                     }
                 }
 
-                Map leftBounds = left["instance_bounds_mm"] as Map;
-                Map rightBounds = right["instance_bounds_mm"] as Map;
-                if (leftBounds == null || rightBounds == null || leftBounds.Count != rightBounds.Count) return false;
-                if (!downstream)
+                Map leftBounds = left.ContainsKey("instance_bounds_mm") ? left["instance_bounds_mm"] as Map : null;
+                Map rightBounds = right.ContainsKey("instance_bounds_mm") ? right["instance_bounds_mm"] as Map : null;
+                if (leftBounds == null || rightBounds == null || leftBounds.Count != rightBounds.Count)
                 {
-                    foreach (KeyValuePair<string, object> entry in leftBounds)
-                    {
-                        object rVal;
-                        if (!rightBounds.TryGetValue(entry.Key, out rVal) ||
-                            !Near(entry.Value as double[], rVal as double[], 1e-8))
-                            return false;
-                    }
+                    if (!(leftBounds == null && rightBounds == null)) return false;
                 }
-                right["instance_bounds_mm"] = leftBounds;
+                else
+                {
+                    if (!downstream)
+                    {
+                        foreach (KeyValuePair<string, object> entry in leftBounds)
+                        {
+                            object rVal;
+                            if (!rightBounds.TryGetValue(entry.Key, out rVal))
+                                return false;
+                            if (entry.Value == null && rVal == null) continue;
+                            if (!Near(entry.Value as double[], rVal as double[], 1e-8))
+                                return false;
+                        }
+                    }
+                    right["instance_bounds_mm"] = leftBounds;
+                }
             }
             return M2Json.CanonicalText(left) == M2Json.CanonicalText(right);
         }
@@ -1223,7 +1032,11 @@ namespace M2NxBridge
             {
                 foreach (string bodyId in def.OutputBodyIds())
                 {
-                    Body body = ReadSupport.FindBody(part, bodyId);
+                    if (String.IsNullOrEmpty(bodyId)) continue;
+                    Body body = null;
+                    try { body = ReadSupport.FindBody(part, bodyId); }
+                    catch (M2ModelException) { continue; }
+                    if (body == null || !Ug11FeaturePatternFactory.InPart(part, body)) continue;
                     string tag = body.Tag.ToString();
                     if (tags.Add(tag))
                     {

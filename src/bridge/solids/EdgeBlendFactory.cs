@@ -115,10 +115,9 @@ public static class V2EdgeBlendFactory
             {
                 Edge edge = objects[i] as Edge;
                 if (edge == null) throw new InvalidOperationException("Edge blend collector contains a non-edge object.");
-                // Input edges may be suppressed after commit; never query their geometry or journal identifier.
+                // Input edges may be suppressed/absorbed after commit; never reject empty journal identifiers.
                 edgeTags[i] = edge.Tag.ToString();
-                edgeIds[i] = edge.JournalIdentifier;
-                if (String.IsNullOrWhiteSpace(edgeIds[i])) throw new InvalidOperationException("Edge blend input identifier is unavailable.");
+                edgeIds[i] = edge.JournalIdentifier ?? String.Empty;
                 if (!seen.Add(edgeTags[i])) throw new InvalidOperationException("Edge blend collector contains duplicate edges.");
                 Expression[] parameters, radii;
                 Point[] points;

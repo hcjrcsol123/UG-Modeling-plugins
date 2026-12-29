@@ -1667,7 +1667,15 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_prepare_feature_mirror",
         "title": "Prepare feature mirror",
-        "description": "Prepare a native feature mirror using either a mathematical plane (origin in mm and normal of unit length within 1e-9) or an explicit datum plane ID. The normal is not normalized automatically. Execute the returned plan with nx_execute_plan.",
+        "description": (
+            "Prepare a native feature mirror for any work-part seed feature (holes, bosses/cuts, "
+            "revolves, chamfers, blends, etc.), including flush/parent-body mirrors, using either "
+            "a mathematical plane (origin in mm and normal of unit length within 1e-9; not "
+            "normalized automatically) or datum_plane_id accepting datum planes, DATUM_CSYS "
+            "internal planes, or planar faces (face_id). Verified via S01 lightweight verification "
+            "(NX update status, body consistency, and native MirrorFeature readback). Prepare does "
+            "not modify the part; execute the returned plan with nx_execute_plan."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1694,11 +1702,13 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_feature_pattern",
         "title": "Prepare feature pattern",
         "description": (
-            "Prepare a linear, rectangular or circular native feature pattern. Directions must be unit "
+            "Prepare a linear, rectangular or circular native feature pattern for holes, bosses, "
+            "cuts, or other work-part features directly on a parent body. Directions must be unit "
             "vectors within 1e-9 and rectangular directions orthogonal within 1e-9. Each count is "
             "2 to 32 and the rectangular count product is at most 32. Circular angle_deg is the signed step; "
-            "its magnitude times count1 minus one must be less than 360 degrees. Prepare does not "
-            "modify the part; execute the returned plan with nx_execute_plan."
+            "its magnitude times count1 minus one must be less than 360 degrees. Verified via S01 "
+            "lightweight verification (NX update status, body consistency, and native PatternFeature "
+            "readback). Prepare does not modify the part; execute the returned plan with nx_execute_plan."
         ),
         "inputSchema": {
             "type": "object",
@@ -1737,12 +1747,13 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_chamfer",
         "title": "Prepare solid chamfer",
         "description": (
-            "Prepare a native chamfer on one explicit edge of an intact world-axis-aligned solid box. "
-            "reference_axis (x, y or z) is a transverse world axis; distance_mm measures inward "
-            "from the edge along that axis. two_distances requires second_distance_mm along the "
-            "other transverse axis. distance_angle requires angle_deg = atan2(second distance, "
-            "distance_mm), strictly between 0 and 90 degrees. equal_distance uses equal offsets. "
-            "Only one edge is supported. Prepare does not modify the part."
+            "Prepare a native chamfer on 1 to 32 distinct edge IDs of an arbitrary solid body, "
+            "including sequential/chained chamfers. reference_axis (x, y or z) is optional and "
+            "retained for backwards compatibility. equal_distance uses equal offsets; "
+            "two_distances requires second_distance_mm; distance_angle requires angle_deg strictly "
+            "between 0 and 90 degrees. Verified via S01 lightweight verification (NX update status, "
+            "body consistency, and native ChamferBuilder readback). Prepare does not modify the part; "
+            "execute the returned plan with nx_execute_plan."
         ),
         "inputSchema": {
             "type": "object",
@@ -1752,17 +1763,17 @@ TOOLS: list[dict[str, Any]] = [
                 "binding_epoch": dict(_POSITIVE_INTEGER_SCHEMA),
                 "revision_id": dict(_HELICAL_IDENTIFIER_SCHEMA),
                 "target_body_id": dict(_HELICAL_TARGET_BODY_SCHEMA),
-                "edge_ids": {"type": "array", "minItems": 1, "maxItems": 1, "uniqueItems": True,
+                "edge_ids": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                              "items": dict(_HELICAL_TARGET_BODY_SCHEMA)},
                 "mode": {"type": "string", "enum": ["equal_distance", "two_distances", "distance_angle"]},
-                "reference_axis": {"type": "string", "enum": ["x", "y", "z"]},
+                "reference_axis": {"anyOf": [{"type": "string", "enum": ["x", "y", "z"]}, {"type": "null"}]},
                 "distance_mm": {"type": "number", "exclusiveMinimum": 0},
                 "second_distance_mm": {"type": "number", "exclusiveMinimum": 0},
                 "angle_deg": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 90},
                 "feature_name": dict(_FEATURE_NAME_SCHEMA),
             },
             "required": ["operation_id", "ownership_id", "binding_epoch", "revision_id", "target_body_id",
-                         "edge_ids", "mode", "reference_axis", "distance_mm"],
+                         "edge_ids", "mode", "distance_mm"],
             "oneOf": [
                 {"properties": {"mode": {"const": "equal_distance"}}, "not": {"anyOf": [{"required": ["second_distance_mm"]}, {"required": ["angle_deg"]}]}},
                 {"properties": {"mode": {"const": "two_distances"}}, "required": ["second_distance_mm"], "not": {"required": ["angle_deg"]}},
@@ -1776,14 +1787,13 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_edge_blend",
         "title": "Prepare edge blend",
         "description": (
-            "Prepares a constant-radius edge blend on an explicit target body and 1 to 32 distinct "
-            "edge IDs from the current revision. Availability and write enablement are reported by "
-            "model_edge_blend_adapter_available and model_edge_blend_write_enabled. The supported "
-            "geometry is an intact, unmodified, world-axis-aligned rectangular block with selected "
-            "nonadjacent parallel straight edges; radius must be less than half of each transverse "
-            "dimension. This domain permits at most four edges, although the protocol accepts up to "
-            "32 IDs. The bridge validates topology. This only prepares a plan; review it before "
-            "executing with nx_execute_plan."
+            "Prepares a constant-radius edge blend on an explicit target solid body and 1 to 32 "
+            "distinct edge IDs from the current revision, including intersecting or spherical "
+            "corners, circular hole rims, L-shape inner edges, and sequential/chained blends. "
+            "Availability and write enablement are reported by model_edge_blend_adapter_available "
+            "and model_edge_blend_write_enabled. Verified via S01 lightweight verification (NX "
+            "update status, body consistency, and native EdgeBlendBuilder readback). This only "
+            "prepares a plan; execute it with nx_execute_plan."
         ),
         "inputSchema": {
             "type": "object",
@@ -3492,7 +3502,9 @@ class McpServer:
                     "prepare_operation": "operation.prepare_feature_mirror",
                     "adapter_available": feature_mirror_adapter_available,
                     "write_enabled": feature_mirror_write_enabled,
-                    "plane_inputs": ["plane_origin_mm and plane_normal", "datum_plane_id"],
+                    "seed_scope": "arbitrary work-part seed features (holes, bosses/cuts, revolves, chamfers, blends, etc.), including flush/parent-body mirrors",
+                    "plane_inputs": ["plane_origin_mm and plane_normal (unit length within 1e-9)", "datum_plane_id (datum plane, DATUM_CSYS internal plane, or planar face_id)"],
+                    "verification": "S01 lightweight verification (NX update status, body consistency, and MirrorFeature readback)",
                 },
                 "spatial_curve": {
                     "prepare_operation": "operation.prepare_spatial_curve",
@@ -3505,19 +3517,22 @@ class McpServer:
                     "prepare_operation": "operation.prepare_feature_pattern",
                     "adapter_available": feature_pattern_adapter_available,
                     "write_enabled": feature_pattern_write_enabled,
+                    "seed_scope": "holes, bosses, cuts, and other work-part features directly on a parent body",
                     "modes": ["linear", "rectangular", "circular"],
                     "instance_count": "each count 2 to 32; rectangular product at most 32",
                     "directions": "unit vectors within 1e-9; rectangular directions orthogonal within 1e-9",
                     "circular_angle": "signed nonzero step; absolute step times count1 minus one strictly less than 360 degrees",
+                    "verification": "S01 lightweight verification (NX update status, body consistency, and PatternFeature readback)",
                 },
                 "chamfer": {
                     "prepare_operation": "operation.prepare_chamfer",
                     "adapter_available": chamfer_adapter_available,
                     "write_enabled": chamfer_write_enabled,
-                    "edge_count": "one explicit straight edge",
-                    "geometry_scope": "intact unmodified world-axis-aligned rectangular solid box",
-                    "reference_axis": "first inward offset along the specified transverse world axis",
-                    "angle": "atan2(second inward offset, first inward offset), degrees",
+                    "edge_count": "1 to 32 distinct edge IDs",
+                    "geometry_scope": "arbitrary solid body; supports sequential/chained chamfers",
+                    "reference_axis": "optional (x, y or z) for backwards compatibility",
+                    "angle": "strictly between 0 and 90 degrees in distance_angle mode (atan2(second offset, first offset))",
+                    "verification": "S01 lightweight verification (NX update status, body consistency, and ChamferBuilder readback)",
                 },
                 "edge_blend": {
                     "prepare_operation": "operation.prepare_edge_blend",
@@ -3525,7 +3540,8 @@ class McpServer:
                     "write_enabled": edge_blend_write_enabled,
                     "edge_count": "1 to 32 distinct edge IDs",
                     "radius": "positive finite number in mm",
-                    "geometry_scope": "intact unmodified world-axis-aligned rectangular block; nonadjacent parallel straight edges (at most four); radius less than half of each transverse dimension",
+                    "geometry_scope": "arbitrary solid body; supports intersecting/spherical corners, circular hole rims, L-shape inner edges, and sequential/chained blends",
+                    "verification": "S01 lightweight verification (NX update status, body consistency, and EdgeBlendBuilder readback)",
                 },
                 "hole": {
                     "prepare_operation": "operation.prepare_hole",
@@ -4356,13 +4372,13 @@ class McpServer:
                     "prepare_operation": "operation.prepare_chamfer",
                     "adapter_available": chamfer,
                     "write_enabled": chamfer_write_enabled,
-                    "edge_count": "one explicit straight edge",
-                    "geometry_scope": "intact unmodified world-axis-aligned rectangular solid box",
-                    "reference_axis": "first inward offset along the specified transverse world axis",
-                    "angle": "atan2(second inward offset, first inward offset), degrees",
+                    "edge_count": "1 to 32 distinct edge IDs",
+                    "geometry_scope": "arbitrary solid body; supports sequential/chained chamfers",
+                    "reference_axis": "optional (x, y or z) for backwards compatibility",
+                    "angle": "strictly between 0 and 90 degrees in distance_angle mode (atan2(second offset, first offset))",
                     "execution": {
                         "prepare": "read-only preview; execute with nx_execute_plan",
-                        "verify": "call nx_verify_part for a fresh native ChamferBuilder definition, chamfered face/edge geometry, non-target body preservation, and feature history",
+                        "verify": "call nx_verify_part for S01 lightweight verification (NX update status, body consistency, and fresh native ChamferBuilder readback)",
                         "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
                     },
                 }
@@ -4373,10 +4389,10 @@ class McpServer:
                     "write_enabled": edge_blend_write_enabled,
                     "edge_count": "1 to 32 distinct edge IDs",
                     "radius": "positive finite number in mm",
-                    "geometry_scope": "intact unmodified world-axis-aligned rectangular block; nonadjacent parallel straight edges (at most four); radius less than half of each transverse dimension",
+                    "geometry_scope": "arbitrary solid body; supports intersecting/spherical corners, circular hole rims, L-shape inner edges, and sequential/chained blends",
                     "execution": {
                         "prepare": "read-only preview; execute with nx_execute_plan",
-                        "verify": "call nx_verify_part for a fresh native EdgeBlendBuilder definition, blended face/edge geometry, non-target body preservation, and feature history",
+                        "verify": "call nx_verify_part for S01 lightweight verification (NX update status, body consistency, and fresh native EdgeBlendBuilder readback)",
                         "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
                     },
                 }
@@ -4385,10 +4401,11 @@ class McpServer:
                     "prepare_operation": "operation.prepare_feature_mirror",
                     "adapter_available": feature_mirror,
                     "write_enabled": feature_mirror_write_enabled,
-                    "plane_inputs": ["plane_origin_mm and plane_normal", "datum_plane_id"],
+                    "seed_scope": "arbitrary work-part seed features (holes, bosses/cuts, revolves, chamfers, blends, etc.), including flush/parent-body mirrors",
+                    "plane_inputs": ["plane_origin_mm and plane_normal (unit length within 1e-9)", "datum_plane_id (datum plane, DATUM_CSYS internal plane, or planar face_id)"],
                     "execution": {
                         "prepare": "read-only preview; execute with nx_execute_plan",
-                        "verify": "call nx_verify_part for a fresh native readback of the mirror plane, reflected body geometry, and source feature association",
+                        "verify": "call nx_verify_part for S01 lightweight verification (NX update status, body consistency, and fresh native MirrorFeature readback)",
                         "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
                     },
                 }
@@ -4397,13 +4414,14 @@ class McpServer:
                     "prepare_operation": "operation.prepare_feature_pattern",
                     "adapter_available": feature_pattern,
                     "write_enabled": feature_pattern_write_enabled,
+                    "seed_scope": "holes, bosses, cuts, and other work-part features directly on a parent body",
                     "modes": ["linear", "rectangular", "circular"],
                     "instance_count": "each count 2 to 32; rectangular product at most 32",
                     "directions": "unit vectors within 1e-9; rectangular directions orthogonal within 1e-9",
                     "circular_angle": "signed nonzero step; absolute step times count1 minus one strictly less than 360 degrees",
                     "execution": {
                         "prepare": "read-only preview; execute with nx_execute_plan",
-                        "verify": "call nx_verify_part for a fresh native readback of the pattern definition, instance bodies/transforms, and model preservation",
+                        "verify": "call nx_verify_part for S01 lightweight verification (NX update status, body consistency, and fresh native PatternFeature readback)",
                         "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
                     },
                 }
@@ -5782,31 +5800,38 @@ class McpServer:
         feature_name = _optional_feature_name(arguments)
         mode = arguments.get("mode")
         fields = {"operation_id", "ownership_id", "binding_epoch", "revision_id", "target_body_id",
-                  "edge_ids", "mode", "reference_axis", "distance_mm"}
+                  "edge_ids", "mode", "distance_mm"}
         if mode == "two_distances":
             fields.add("second_distance_mm")
         elif mode == "distance_angle":
             fields.add("angle_deg")
         elif mode != "equal_distance":
             raise _InvalidToolArguments("unsupported chamfer mode")
-        if set(arguments) - {"feature_name"} != fields:
+        if set(arguments) - {"feature_name", "reference_axis"} != fields:
             raise _InvalidToolArguments("nx_prepare_chamfer received missing or unsupported fields")
         raw = arguments["edge_ids"]
-        if not isinstance(raw, list) or len(raw) != 1:
-            raise _InvalidToolArguments("edge_ids must contain exactly one edge ID")
-        axis = arguments["reference_axis"]
-        if axis not in ("x", "y", "z"):
-            raise _InvalidToolArguments("reference_axis must be x, y or z")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 32:
+            raise _InvalidToolArguments("edge_ids must contain 1 to 32 IDs")
+        ids = [cls._validated_bounded_nonempty_string(value, "edge_ids", 4096) for value in raw]
+        if len(set(ids)) != len(ids):
+            raise _InvalidToolArguments("edge_ids must be unique")
+        axis = None
+        if "reference_axis" in arguments and arguments["reference_axis"] is not None:
+            axis = arguments["reference_axis"]
+            if not isinstance(axis, str) or axis not in ("x", "y", "z"):
+                raise _InvalidToolArguments("reference_axis must be x, y or z")
         request = {
             "operation_id": cls._validated_operation_id(arguments["operation_id"]),
             "ownership_id": cls._validated_bounded_nonempty_string(arguments["ownership_id"], "ownership_id", 128),
             "binding_epoch": cls._validated_positive_int(arguments["binding_epoch"], "binding_epoch"),
             "revision_id": cls._validated_bounded_nonempty_string(arguments["revision_id"], "revision_id", 128),
             "target_body_id": cls._validated_bounded_nonempty_string(arguments["target_body_id"], "target_body_id", 4096),
-            "edge_ids": [cls._validated_bounded_nonempty_string(raw[0], "edge_ids", 4096)],
-            "mode": mode, "reference_axis": axis,
+            "edge_ids": ids,
+            "mode": mode,
             "distance_mm": cls._validated_positive_number(arguments["distance_mm"], "distance_mm"),
         }
+        if axis is not None:
+            request["reference_axis"] = axis
         if mode == "two_distances":
             request["second_distance_mm"] = cls._validated_positive_number(arguments["second_distance_mm"], "second_distance_mm")
         elif mode == "distance_angle":

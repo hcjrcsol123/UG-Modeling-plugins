@@ -12,6 +12,47 @@ public sealed partial class M2OpenModelAdapter
     private static bool F16SamePoint(double[] a, double[] b) { for(int i=0;i<3;i++) if(!F16Near(a[i],b[i]))return false;return true; }
     private static void F16Reject(string message) { throw new M2ModelException("UNSUPPORTED_EDGE_BLEND_GEOMETRY", message); }
 
+    private static Edge[] F16ResolveEdges(Body target, string[] ids)
+    {
+        if (target == null || !target.IsSolidBody)
+            throw new M2ModelException("UNSUPPORTED_BODY", "target must be a solid body");
+        if (ids == null || ids.Length < 1 || ids.Length > 32)
+            throw new M2ModelException("INVALID_REQUEST", "edge_ids must contain between 1 and 32 edge IDs");
+        Edge[] allEdges = target.GetEdges();
+        if (allEdges == null)
+            F16Reject("target body edges could not be read");
+        Dictionary<string, List<Edge>> byId = new Dictionary<string, List<Edge>>(StringComparer.Ordinal);
+        foreach (Edge edge in allEdges)
+        {
+            if (edge == null) continue;
+            string journalId = edge.JournalIdentifier;
+            if (String.IsNullOrEmpty(journalId)) continue;
+            List<Edge> list;
+            if (!byId.TryGetValue(journalId, out list))
+            {
+                list = new List<Edge>();
+                byId.Add(journalId, list);
+            }
+            list.Add(edge);
+        }
+        Edge[] selected = new Edge[ids.Length];
+        HashSet<string> selectedTags = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < ids.Length; i++)
+        {
+            string id = ids[i];
+            if (String.IsNullOrWhiteSpace(id))
+                throw new M2ModelException("INVALID_REQUEST", "edge IDs must be distinct nonempty strings");
+            List<Edge> matches;
+            if (!byId.TryGetValue(id, out matches) || matches.Count != 1)
+                F16Reject("each edge ID must uniquely identify an edge of the target: " + id);
+            Edge match = matches[0];
+            if (!selectedTags.Add(match.Tag.ToString()))
+                F16Reject("edge IDs must resolve to distinct edges of the target: " + id);
+            selected[i] = match;
+        }
+        return selected;
+    }
+
     private static List<F16Edge> F16Preflight(Body body, string[] ids, double radius, out double[] box)
     {
         box = new double[6]; UFSession.GetUFSession().Modl.AskBoundingBox(body.Tag, box);

@@ -125,11 +125,10 @@ public static class Ug11EdgeBlendFactory
                 {
                     Edge edge = objects[i] as Edge;
                     if (edge == null) throw new InvalidOperationException("Edge blend collector contains a non-edge object.");
-                    // Committed collector edges are suppressed. Use only Tag and JournalIdentifier
-                    // for identity. Variable-radius metadata belongs to the builder.
+                    // Committed collector edges are suppressed and may lose JournalIdentifier post-commit.
+                    // Use Tag for identity; variable-radius metadata belongs to the builder.
                     edgeTags[i] = edge.Tag.ToString();
-                    edgeIds[i] = edge.JournalIdentifier;
-                    if (String.IsNullOrWhiteSpace(edgeIds[i])) throw new InvalidOperationException("Edge blend input identifier is unavailable.");
+                    edgeIds[i] = edge.JournalIdentifier ?? String.Empty;
                     if (!seen.Add(edgeTags[i])) throw new InvalidOperationException("Edge blend collector contains duplicate edges.");
                     Expression[] parameters, radii;
                     Point[] points;
@@ -235,10 +234,18 @@ public static class Ug11EdgeBlendFactory
     {
         if (raw == null) throw new ArgumentNullException("raw");
         string[] ids = raw["edge_ids"] as string[];
-        if (ids == null || ids.Length == 0 ||
-            new HashSet<string>(ids, StringComparer.Ordinal).Count != ids.Length)
+        if (ids == null || ids.Length == 0)
             throw new InvalidOperationException("Existing edge blend identities are ambiguous.");
-        // EdgeDumb is unordered. Each validated variable-radius row contains exactly four zeros.
+        HashSet<string> seenNonEmpty = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string id in ids)
+        {
+            if (id == null)
+                throw new InvalidOperationException("Existing edge blend identities are ambiguous.");
+            if (!String.IsNullOrWhiteSpace(id) && !seenNonEmpty.Add(id))
+                throw new InvalidOperationException("Existing edge blend identities are ambiguous.");
+        }
+        // EdgeDumb is unordered. Empty journal IDs may occur on absorbed/suppressed edges after commit.
+        // Each validated variable-radius row contains exactly four zeros.
         string[] sorted = (string[])ids.Clone();
         Array.Sort(sorted, StringComparer.Ordinal);
         Dictionary<string, object> stable = new Dictionary<string, object>(StringComparer.Ordinal);

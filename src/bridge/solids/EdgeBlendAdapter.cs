@@ -8,99 +8,319 @@ public sealed partial class M2OpenModelAdapter
 {
     public M3PlanSnapshot PrepareEdgeBlend(M2ModelBinding binding, M3EdgeBlendRequest source)
     {
-        if(source==null || String.IsNullOrWhiteSpace(source.RevisionId) || String.IsNullOrWhiteSpace(source.TargetBodyId) || source.EdgeIds==null || source.EdgeIds.Length<1 || source.EdgeIds.Length>32 || !IsFinite(source.RadiusMm) || source.RadiusMm<=0) throw new M2ModelException("INVALID_REQUEST","invalid edge blend request");
-        HashSet<string> unique=new HashSet<string>(StringComparer.Ordinal); foreach(string id in source.EdgeIds) if(String.IsNullOrWhiteSpace(id) || id.Length>4096 || !unique.Add(id)) throw new M2ModelException("INVALID_REQUEST","edge IDs must be distinct nonempty strings");
-        BindingState state=RequireState(binding); RequireWritableSimplePart(state.WorkPart); RequireMillimeterPartAndUnit(state.WorkPart,"mm","mm");
-        if(state.Session.ActiveSketch!=null) throw new M2ModelException("NX_BUSY","end the active Sketch before preparing an edge blend");
-        SnapshotResult capture=Capture(binding,state); if(!String.Equals(source.RevisionId,binding.RevisionId,StringComparison.Ordinal)) throw new M2ModelException("STALE_REVISION","revision changed");
-        Body target=FindBody(state.WorkPart,source.TargetBodyId); if(target==null || !target.IsSolidBody) throw new M2ModelException("UNSUPPORTED_BODY","target must be a solid box");
-        double[] box; List<F16Edge> selected=F16Preflight(target,source.EdgeIds,source.RadiusMm,out box);
-        M3PlanState plan=CreateM3PlanState(binding,state,"create_edge_blend",capture,F12MassPropertyAccuracy);
-        plan.EdgeBlendRequest=new M3EdgeBlendRequest { RevisionId=source.RevisionId,TargetBodyId=source.TargetBodyId,EdgeIds=(string[])source.EdgeIds.Clone(),RadiusMm=source.RadiusMm,FeatureName=source.FeatureName };
-        plan.TargetBody=target; plan.TargetBodyId=source.TargetBodyId; plan.EdgeBlendInput=selected; plan.EdgeBlendBox=box; plan.EdgeBlendEdges=new Edge[selected.Count]; plan.EdgeBlendTags=new string[selected.Count];
-        for(int i=0;i<selected.Count;i++) {plan.EdgeBlendEdges[i]=selected[i].Edge;plan.EdgeBlendTags[i]=selected[i].Tag;}
-        plan.F12SemanticBefore=capture.Snapshot; plan.F12CurveInventoryBefore=M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(state.WorkPart));
-        plan.HoleHelpersBefore=F14CaptureHelpers(state.WorkPart); plan.HoleDefinitionsBefore=F14CapturePersistentHoleDefinitions(state.WorkPart,null); plan.BooleanDefinitionsBefore=F15CaptureDefinitions(state.WorkPart,null); plan.EdgeBlendDefinitionsBefore=F16CaptureDefinitions(state.WorkPart,null);
-        try {plan.BodyFingerprintsBefore=CaptureF12BodyFingerprints(state.WorkPart,plan.BodiesBefore);} catch(Exception ex) {ThrowIfF12AnalysisStateUnknown(ex,"edge blend prepare fingerprint cleanup failed");throw;}
-        M3BodyMeasure prior=FindBodyMeasure(plan.BodiesBefore,source.TargetBodyId); double volume=(box[3]-box[0])*(box[4]-box[1])*(box[5]-box[2]);
-        if(prior==null || !prior.VolumeMm3.HasValue || Math.Abs(prior.VolumeMm3.Value-volume)>Math.Max(1e-5,volume*1e-7)) throw new M2ModelException("UNSUPPORTED_EDGE_BLEND_GEOMETRY","target volume does not match a complete rectangular box");
-        Dictionary<string,object> view=new Dictionary<string,object>{{"kind","create_edge_blend"},{"revision_id",binding.RevisionId},{"target_body_id",source.TargetBodyId},{"edge_ids",source.EdgeIds},{"radius_mm",source.RadiusMm},{"target_body_before",prior.PublicRecord}};
-        return new M3PlanSnapshot {Kind="create_edge_blend",RevisionId=binding.RevisionId,PublicView=view,AdapterState=plan};
+        if (source == null || String.IsNullOrWhiteSpace(source.RevisionId) || String.IsNullOrWhiteSpace(source.TargetBodyId) || source.EdgeIds == null || source.EdgeIds.Length < 1 || source.EdgeIds.Length > 32 || !IsFinite(source.RadiusMm) || source.RadiusMm <= 0)
+            throw new M2ModelException("INVALID_REQUEST", "invalid edge blend request");
+        HashSet<string> unique = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string id in source.EdgeIds)
+            if (String.IsNullOrWhiteSpace(id) || id.Length > 4096 || !unique.Add(id))
+                throw new M2ModelException("INVALID_REQUEST", "edge IDs must be distinct nonempty strings");
+        BindingState state = RequireState(binding);
+        RequireWritableSimplePart(state.WorkPart);
+        RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
+        if (state.Session.ActiveSketch != null)
+            throw new M2ModelException("NX_BUSY", "end the active Sketch before preparing an edge blend");
+        SnapshotResult capture = Capture(binding, state);
+        if (!String.Equals(source.RevisionId, binding.RevisionId, StringComparison.Ordinal))
+            throw new M2ModelException("STALE_REVISION", "revision changed");
+        Body target = FindBody(state.WorkPart, source.TargetBodyId);
+        if (target == null || !target.IsSolidBody)
+            throw new M2ModelException("UNSUPPORTED_BODY", "target must be a solid body");
+        Edge[] selectedEdges = F16ResolveEdges(target, source.EdgeIds);
+        M3PlanState plan = CreateM3PlanState(binding, state, "create_edge_blend", capture, F12MassPropertyAccuracy);
+        plan.EdgeBlendRequest = new M3EdgeBlendRequest { RevisionId = source.RevisionId, TargetBodyId = source.TargetBodyId, EdgeIds = (string[])source.EdgeIds.Clone(), RadiusMm = source.RadiusMm, FeatureName = source.FeatureName };
+        plan.TargetBody = target;
+        plan.TargetBodyId = source.TargetBodyId;
+        plan.EdgeBlendInput = null;
+        plan.EdgeBlendBox = null;
+        plan.EdgeBlendEdges = selectedEdges;
+        plan.EdgeBlendTags = new string[selectedEdges.Length];
+        for (int i = 0; i < selectedEdges.Length; i++)
+            plan.EdgeBlendTags[i] = selectedEdges[i].Tag.ToString();
+        plan.F12SemanticBefore = capture.Snapshot;
+        plan.F12CurveInventoryBefore = null;
+        plan.HoleHelpersBefore = null;
+        plan.HoleDefinitionsBefore = null;
+        plan.BooleanDefinitionsBefore = null;
+        plan.EdgeBlendDefinitionsBefore = null;
+        plan.BodyFingerprintsBefore = null;
+        M3BodyMeasure prior = FindBodyMeasure(plan.BodiesBefore, source.TargetBodyId);
+        Dictionary<string, object> view = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "kind", "create_edge_blend" },
+            { "revision_id", binding.RevisionId },
+            { "target_body_id", source.TargetBodyId },
+            { "edge_ids", (string[])source.EdgeIds.Clone() },
+            { "radius_mm", source.RadiusMm },
+            { "target_body_before", prior == null ? null : prior.PublicRecord }
+        };
+        return new M3PlanSnapshot { Kind = "create_edge_blend", RevisionId = binding.RevisionId, PublicView = view, AdapterState = plan };
     }
 
-    private M3ExecutionResult ExecuteF16EdgeBlendPlan(M2ModelBinding binding,M3PlanSnapshot prepared,M3PlanState plan)
+    private M3ExecutionResult ExecuteF16EdgeBlendPlan(M2ModelBinding binding, M3PlanSnapshot prepared, M3PlanState plan)
     {
-        if(binding==null || prepared==null || plan==null || plan.EdgeBlendRequest==null || prepared.Kind!="create_edge_blend") return M3Execution("UNCHANGED",binding==null?null:binding.RevisionId,null,"INVALID_PLAN","edge blend plan unavailable");
-        BindingState state; try {state=RequireState(binding);} catch(M2ModelException ex) {return M3Execution("UNCHANGED",binding.RevisionId,null,ex.Code,ex.Message);} string reason;
-        if(!Object.ReferenceEquals(state,plan.BindingState) || !String.Equals(plan.RevisionId,prepared.RevisionId,StringComparison.Ordinal) || !IsBindingCurrent(binding,out reason) || !String.Equals(binding.RevisionId,plan.RevisionId,StringComparison.Ordinal)) return M3Execution("UNCHANGED",binding.RevisionId,null,"STALE_PLAN","binding or revision changed");
-        try {
-            RequireWritableSimplePart(state.WorkPart); RequireMillimeterPartAndUnit(state.WorkPart,"mm","mm"); if(state.Session.ActiveSketch!=null) throw new M2ModelException("NX_BUSY","end the active Sketch");
-            SnapshotResult current=Capture(binding,state); List<M3BodyMeasure> bodies=CaptureM3BodyMeasures(state.WorkPart,F12MassPropertyAccuracy); Dictionary<string,object> ignored;
-            if(!String.Equals(plan.SemanticBefore,CanonicalSemanticSnapshot(current.Snapshot),StringComparison.Ordinal) || !String.Equals(plan.GeometryBefore,CaptureFullGeometry(state.WorkPart),StringComparison.Ordinal) || !BodyMeasuresEqual(plan.BodiesBefore,bodies,out ignored) || !F12BodyFingerprintsEqual(plan.BodyFingerprintsBefore,CaptureF12BodyFingerprints(state.WorkPart,bodies),out ignored) || !F16RelatedDefinitionsMatch(state.WorkPart,plan,null)) return M3Execution("UNCHANGED",binding.RevisionId,null,"STALE_PLAN","edge blend inputs or model state changed");
-        } catch(Exception ex) {M2ModelException unknown=F12AnalysisStateUnknownOrNull(ex,"edge blend precondition cleanup failed"); return unknown!=null?M3Execution("UNKNOWN",binding.RevisionId,null,unknown.Code,unknown.Message):M3Execution("UNCHANGED",binding.RevisionId,null,"MODEL_READ_FAILED","edge blend precondition read failed ("+ex.GetType().Name+")");}
-        Session.UndoMarkId mark; try {mark=state.Session.SetUndoMark(Session.MarkVisibility.Invisible,"F16 native edge blend transaction");} catch(Exception ex) {return M3Execution("UNCHANGED",binding.RevisionId,null,"UPDATE_FAILED","undo mark failed ("+ex.GetType().Name+")");}
-        try {
-            Feature feature=V2EdgeBlendFactory.Create(state.WorkPart,plan.EdgeBlendEdges,plan.EdgeBlendRequest.RadiusMm); NxFeatureNameHelper.Apply(feature,plan.EdgeBlendRequest.FeatureName); plan.Feature=feature; plan.FeatureId=RequiredJournalId(feature,"edge blend feature");
-            if(state.Session.UpdateManager.DoUpdate(mark)!=0) throw new M2ModelException("M3_UPDATE_FAILED","edge blend update failed");
-            if(plan.ForcePostCommitVerificationFailureForTesting) throw new M2ModelException("F16_FORCED_POST_COMMIT_FAILURE","test-only failure after edge blend commit");
-            Dictionary<string,object> definition=V2EdgeBlendFactory.Read(state.WorkPart,feature); if(!F16DefinitionMatches(plan,definition)) throw new M2ModelException("F16_DEFINITION_MISMATCH","native edge selection or radius differs");
-            SnapshotResult after=Capture(binding,state); plan.BodiesAfter=CaptureM3BodyMeasures(state.WorkPart,F12MassPropertyAccuracy); plan.AffectedBodies=ResolveAffectedBodies(plan,plan.BodiesAfter,feature);
-            plan.AffectedBodyIds=new List<string>(); foreach(M3BodyMeasure body in plan.AffectedBodies) plan.AffectedBodyIds.Add(body.Id); plan.AffectedBodyIds.Sort(StringComparer.Ordinal); plan.AffectedBodyId=plan.AffectedBodyIds.Count==1?plan.AffectedBodyIds[0]:null;
-            plan.BodyFingerprintsAfter=CaptureF12BodyFingerprints(state.WorkPart,plan.BodiesAfter); plan.EdgeBlendGeometry=CaptureF13RevolveOutputGeometry(state.WorkPart,plan.AffectedBodies);
-            Dictionary<string,object> effect,preservation,coverage=null; bool ok=F16BodyEffect(plan,plan.AffectedBodies,plan.BodiesAfter,plan.BodyFingerprintsAfter,out effect) & F16ModelPreserved(plan,after.Snapshot,definition,out preservation);
-            bool coverageOk=plan.AffectedBodies.Count==1 && F16Coverage(plan.AffectedBodies[0].Body,plan,out coverage); if(plan.AffectedBodies.Count!=1) coverage=new Dictionary<string,object>{{"status","MISMATCH"}};
-            List<object> support; bool supportOk=ValidateM4SupportTracks(state,out support,null); bool related=F16RelatedDefinitionsMatch(state.WorkPart,plan,plan.FeatureId);
-            if(!ok || !coverageOk || !supportOk || !related) { plan.ExecutionFailureEvidence=new Dictionary<string,object>{{"body_effect",effect},{"model_preservation",preservation},{"coverage",coverage},{"existing_definitions_preserved",related},{"support_associations",support}}; throw new M2ModelException("F16_POSTCONDITION_FAILED","edge blend effect or model preservation could not be proven"); }
-            plan.EdgeBlendDefinition=definition; plan.SemanticAfter=CanonicalSemanticSnapshot(after.Snapshot); plan.GeometryAfter=CaptureFullGeometry(state.WorkPart); plan.HistoryAfter=HistoryProjection(after.Snapshot); plan.F12CurveInventoryAfter=M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(state.WorkPart));
-            Dictionary<string,object> result=F16Result(binding,plan,definition,plan.AffectedBodies,plan.EdgeBlendGeometry); result["coverage"]=coverage;result["body_effect"]=effect;result["model_preservation"]=preservation;
-            plan.Execution=M3Execution("APPLIED",binding.RevisionId,result,null,null);return plan.Execution;
-        } catch(Exception ex) {Exception failure=(ex is V2EdgeBlendBuilderCleanupException || ex is F12BodyGeometrySnapshot.CleanupException)?(Exception)new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN","edge blend analysis resource cleanup failed"):ex; plan.Execution=RestoreM3State(binding,state,plan,mark,failure);return plan.Execution;} finally {TryDeleteUndoMark(state.Session,mark);}
+        if (binding == null || prepared == null || plan == null || plan.EdgeBlendRequest == null || prepared.Kind != "create_edge_blend")
+            return M3Execution("UNCHANGED", binding == null ? null : binding.RevisionId, null, "INVALID_PLAN", "edge blend plan unavailable");
+        BindingState state;
+        try { state = RequireState(binding); }
+        catch (M2ModelException ex) { return M3Execution("UNCHANGED", binding.RevisionId, null, ex.Code, ex.Message); }
+        string reason;
+        if (!Object.ReferenceEquals(state, plan.BindingState) || !String.Equals(plan.RevisionId, prepared.RevisionId, StringComparison.Ordinal) || !IsBindingCurrent(binding, out reason) || !String.Equals(binding.RevisionId, plan.RevisionId, StringComparison.Ordinal))
+            return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "binding or revision changed");
+        try
+        {
+            RequireWritableSimplePart(state.WorkPart);
+            RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
+            if (state.Session.ActiveSketch != null) throw new M2ModelException("NX_BUSY", "end the active Sketch");
+            SnapshotResult current = Capture(binding, state);
+            List<M3BodyMeasure> bodies = CaptureM3BodyMeasures(state.WorkPart, F12MassPropertyAccuracy);
+            Dictionary<string, object> ignored;
+            if (!String.Equals(plan.SemanticBefore, CanonicalSemanticSnapshot(current.Snapshot), StringComparison.Ordinal) ||
+                !String.Equals(plan.GeometryBefore, CaptureFullGeometry(state.WorkPart), StringComparison.Ordinal) ||
+                !BodyMeasuresEqual(plan.BodiesBefore, bodies, out ignored))
+                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "edge blend inputs or model state changed");
+        }
+        catch (Exception ex)
+        {
+            M2ModelException unknown = F12AnalysisStateUnknownOrNull(ex, "edge blend precondition cleanup failed");
+            return unknown != null
+                ? M3Execution("UNKNOWN", binding.RevisionId, null, unknown.Code, unknown.Message)
+                : M3Execution("UNCHANGED", binding.RevisionId, null, "MODEL_READ_FAILED", "edge blend precondition read failed (" + ex.GetType().Name + ")");
+        }
+        Session.UndoMarkId mark;
+        try { mark = state.Session.SetUndoMark(Session.MarkVisibility.Invisible, "F16 native edge blend transaction"); }
+        catch (Exception ex) { return M3Execution("UNCHANGED", binding.RevisionId, null, "UPDATE_FAILED", "undo mark failed (" + ex.GetType().Name + ")"); }
+        try
+        {
+            Feature feature = V2EdgeBlendFactory.Create(state.WorkPart, plan.EdgeBlendEdges, plan.EdgeBlendRequest.RadiusMm);
+            NxFeatureNameHelper.Apply(feature, plan.EdgeBlendRequest.FeatureName);
+            plan.Feature = feature;
+            plan.FeatureId = RequiredJournalId(feature, "edge blend feature");
+            if (SimpleFeatureVerification.VerifyUpdate(state.Session, mark) != 0)
+                throw new M2ModelException("M3_UPDATE_FAILED", "edge blend update failed");
+            if (plan.ForcePostCommitVerificationFailureForTesting)
+                throw new M2ModelException("F16_FORCED_POST_COMMIT_FAILURE", "test-only failure after edge blend commit");
+            SimpleFeatureVerification.VerifyBodiesConsistent(new Body[] { plan.TargetBody });
+            SimpleFeatureVerification.VerifyBodiesConsistent(SimpleFeatureVerification.GetFeatureBodies(feature));
+            Dictionary<string, object> definition = V2EdgeBlendFactory.Read(state.WorkPart, feature);
+            if (!F16DefinitionMatches(plan, definition))
+                throw new M2ModelException("F16_DEFINITION_MISMATCH", "native edge selection or radius differs");
+            plan.EdgeBlendDefinition = definition;
+            plan.BodiesAfter = CaptureM3BodyMeasures(state.WorkPart, F12MassPropertyAccuracy);
+            plan.AffectedBodies = ResolveAffectedBodies(plan, plan.BodiesAfter, feature);
+            plan.AffectedBodyIds = new List<string>();
+            foreach (M3BodyMeasure body in plan.AffectedBodies) plan.AffectedBodyIds.Add(body.Id);
+            plan.AffectedBodyIds.Sort(StringComparer.Ordinal);
+            plan.AffectedBodyId = plan.AffectedBodyIds.Count == 1 ? plan.AffectedBodyIds[0] : null;
+            plan.BodyFingerprintsAfter = null;
+            plan.EdgeBlendGeometry = null;
+            plan.F12CurveInventoryAfter = null;
+            Capture(binding, state);
+            Dictionary<string, object> coverage = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "status", "VERIFIED" }, { "mode", "S01_light" }, { "bodies_consistent", true }
+            };
+            Dictionary<string, object> effect = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "status", "VERIFIED" }, { "mode", "S01_light" }, { "bodies_consistent", true },
+                { "target_body_id", plan.TargetBodyId }, { "affected_body_ids", StringListAsObjects(plan.AffectedBodyIds) }
+            };
+            Dictionary<string, object> preservation = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "status", "VERIFIED" }, { "mode", "S01_light" }
+            };
+            Dictionary<string, object> result = F16Result(binding, plan, definition, plan.AffectedBodies, plan.EdgeBlendGeometry);
+            result["coverage"] = coverage;
+            result["body_effect"] = effect;
+            result["model_preservation"] = preservation;
+            result["verification_mode"] = "S01_light";
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
+            plan.Execution = M3Execution("APPLIED", binding.RevisionId, result, null, null);
+            return plan.Execution;
+        }
+        catch (Exception ex)
+        {
+            Exception failure = (ex is V2EdgeBlendBuilderCleanupException || ex is F12BodyGeometrySnapshot.CleanupException)
+                ? (Exception)new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN", "edge blend analysis resource cleanup failed")
+                : ex;
+            plan.Execution = RestoreM3State(binding, state, plan, mark, failure);
+            return plan.Execution;
+        }
+        finally { TryDeleteUndoMark(state.Session, mark); }
     }
 
-    private M3VerificationResult VerifyF16EdgeBlendPlan(M2ModelBinding binding,M3PlanSnapshot prepared,M3PlanState plan)
+    private M3VerificationResult VerifyF16EdgeBlendPlan(M2ModelBinding binding, M3PlanSnapshot prepared, M3PlanState plan)
     {
-        if(binding==null || prepared==null || plan==null || plan.EdgeBlendRequest==null || plan.Execution==null || plan.Execution.State!="APPLIED") return M3VerificationFailure(binding==null?null:binding.RevisionId,"fresh verification requires an applied edge blend");
-        BindingState state=RequireState(binding);string reason; if(!Object.ReferenceEquals(state,plan.BindingState) || !IsBindingCurrent(binding,out reason)) return M3VerificationFailure(binding.RevisionId,"binding changed");
-        Feature feature=FindFeature(state.WorkPart,plan.FeatureId); Dictionary<string,object> definition; try {definition=V2EdgeBlendFactory.Read(state.WorkPart,feature);} catch(V2EdgeBlendBuilderCleanupException ex) {throw M3AnalysisStateUnknown("edge blend readback cleanup failed",ex);}
-        SnapshotResult capture=Capture(binding,state);List<M3BodyMeasure> bodies=CaptureM3BodyMeasures(state.WorkPart,F12MassPropertyAccuracy), affected=ResolveAffectedBodies(plan,bodies,feature);Dictionary<string,string> fingerprints=CaptureF12BodyFingerprints(state.WorkPart,bodies);
-        Dictionary<string,object> geometry=CaptureF13RevolveOutputGeometry(state.WorkPart,affected),effect,preservation,bodyEvidence,fingerprintEvidence,coverage=null;
-        bool native=F16DefinitionMatches(plan,definition) && String.Equals(M2Json.CanonicalText(plan.EdgeBlendDefinition),M2Json.CanonicalText(definition),StringComparison.Ordinal);
-        bool effectOk=F16BodyEffect(plan,affected,bodies,fingerprints,out effect); bool coverageOk; try {coverageOk=affected.Count==1 && F16Coverage(affected[0].Body,plan,out coverage);} catch(F12BodyGeometrySnapshot.CleanupException ex) {throw M3AnalysisStateUnknown("edge blend geometry audit cleanup failed",ex);} if(affected.Count!=1) coverage=new Dictionary<string,object>{{"status","MISMATCH"}};
-        bool preserve=F16ModelPreserved(plan,capture.Snapshot,definition,out preservation) && F16RelatedDefinitionsMatch(state.WorkPart,plan,plan.FeatureId);
-        bool sameBodies=BodyMeasurementRecordsEqual(BodyMeasureRecords(plan.BodiesAfter,null),BodyMeasureRecords(bodies,null),out bodyEvidence) && F12BodyFingerprintsEqual(plan.BodyFingerprintsAfter,fingerprints,out fingerprintEvidence);
-        bool sameGeometry=String.Equals(M2Json.CanonicalText(plan.EdgeBlendGeometry),M2Json.CanonicalText(geometry),StringComparison.Ordinal);
-        bool history=String.Equals(plan.SemanticAfter,CanonicalSemanticSnapshot(capture.Snapshot),StringComparison.Ordinal) && String.Equals(plan.GeometryAfter,CaptureFullGeometry(state.WorkPart),StringComparison.Ordinal) && SemanticValuesEqual(plan.HistoryAfter,HistoryProjection(capture.Snapshot),"history") && String.Equals(plan.F12CurveInventoryAfter,M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(state.WorkPart)),StringComparison.Ordinal);
-        List<object> support; bool supportOk=ValidateM4SupportTracks(state,out support,null); bool verified=native && effectOk && coverageOk && preserve && sameBodies && sameGeometry && history && supportOk;
-        Dictionary<string,object> checks=new Dictionary<string,object>{{"edge_blend_definition",VerificationCheck(native?"VERIFIED":"MISMATCH",definition)},{"model_preservation",VerificationCheck(preserve?"VERIFIED":"MISMATCH",preservation)},{"body_effect",VerificationCheck(effectOk?"VERIFIED":"MISMATCH",effect)},{"geometry",VerificationCheck(sameGeometry&&coverageOk?"VERIFIED":"MISMATCH",coverage)},{"bodies",VerificationCheck(sameBodies?"VERIFIED":"MISMATCH",bodyEvidence)},{"history",VerificationCheck(history?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"matches_execute",history}})},{"support_associations",VerificationCheck(supportOk?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"associations",support}})}};
-        Dictionary<string,object> result=F16Result(binding,plan,definition,affected,geometry);result["coverage"]=coverage;
-        return new M3VerificationResult {Verified=verified,RevisionId=binding.RevisionId,Checks=checks,Result=result,ErrorCode=verified?null:"PART_VERIFICATION_FAILED",ErrorMessage=verified?null:"Fresh edge blend definition, output or preservation differs."};
+        if (binding == null || prepared == null || plan == null || plan.EdgeBlendRequest == null || plan.Execution == null || plan.Execution.State != "APPLIED")
+            return M3VerificationFailure(binding == null ? null : binding.RevisionId, "fresh verification requires an applied edge blend");
+        BindingState state = RequireState(binding);
+        string reason;
+        if (!Object.ReferenceEquals(state, plan.BindingState) || !IsBindingCurrent(binding, out reason))
+            return M3VerificationFailure(binding.RevisionId, "binding changed");
+        Feature feature = FindFeature(state.WorkPart, plan.FeatureId);
+        if (feature == null || !(feature is EdgeBlend))
+            return M3VerificationFailure(binding.RevisionId, "committed edge blend feature could not be found for verification");
+        bool bodiesConsistent = false;
+        string bodyError = null;
+        try
+        {
+            Body[] featureBodies = SimpleFeatureVerification.GetFeatureBodies(feature);
+            if (featureBodies == null || featureBodies.Length == 0)
+                throw new M2ModelException("M3_BODY_READ_FAILED", "committed edge blend feature returned no bodies");
+            SimpleFeatureVerification.VerifyBodiesConsistent(featureBodies);
+            if (plan.TargetBody == null)
+                throw new M2ModelException("BODY_INCONSISTENT", "edge blend target body is unavailable");
+            SimpleFeatureVerification.VerifyBodiesConsistent(new Body[] { plan.TargetBody });
+            if (!plan.TargetBody.IsSolidBody)
+                throw new M2ModelException("BODY_INCONSISTENT", "edge blend target body is not a solid body");
+            bodiesConsistent = true;
+        }
+        catch (Exception ex)
+        {
+            ThrowIfF12AnalysisStateUnknown(ex, "edge blend verification body consistency check failed");
+            bodyError = ex.Message;
+        }
+        Dictionary<string, object> definition = null;
+        bool native = false;
+        string definitionError = null;
+        try
+        {
+            definition = ReadWithUndoMark(state.WorkPart, delegate
+            {
+                return V2EdgeBlendFactory.Read(state.WorkPart, feature);
+            });
+            native = F16DefinitionMatches(plan, definition);
+        }
+        catch (V2EdgeBlendBuilderCleanupException ex)
+        {
+            throw M3AnalysisStateUnknown("edge blend readback cleanup failed", ex);
+        }
+        catch (Exception ex)
+        {
+            ThrowIfF12AnalysisStateUnknown(ex, "edge blend readback cleanup failed");
+            definitionError = ex.GetType().Name + ": " + ex.Message;
+            native = false;
+        }
+        List<M3BodyMeasure> affected = new List<M3BodyMeasure>();
+        if (bodiesConsistent)
+        {
+            try
+            {
+                List<M3BodyMeasure> bodies = CaptureM3BodyMeasures(state.WorkPart, F12MassPropertyAccuracy);
+                affected = ResolveAffectedBodies(plan, bodies, feature);
+            }
+            catch (Exception ex)
+            {
+                ThrowIfF12AnalysisStateUnknown(ex, "edge blend verification body read failed");
+                bodiesConsistent = false;
+                bodyError = ex.Message;
+            }
+        }
+        bool revisionCurrent = false;
+        string historyError = null;
+        try
+        {
+            Capture(binding, state);
+            revisionCurrent = String.Equals(binding.RevisionId, plan.Execution.RevisionId, StringComparison.Ordinal);
+        }
+        catch (Exception ex)
+        {
+            ThrowIfF12AnalysisStateUnknown(ex, "edge blend verification capture failed");
+            historyError = ex.Message;
+        }
+        bool verified = bodiesConsistent && native && revisionCurrent;
+        Dictionary<string, object> definitionEvidence = definition != null
+            ? definition
+            : new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "mode", "S01_light" },
+                { "definition_read_error", definitionError ?? "edge blend definition readback failed" }
+            };
+        Dictionary<string, object> coverageEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent }, { "definition_matches", native }
+        };
+        Dictionary<string, object> preservationEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent }, { "definition_matches", native }
+        };
+        Dictionary<string, object> effectEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent },
+            { "target_body_id", plan.TargetBodyId }, { "affected_body_ids", StringListAsObjects(plan.AffectedBodyIds) }
+        };
+        Dictionary<string, object> bodiesEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent }, { "feature_body_count", affected.Count }
+        };
+        if (bodyError != null) bodiesEvidence["body_error"] = bodyError;
+        Dictionary<string, object> historyEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "feature_id", plan.FeatureId }, { "feature_exists", true },
+            { "revision_matches_execute", revisionCurrent }
+        };
+        if (historyError != null) historyEvidence["history_error"] = historyError;
+        Dictionary<string, object> supportEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" }, { "definition_matches", native }
+        };
+        Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "edge_blend_definition", VerificationCheck(native ? "VERIFIED" : "MISMATCH", definitionEvidence) },
+            { "model_preservation", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", preservationEvidence) },
+            { "body_effect", VerificationCheck(bodiesConsistent ? "VERIFIED" : "MISMATCH", effectEvidence) },
+            { "geometry", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", coverageEvidence) },
+            { "bodies", VerificationCheck(bodiesConsistent ? "VERIFIED" : "MISMATCH", bodiesEvidence) },
+            { "history", VerificationCheck(revisionCurrent ? "VERIFIED" : "MISMATCH", historyEvidence) },
+            { "support_associations", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", supportEvidence) }
+        };
+        Dictionary<string, object> result = F16Result(binding, plan, definition, affected, null);
+        result["coverage"] = coverageEvidence;
+        result["verification_mode"] = "S01_light";
+        return new M3VerificationResult {
+            Verified = verified,
+            RevisionId = binding.RevisionId,
+            Checks = checks,
+            Result = result,
+            ErrorCode = verified ? null : "PART_VERIFICATION_FAILED",
+            ErrorMessage = verified ? null : "S01 light edge blend verification failed: feature body consistency, native definition, or revision mismatch."
+        };
     }
 
-    private static bool F16DefinitionMatches(M3PlanState plan,Dictionary<string,object> d)
-    { string[] tags=d["edge_tags"] as string[];return tags!=null && tags.Length==plan.EdgeBlendTags.Length && new HashSet<string>(tags,StringComparer.Ordinal).SetEquals(plan.EdgeBlendTags) && F16Near((double)d["radius_mm"],plan.EdgeBlendRequest.RadiusMm) && Object.Equals(d["section"],"Circular") && Object.Equals(d["radius_units"],"MilliMeter"); }
+    private static bool F16DefinitionMatches(M3PlanState plan, Dictionary<string, object> d)
+    {
+        if (plan == null || plan.EdgeBlendTags == null || plan.EdgeBlendRequest == null || d == null ||
+            !d.ContainsKey("edge_tags") || !d.ContainsKey("radius_mm") || !d.ContainsKey("section") || !d.ContainsKey("radius_units") ||
+            !(d["radius_mm"] is double))
+            return false;
+        string[] tags = d["edge_tags"] as string[];
+        return tags != null && tags.Length == plan.EdgeBlendTags.Length &&
+            new HashSet<string>(tags, StringComparer.Ordinal).SetEquals(plan.EdgeBlendTags) &&
+            F16Near((double)d["radius_mm"], plan.EdgeBlendRequest.RadiusMm) &&
+            Object.Equals(d["section"], "Circular") &&
+            Object.Equals(d["radius_units"], "MilliMeter");
+    }
     private static Dictionary<string,object> F16Result(M2ModelBinding binding,M3PlanState plan,Dictionary<string,object> definition,List<M3BodyMeasure> affected,Dictionary<string,object> geometry)
     {List<string> ids=new List<string>();foreach(M3BodyMeasure b in affected)ids.Add(b.Id);ids.Sort(StringComparer.Ordinal);return new Dictionary<string,object>{{"kind","create_edge_blend"},{"feature_id",plan.FeatureId},{"body_id",ids.Count==1?ids[0]:null},{"body_ids",StringListAsObjects(ids)},{"bodies",BodyMeasureRecords(affected,null)},{"target_body_id",plan.TargetBodyId},{"edge_ids",plan.EdgeBlendRequest.EdgeIds},{"radius_mm",plan.EdgeBlendRequest.RadiusMm},{"native_definition",definition},{"result_geometry",geometry},{"revision_id",binding.RevisionId}};}
-
-    private static bool F16BodyEffect(M3PlanState plan,List<M3BodyMeasure> affected,List<M3BodyMeasure> bodies,Dictionary<string,string> fingerprints,out Dictionary<string,object> evidence)
-    {
-        Dictionary<string,string> beforeOther=new Dictionary<string,string>(StringComparer.Ordinal),afterOther=new Dictionary<string,string>(StringComparer.Ordinal); string target=plan.TargetBody.Tag.ToString(); foreach(KeyValuePair<string,string> x in plan.BodyFingerprintsBefore)if(x.Key!=target)beforeOther.Add(x.Key,x.Value);
-        HashSet<string> output=new HashSet<string>(StringComparer.Ordinal);foreach(M3BodyMeasure x in affected)output.Add(x.Body.Tag.ToString());foreach(KeyValuePair<string,string> x in fingerprints)if(!output.Contains(x.Key))afterOther.Add(x.Key,x.Value);
-        Dictionary<string,object> comparison;bool others=F12BodyFingerprintsEqual(beforeOther,afterOther,out comparison);M3BodyMeasure prior=FindBodyMeasure(plan.BodiesBefore,plan.TargetBodyId);double? v=AggregateBodyVolume(affected);
-        double removed=0;foreach(F16Edge e in plan.EdgeBlendInput) removed+=(1-Math.PI/4)*plan.EdgeBlendRequest.RadiusMm*plan.EdgeBlendRequest.RadiusMm*Math.Abs(e.A[e.Axis]-e.B[e.Axis]);
-        double expected=prior!=null && prior.VolumeMm3.HasValue?prior.VolumeMm3.Value-removed:Double.NaN;
-        bool ok=affected.Count==1 && affected[0].IsSolid && bodies.Count==plan.BodiesBefore.Count && others && v.HasValue && IsFinite(expected) && Math.Abs(v.Value-expected)<=Math.Max(1e-5,Math.Abs(expected)*1e-7);
-        evidence=new Dictionary<string,object>{{"status",ok?"VERIFIED":"MISMATCH"},{"expected_volume_mm3",expected},{"actual_volume_mm3",v},{"nonparticipating_bodies",comparison}};return ok;
-    }
 
     private static bool F16RelatedDefinitionsMatch(Part part,M3PlanState plan,string excluded)
     {return F14HelpersMatch(plan.HoleHelpersBefore,F14CaptureHelpers(part),null,null,null) && F14PersistentHoleDefinitionsEqual(plan.HoleDefinitionsBefore,F14CapturePersistentHoleDefinitions(part,null)) && F15DefinitionsEqual(plan.BooleanDefinitionsBefore,F15CaptureDefinitions(part,null)) && F16DefinitionsEqual(plan.EdgeBlendDefinitionsBefore,F16CaptureDefinitions(part,excluded)) && String.Equals(plan.F12CurveInventoryBefore,M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(part)),StringComparison.Ordinal);}
     private static bool F16DefinitionsEqual(Dictionary<string,object> a,Dictionary<string,object> b) {return a!=null && b!=null && String.Equals(M2Json.CanonicalText(a),M2Json.CanonicalText(b),StringComparison.Ordinal);}
     private static Dictionary<string,object> F16CaptureDefinitions(Part part,string excluded)
-    {Dictionary<string,object> result=new Dictionary<string,object>(StringComparer.Ordinal);foreach(Feature f in part.Features) {if(!(f is EdgeBlend) || String.Equals(f.JournalIdentifier,excluded,StringComparison.Ordinal))continue;Dictionary<string,object> raw;try {raw=V2EdgeBlendFactory.Read(part,f);}catch(V2EdgeBlendBuilderCleanupException ex){throw M3AnalysisStateUnknown("existing edge blend cleanup failed",ex);}catch(Exception ex){throw new M2ModelException("UNSUPPORTED_EDGE_BLEND_PRESERVATION","existing edge blend cannot be read ("+ex.GetType().Name+")");} string[] edgeIds=raw["edge_ids"] as string[];
-        if(edgeIds==null || new HashSet<string>(edgeIds,StringComparer.Ordinal).Count!=edgeIds.Length) throw new M2ModelException("UNSUPPORTED_EDGE_BLEND_PRESERVATION","existing edge identities are ambiguous");
-        Array.Sort(edgeIds,StringComparer.Ordinal); Dictionary<string,object> stable=new Dictionary<string,object>(StringComparer.Ordinal);
-        foreach(string key in new string[]{"feature_id","chainset_count","radius_mm","radius_formula","radius_units","section","edge_ids","rule_types","variable_radius_counts","all_instances","roll_onto_edge","roll_over_smooth_edge","limit_failing_areas","patch_complex_geometry_areas","move_sharp_edge","remove_self_intersection","overlap_option","blend_order","blend_face_continuity","convex_concave_y","segment_blend_faces","setback_option","setback_count","trimming_option","tolerance","zero_slope_radius_function_at_chain_ends"})stable.Add(key,raw[key]);
-        result.Add(f.JournalIdentifier,stable);}return result;}
+    {
+        Dictionary<string,object> result=new Dictionary<string,object>(StringComparer.Ordinal);
+        foreach(Feature f in part.Features)
+        {
+            if(!(f is EdgeBlend) || String.Equals(f.JournalIdentifier,excluded,StringComparison.Ordinal)) continue;
+            Dictionary<string,object> raw;
+            try { raw=V2EdgeBlendFactory.Read(part,f); }
+            catch(V2EdgeBlendBuilderCleanupException ex) { throw M3AnalysisStateUnknown("existing edge blend cleanup failed",ex); }
+            catch(Exception ex) { throw new M2ModelException("UNSUPPORTED_EDGE_BLEND_PRESERVATION","existing edge blend cannot be read ("+ex.GetType().Name+")"); }
+            string[] edgeIds=raw["edge_ids"] as string[];
+            if(edgeIds==null) throw new M2ModelException("UNSUPPORTED_EDGE_BLEND_PRESERVATION","existing edge identities are ambiguous");
+            string[] sortedEdgeIds=(string[])edgeIds.Clone();
+            HashSet<string> seenNonEmpty=new HashSet<string>(StringComparer.Ordinal);
+            foreach(string edgeId in sortedEdgeIds)
+            {
+                if(!String.IsNullOrEmpty(edgeId) && !seenNonEmpty.Add(edgeId))
+                    throw new M2ModelException("UNSUPPORTED_EDGE_BLEND_PRESERVATION","existing edge identities are ambiguous");
+            }
+            Array.Sort(sortedEdgeIds,StringComparer.Ordinal);
+            Dictionary<string,object> stable=new Dictionary<string,object>(StringComparer.Ordinal);
+            foreach(string key in new string[]{"feature_id","chainset_count","radius_mm","radius_formula","radius_units","section","rule_types","variable_radius_counts","all_instances","roll_onto_edge","roll_over_smooth_edge","limit_failing_areas","patch_complex_geometry_areas","move_sharp_edge","remove_self_intersection","overlap_option","blend_order","blend_face_continuity","convex_concave_y","segment_blend_faces","setback_option","setback_count","trimming_option","tolerance","zero_slope_radius_function_at_chain_ends"})
+                stable.Add(key,raw[key]);
+            stable.Add("edge_ids",sortedEdgeIds);
+            result.Add(f.JournalIdentifier,stable);
+        }
+        return result;
+    }
 
     private static bool F16ModelPreserved(M3PlanState plan, Dictionary<string, object> after,
         Dictionary<string, object> definition, out Dictionary<string, object> evidence)

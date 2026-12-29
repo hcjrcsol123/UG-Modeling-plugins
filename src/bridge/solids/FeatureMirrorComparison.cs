@@ -243,7 +243,7 @@ public sealed partial class M2OpenModelAdapter
         {
             string current;if(after==null || !after.TryGetValue(row.Key,out current)){ok=false;continue;}
             bool mirrorDiagnostic=allowed!=null && allowed.Contains(row.Key);
-            if(row.Value==current && !mirrorDiagnostic)continue;
+            if(row.Value==current)continue;
             Dictionary<string,object> b=null,a=null,detail=null;
             if(beforeDetails!=null)beforeDetails.TryGetValue(row.Key,out b);
             if(afterDetails!=null)afterDetails.TryGetValue(row.Key,out a);

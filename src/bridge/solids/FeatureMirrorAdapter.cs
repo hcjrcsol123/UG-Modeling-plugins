@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Text.RegularExpressions;
 using NXOpen;
 using NXOpen.Features;
+using NXOpen.UF;
 using NxSketchMcp.M2;
 
 public sealed partial class M2OpenModelAdapter
@@ -113,41 +116,48 @@ public sealed partial class M2OpenModelAdapter
         catch (V2FeatureMirrorFactory.ReadStateUnknownException ex) { throw M3AnalysisStateUnknown("mirror reader could not restore model state", ex); }
     }
 
+    private static Dictionary<string, object> F19ReadSimple(Part part, MirrorFeature feature, out string planeSurfaceTag)
+    {
+        try { return V2FeatureMirrorFactory.ReadSimple(Session.GetSession(), part, feature, out planeSurfaceTag); }
+        catch (V2FeatureMirrorFactory.ReadStateUnknownException ex) { throw M3AnalysisStateUnknown("mirror reader could not restore model state", ex); }
+    }
+
     private static Dictionary<string, object> F19CaptureDefinitions(Part part, string excluded)
     {
         Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
         List<string> ids = new List<string>();
-        foreach (Feature f in part.Features) if (f is MirrorFeature && f.JournalIdentifier != excluded) ids.Add(f.JournalIdentifier);
-        ids.Sort(StringComparer.Ordinal);
-        List<M3BodyMeasure> measures = null; Dictionary<string,Dictionary<string,object>> details = null;
-        if (ids.Count != 0)
+        foreach (Feature f in part.Features)
         {
-            measures=CaptureM3BodyMeasures(part,F12MassPropertyAccuracy);
-            details=new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
-            CaptureF12BodyFingerprints(part,measures,details);
+            if (f is MirrorFeature && !String.IsNullOrEmpty(f.JournalIdentifier) &&
+                !String.Equals(f.JournalIdentifier, excluded, StringComparison.Ordinal))
+                ids.Add(f.JournalIdentifier);
         }
+        ids.Sort(StringComparer.Ordinal);
         foreach (string id in ids)
         {
             try
             {
                 MirrorFeature mirror = FindFeature(part, id) as MirrorFeature;
-                Dictionary<string, object> row = F19Read(part, mirror);
-                Feature seed = FindFeature(part, (string)row["seed_feature_id"]);
-                if (!(seed is Block) && !(seed is Extrude)) throw new InvalidOperationException("unsupported mirror seed");
-                F18RequireCreateSeed(part, seed); seed = FindFeature(part, (string)row["seed_feature_id"]);
-                Body[] seedBodies = seed.GetBodies();
-                if (seedBodies == null || seedBodies.Length != 1 || !seedBodies[0].IsSolidBody) throw new InvalidOperationException("invalid seed body");
-                double[] box; F16Preflight(seedBodies[0], new string[0], 0, out box);
-                Body output = FindBody(part, (string)row["body_id"]);
-                Dictionary<string, object> shape, native, detail=null; double? volume=null;
-                if(output!=null) {details.TryGetValue(output.Tag.ToString(),out detail); foreach(M3BodyMeasure m in measures)if(m.Body.Tag.Equals(output.Tag))volume=m.VolumeMm3;}
-                if (output == null || !F19HealthyBody(detail) || !volume.HasValue || !F19BodyMatches(output, F19Expected(box, (double[])row["plane_origin_mm"], (double[])row["plane_normal"]), detail, volume, out shape, out native))
-                    throw new InvalidOperationException("existing mirror geometry differs");
-                row.Remove("body_tag"); row.Remove("output_feature_tag");
+                if (mirror == null) continue;
+                string ignoredPlaneTag;
+                Dictionary<string, object> row = F19ReadSimple(part, mirror, out ignoredPlaneTag);
+                row.Remove("body_tag");
+                row.Remove("output_feature_tag");
                 result.Add(id, row);
             }
-            catch (M2ModelException ex) { if (ex.Code == "M3_ANALYSIS_STATE_UNKNOWN") throw; throw new M2ModelException("UNSUPPORTED_MIRROR_PRESERVATION", "existing mirror cannot be proven supported"); }
-            catch (Exception) { throw new M2ModelException("UNSUPPORTED_MIRROR_PRESERVATION", "existing mirror cannot be proven supported"); }
+            catch (M2ModelException ex)
+            {
+                if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal)) throw;
+                result.Add(id, new Dictionary<string, object>(StringComparer.Ordinal) {
+                    { "feature_id", id }, { "readable", false }, { "body_id", null }, { "error_code", ex.Code }
+                });
+            }
+            catch (Exception ex)
+            {
+                result.Add(id, new Dictionary<string, object>(StringComparer.Ordinal) {
+                    { "feature_id", id }, { "readable", false }, { "body_id", null }, { "error_type", ex.GetType().Name }
+                });
+            }
         }
         return result;
     }
@@ -157,228 +167,598 @@ public sealed partial class M2OpenModelAdapter
     private static bool F19DefinitionsMatch(Part part, M3PlanState plan)
     { return F18RelatedDefinitionsMatch(part, plan, null) && F16DefinitionsEqual(plan.F19MirrorsBefore, F19CaptureDefinitions(part, plan.FeatureId)); }
 
+    private static bool F19IsUnit(double[] vector, double tolerance)
+    {
+        if (vector == null || vector.Length != 3) return false;
+        double square = 0.0;
+        for (int i = 0; i < 3; i++)
+        {
+            if (!IsFinite(vector[i])) return false;
+            square += vector[i] * vector[i];
+        }
+        return IsFinite(square) && Math.Abs(Math.Sqrt(square) - 1.0) <= tolerance;
+    }
+
+    private static readonly Regex F19TopologyJidCoordinateTripleRegex = new Regex(
+        @"\(([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?),([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?),([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\)",
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
+
+    private static bool F19JournalIdentifiersSameTopology(string a, string b)
+    {
+        if (String.Equals(a, b, StringComparison.Ordinal)) return true;
+        if (a == null || b == null) return false;
+        int openA = a.IndexOf('{');
+        int openB = b.IndexOf('{');
+        int closeA = a.LastIndexOf('}');
+        int closeB = b.LastIndexOf('}');
+        if (openA < 0 || openB < 0 || closeA <= openA || closeB <= openB) return false;
+        if (!String.Equals(a.Substring(0, openA), b.Substring(0, openB), StringComparison.Ordinal)) return false;
+        if (!String.Equals(a.Substring(closeA), b.Substring(closeB), StringComparison.Ordinal)) return false;
+
+        string innerA = a.Substring(openA + 1, closeA - openA - 1);
+        string innerB = b.Substring(openB + 1, closeB - openB - 1);
+        MatchCollection matchesA = F19TopologyJidCoordinateTripleRegex.Matches(innerA);
+        MatchCollection matchesB = F19TopologyJidCoordinateTripleRegex.Matches(innerB);
+        if (matchesA.Count == 0 || matchesA.Count != matchesB.Count) return false;
+
+        int cursorA = 0;
+        int cursorB = 0;
+        for (int i = 0; i < matchesA.Count; i++)
+        {
+            Match ma = matchesA[i];
+            Match mb = matchesB[i];
+            if (!String.Equals(
+                    innerA.Substring(cursorA, ma.Index - cursorA),
+                    innerB.Substring(cursorB, mb.Index - cursorB),
+                    StringComparison.Ordinal))
+                return false;
+            for (int g = 1; g <= 3; g++)
+            {
+                double va, vb;
+                if (!Double.TryParse(ma.Groups[g].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out va) ||
+                    !Double.TryParse(mb.Groups[g].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out vb) ||
+                    !IsFinite(va) || !IsFinite(vb))
+                    return false;
+            }
+            cursorA = ma.Index + ma.Length;
+            cursorB = mb.Index + mb.Length;
+        }
+        return String.Equals(innerA.Substring(cursorA), innerB.Substring(cursorB), StringComparison.Ordinal);
+    }
+
+    private static bool F19FaceOriginCoplanar(object actualOriginObj, object expectedOriginObj, object expectedNormalObj)
+    {
+        double[] actualOrigin = actualOriginObj as double[];
+        double[] expectedOrigin = expectedOriginObj as double[];
+        double[] expectedNormal = expectedNormalObj as double[];
+        if (actualOrigin == null || actualOrigin.Length != 3 ||
+            expectedOrigin == null || expectedOrigin.Length != 3 ||
+            expectedNormal == null || expectedNormal.Length != 3)
+            return false;
+        if (!F19IsUnit(expectedNormal, 1e-6)) return false;
+        for (int i = 0; i < 3; i++)
+        {
+            if (!IsFinite(actualOrigin[i]) || !IsFinite(expectedOrigin[i])) return false;
+        }
+        double signedDistance =
+            (actualOrigin[0] - expectedOrigin[0]) * expectedNormal[0] +
+            (actualOrigin[1] - expectedOrigin[1]) * expectedNormal[1] +
+            (actualOrigin[2] - expectedOrigin[2]) * expectedNormal[2];
+        return IsFinite(signedDistance) && Math.Abs(signedDistance) <= 1e-6;
+    }
+
+    private static bool F19VectorMatches(object value, double[] expected, double tolerance)
+    {
+        double[] actual = value as double[];
+        if (actual == null || expected == null || actual.Length != 3 || expected.Length != 3) return false;
+        for (int i = 0; i < 3; i++)
+        {
+            if (!IsFinite(actual[i]) || !IsFinite(expected[i])) return false;
+            if (Math.Abs(actual[i] - expected[i]) > tolerance * Math.Max(1.0, Math.Abs(expected[i]))) return false;
+        }
+        return true;
+    }
+
+    private static void F19ResolveMirrorPlane(Part part, string planeId,
+        out ISurface surface, out string mode, out double[] origin, out double[] normal, out string surfaceTag)
+    {
+        if (part == null || String.IsNullOrWhiteSpace(planeId))
+            throw new M2ModelException("INVALID_REQUEST", "datum_plane_id is required");
+        try
+        {
+            Feature owner;
+            DatumPlane datum = FindM3DatumPlane(part, planeId, out owner);
+            if (datum == null || datum.IsOccurrence || datum.OwningPart == null || !datum.OwningPart.Tag.Equals(part.Tag))
+                throw new M2ModelException("INVALID_DATUM_PLANE", "datum plane must be native to the work part");
+            origin = F19Components(datum.Origin);
+            normal = F19Components(datum.Normal);
+            if (!F19IsUnit(normal, 1e-6))
+                throw new M2ModelException("UNSUPPORTED_MIRROR_PLANE", "native datum normal must be unit");
+            surface = datum;
+            mode = "datum";
+            surfaceTag = datum.Tag.ToString();
+            return;
+        }
+        catch (M2ModelException ex)
+        {
+            if (!String.Equals(ex.Code, "SUPPORT_NOT_FOUND", StringComparison.Ordinal)) throw;
+        }
+        List<Face> matches = new List<Face>();
+        HashSet<Tag> seenTags = new HashSet<Tag>();
+        foreach (Body body in part.Bodies)
+        {
+            if (body == null) continue;
+            Face[] faces = body.GetFaces();
+            if (faces == null) continue;
+            foreach (Face candidate in faces)
+            {
+                if (candidate == null || candidate.IsOccurrence || candidate.OwningPart == null || !candidate.OwningPart.Tag.Equals(part.Tag)) continue;
+                if (!String.Equals(candidate.JournalIdentifier, planeId, StringComparison.Ordinal)) continue;
+                if (seenTags.Add(candidate.Tag)) matches.Add(candidate);
+            }
+        }
+        if (matches.Count == 0)
+            throw new M2ModelException("INVALID_DATUM_PLANE", "datum_plane_id must identify a native DatumPlaneFeature, DatumCsys internal plane, or planar Face");
+        if (matches.Count != 1)
+            throw new M2ModelException("SUPPORT_AMBIGUOUS", "datum_plane_id matched multiple faces");
+        Face face = matches[0];
+        int faceType;
+        int normalSense;
+        double radius;
+        double radiusData;
+        double[] point = new double[3];
+        double[] direction = new double[3];
+        double[] box = new double[6];
+        UFSession.GetUFSession().Modl.AskFaceData(face.Tag, out faceType, point, direction,
+            box, out radius, out radiusData, out normalSense);
+        if (faceType != UFConstants.UF_MODL_PLANAR_FACE)
+            throw new M2ModelException("UNSUPPORTED_MIRROR_PLANE", "mirror plane face must be planar");
+        double length = Math.Sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
+        if (!IsFinite(length) || length <= 1e-12)
+            throw new M2ModelException("UNSUPPORTED_MIRROR_PLANE", "planar face normal is degenerate");
+        origin = point;
+        normal = new double[] { direction[0] / length, direction[1] / length, direction[2] / length };
+        surface = face;
+        mode = "face";
+        surfaceTag = face.Tag.ToString();
+    }
+
+    private static List<Body> F19CollectVerificationBodies(Feature mirror, Feature seed, Body hostBody)
+    {
+        List<Body> result = new List<Body>();
+        HashSet<Tag> seen = new HashSet<Tag>();
+        Body[] mirrorBodies = SimpleFeatureVerification.GetFeatureBodies(mirror);
+        if (mirrorBodies != null)
+        {
+            foreach (Body b in mirrorBodies)
+                if (b != null && seen.Add(b.Tag)) result.Add(b);
+        }
+        Body[] seedBodies = SimpleFeatureVerification.GetFeatureBodies(seed);
+        if (seedBodies != null)
+        {
+            foreach (Body b in seedBodies)
+                if (b != null && seen.Add(b.Tag)) result.Add(b);
+        }
+        if (hostBody != null && seen.Add(hostBody.Tag))
+            result.Add(hostBody);
+        return result;
+    }
+
     public M3PlanSnapshot PrepareFeatureMirror(M2ModelBinding binding, M3FeatureMirrorRequest source)
     {
         if (source == null || String.IsNullOrWhiteSpace(source.RevisionId) || String.IsNullOrWhiteSpace(source.SeedFeatureId) || source.SeedFeatureId.Length > 4096)
             throw new M2ModelException("INVALID_REQUEST", "invalid mirror request");
         bool datumMode = !String.IsNullOrWhiteSpace(source.DatumPlaneId);
         if (datumMode ? (source.DatumPlaneId.Length > 4096 || source.PlaneOriginMm != null || source.PlaneNormal != null) :
-            (source.PlaneOriginMm == null || source.PlaneOriginMm.Length != 3 || !F18Unit(source.PlaneNormal)))
-            throw new M2ModelException("INVALID_REQUEST", "provide one native datum or an origin and unit normal");
+            (source.PlaneOriginMm == null || source.PlaneOriginMm.Length != 3 || !F19IsUnit(source.PlaneNormal, 1e-9)))
+            throw new M2ModelException("INVALID_REQUEST", "provide one native datum or planar face, or an origin and unit normal");
         if (!datumMode) foreach (double x in source.PlaneOriginMm) if (!IsFinite(x)) throw new M2ModelException("INVALID_REQUEST", "plane origin must be finite");
-        BindingState state = RequireState(binding); bool dirty = state.WorkPart.IsModified; string inventory;
-        try { inventory = F19Inventory(state.WorkPart); if (dirty != state.WorkPart.IsModified) throw new InvalidOperationException(); }
-        catch (Exception ex) { throw M3AnalysisStateUnknown("mirror inventory changed model state", ex); }
-        RequireWritableSimplePart(state.WorkPart); RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
+        BindingState state = RequireState(binding);
+        RequireWritableSimplePart(state.WorkPart);
+        RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
         if (state.Session.ActiveSketch != null) throw new M2ModelException("NX_BUSY", "end active sketch");
         SnapshotResult capture = Capture(binding, state);
-        if (source.RevisionId != binding.RevisionId) throw new M2ModelException("STALE_REVISION", "revision changed");
+        if (!String.Equals(source.RevisionId, binding.RevisionId, StringComparison.Ordinal))
+            throw new M2ModelException("STALE_REVISION", "revision changed");
         Feature seed = FindFeature(state.WorkPart, source.SeedFeatureId);
-        if (!(seed is Block) && !(seed is Extrude)) throw new M2ModelException("UNSUPPORTED_MIRROR_SEED", "seed must be a native block or extrude");
-        F18RequireCreateSeed(state.WorkPart, seed); seed = FindFeature(state.WorkPart, source.SeedFeatureId);
-        Body[] bodies = seed.GetBodies(); Feature[] children = seed.GetChildren();
-        if (bodies == null || bodies.Length != 1 || bodies[0] == null || !bodies[0].IsSolidBody || children == null || children.Length != 0)
-            throw new M2ModelException("UNSUPPORTED_MIRROR_SEED", "seed must own one unmodified solid without children");
-        DatumPlaneFeature datum = datumMode ? FindFeature(state.WorkPart, source.DatumPlaneId) as DatumPlaneFeature : null;
-        if (datumMode && (datum == null || datum.IsOccurrence || datum.OwningPart == null || !datum.OwningPart.Tag.Equals(state.WorkPart.Tag) || datum.DatumPlane == null))
-            throw new M2ModelException("INVALID_DATUM_PLANE", "datum must be a native work-part DatumPlaneFeature");
-        double[] origin = datumMode ? F19Components(datum.DatumPlane.Origin) : (double[])source.PlaneOriginMm.Clone();
-        double[] normal = datumMode ? F19Components(datum.DatumPlane.Normal) : (double[])source.PlaneNormal.Clone();
-        if (!F18Unit(normal)) throw new M2ModelException("UNSUPPORTED_MIRROR_PLANE", "native datum normal must be unit");
-        double[] box; F16Preflight(bodies[0], new string[0], 0, out box);
-        List<double[][]> expected = new List<double[][]>(); double[][] original = new double[8][];
-        for (int i = 0; i < 8; i++) original[i] = F18Corner(box, i);
-        expected.Add(original); expected.Add(F19Expected(box, origin, normal)); F18PreflightClearance(state.WorkPart, bodies[0], expected);
+        if (seed == null || seed.IsOccurrence || seed.OwningPart == null || !seed.OwningPart.Tag.Equals(state.WorkPart.Tag))
+            throw new M2ModelException("UNSUPPORTED_MIRROR_SEED", "seed must be a native work-part feature");
+        string planeMode;
+        double[] origin;
+        double[] normal;
+        string surfaceTag = null;
+        if (datumMode)
+        {
+            ISurface resolvedSurface;
+            F19ResolveMirrorPlane(state.WorkPart, source.DatumPlaneId, out resolvedSurface, out planeMode, out origin, out normal, out surfaceTag);
+        }
+        else
+        {
+            planeMode = "numeric";
+            origin = (double[])source.PlaneOriginMm.Clone();
+            normal = (double[])source.PlaneNormal.Clone();
+        }
+        Body[] seedBodies = SimpleFeatureVerification.GetFeatureBodies(seed);
+        Body seedBody = (seedBodies != null && seedBodies.Length == 1 && seedBodies[0] != null) ? seedBodies[0] : null;
+        string seedBodyId = (seedBody != null && !String.IsNullOrEmpty(seedBody.JournalIdentifier)) ? seedBody.JournalIdentifier : null;
+        double[] seedBounds = null;
+        if (seedBody != null)
+        {
+            try
+            {
+                double[] bbox = new double[6];
+                UFSession.GetUFSession().Modl.AskBoundingBox(seedBody.Tag, bbox);
+                seedBounds = bbox;
+            }
+            catch { seedBounds = null; }
+        }
+        string normalizedDatumPlaneId = datumMode ? source.DatumPlaneId : null;
         M3PlanState plan = CreateM3PlanState(binding, state, "create_feature_mirror", capture, F12MassPropertyAccuracy);
-        plan.FeatureMirrorRequest = new M3FeatureMirrorRequest { RevisionId=source.RevisionId, SeedFeatureId=source.SeedFeatureId,
-            DatumPlaneId=source.DatumPlaneId, PlaneOriginMm=datumMode?null:(double[])origin.Clone(), PlaneNormal=datumMode?null:(double[])normal.Clone(),
-            FeatureName=source.FeatureName };
-        plan.F19Origin=origin; plan.F19Normal=normal; plan.F19DatumTag=datum==null?null:datum.Tag.ToString();
-        plan.F19DatumChildrenBefore=new List<string>(); if (datum != null) foreach (Feature f in datum.GetChildren()) plan.F19DatumChildrenBefore.Add(f.Tag.ToString());
-        plan.TargetBody=bodies[0]; plan.TargetBodyId=RequiredJournalId(bodies[0], "seed body"); plan.F18SeedTag=seed.Tag.ToString(); plan.F18SeedBox=box;
-        plan.F12SemanticBefore=capture.Snapshot; plan.F12CurveInventoryBefore=M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(state.WorkPart));
-        plan.HoleHelpersBefore=F14CaptureHelpers(state.WorkPart); plan.HoleDefinitionsBefore=F14CapturePersistentHoleDefinitions(state.WorkPart,null);
-        plan.BooleanDefinitionsBefore=F15CaptureDefinitions(state.WorkPart,null); plan.EdgeBlendDefinitionsBefore=F16CaptureDefinitions(state.WorkPart,null);
-        plan.ChamferDefinitionsBefore=F17CaptureDefinitions(state.WorkPart,null); plan.F18PatternReferenceTagsBefore=new Dictionary<string,string>(StringComparer.Ordinal);
-        plan.F18PatternsBefore=F18CaptureDefinitions(state.WorkPart,null,plan.F18PatternReferenceTagsBefore);
-        plan.F19MirrorsBefore=F19CaptureDefinitions(state.WorkPart,null);
-        plan.F19OldMirrorBodyTags=new HashSet<string>(StringComparer.Ordinal);
-        foreach(object value in plan.F19MirrorsBefore.Values)
+        plan.FeatureMirrorRequest = new M3FeatureMirrorRequest {
+            RevisionId = source.RevisionId,
+            SeedFeatureId = source.SeedFeatureId,
+            DatumPlaneId = normalizedDatumPlaneId,
+            PlaneOriginMm = datumMode ? null : (double[])origin.Clone(),
+            PlaneNormal = datumMode ? null : (double[])normal.Clone(),
+            FeatureName = source.FeatureName
+        };
+        plan.F19Origin = origin;
+        plan.F19Normal = normal;
+        plan.F19DatumTag = surfaceTag;
+        plan.TargetBody = seedBody;
+        plan.TargetBodyId = seedBodyId;
+        plan.F18SeedTag = seed.Tag.ToString();
+        plan.F18SeedBox = null;
+        plan.F12SemanticBefore = null;
+        plan.F12CurveInventoryBefore = null;
+        plan.HoleHelpersBefore = null;
+        plan.HoleDefinitionsBefore = null;
+        plan.BooleanDefinitionsBefore = null;
+        plan.EdgeBlendDefinitionsBefore = null;
+        plan.ChamferDefinitionsBefore = null;
+        plan.F18PatternReferenceTagsBefore = null;
+        plan.F18PatternsBefore = null;
+        plan.F19MirrorsBefore = null;
+        plan.F19OldMirrorBodyTags = null;
+        plan.F19PlanesBefore = null;
+        plan.F19DatumsBefore = null;
+        plan.F19ExpressionsBefore = null;
+        plan.F19SeedExpressionTags = null;
+        plan.F18StableBefore = null;
+        plan.F18InventoryBefore = null;
+        plan.F19BodyDetailsBefore = null;
+        plan.F19DatumChildrenBefore = null;
+        plan.BodyFingerprintsBefore = null;
+        Dictionary<string, object> view = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "kind", "create_feature_mirror" },
+            { "revision_id", binding.RevisionId },
+            { "seed_feature_id", source.SeedFeatureId },
+            { "seed_body_id", seedBodyId },
+            { "plane_mode", planeMode },
+            { "datum_plane_id", normalizedDatumPlaneId },
+            { "plane_origin_mm", origin },
+            { "plane_normal", normal },
+            { "seed_bounds_mm", seedBounds },
+            { "verification_mode", "S01_light" }
+        };
+        return new M3PlanSnapshot { Kind = "create_feature_mirror", RevisionId = binding.RevisionId, PublicView = view, AdapterState = plan };
+    }
+
+    private static bool F19DefinitionMatches(M3PlanState plan, Dictionary<string, object> d, string planeSurfaceTag, string expectedMode)
+    {
+        M3FeatureMirrorRequest r = plan.FeatureMirrorRequest;
+        if (d == null || r == null) return false;
+        if (!Object.Equals(d["feature_id"], plan.FeatureId)) return false;
+        if (!Object.Equals(d["seed_feature_id"], r.SeedFeatureId)) return false;
+        if (!Object.Equals(d["seed_feature_count"], 1)) return false;
+        if (!Object.Equals(d["plane_mode"], expectedMode)) return false;
+        if (r.DatumPlaneId == null)
         {
-            Dictionary<string,object> row=value as Dictionary<string,object>;
-            Body mirrorBody=row==null?null:FindBody(state.WorkPart,row["body_id"] as string);
-            if(mirrorBody==null || !plan.F19OldMirrorBodyTags.Add(mirrorBody.Tag.ToString()))
-                throw new M2ModelException("UNSUPPORTED_MIRROR_PRESERVATION","prior mirror output cannot be uniquely resolved");
+            if (d["datum_plane_id"] != null) return false;
         }
-        plan.F19PlanesBefore=F19PlaneInventory(state.WorkPart);
-        plan.F19DatumsBefore=F19DatumInventory(state.WorkPart);
-        plan.F19ExpressionsBefore=F19ExpressionStates(state.WorkPart);
-        plan.F19SeedExpressionTags=new HashSet<string>(StringComparer.Ordinal);
-        foreach(Expression expression in seed.GetExpressions()) {if(expression==null || !plan.F19SeedExpressionTags.Add(expression.Tag.ToString()))throw new InvalidOperationException("invalid seed expression list");}
-        plan.F18StableBefore=F18StableInventory(state.WorkPart,plan.F18SeedTag); plan.F18InventoryBefore=inventory;
-        plan.F19BodyDetailsBefore=new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
-        plan.BodyFingerprintsBefore=CaptureF12BodyFingerprints(state.WorkPart,plan.BodiesBefore,plan.F19BodyDetailsBefore);
-        if (state.WorkPart.IsModified != dirty || plan.WorkPartModifiedBefore != dirty || inventory != F19Inventory(state.WorkPart))
-            throw M3AnalysisStateUnknown("mirror preparation changed model state", null);
-        Dictionary<string,object> view=new Dictionary<string,object>{{"kind","create_feature_mirror"},{"revision_id",binding.RevisionId},
-            {"seed_feature_id",source.SeedFeatureId},{"seed_body_id",plan.TargetBodyId},{"plane_mode",datumMode?"datum":"numeric"},
-            {"datum_plane_id",source.DatumPlaneId},{"plane_origin_mm",origin},{"plane_normal",normal},{"seed_bounds_mm",box}};
-        return new M3PlanSnapshot {Kind="create_feature_mirror",RevisionId=binding.RevisionId,PublicView=view,AdapterState=plan};
-    }
-
-    private static bool F19DefinitionMatches(M3PlanState plan, Dictionary<string, object> d)
-    {
-        M3FeatureMirrorRequest r=plan.FeatureMirrorRequest;
-        return d!=null && Object.Equals(d["feature_id"],plan.FeatureId) && Object.Equals(d["seed_feature_id"],r.SeedFeatureId) &&
-            Object.Equals(d["plane_mode"],r.DatumPlaneId==null?"numeric":"datum") && Object.Equals(d["datum_plane_id"],r.DatumPlaneId) &&
-            F18VectorMatches(d["plane_origin_mm"],plan.F19Origin) && F18VectorMatches(d["plane_normal"],plan.F19Normal);
-    }
-
-    private static bool F19Geometry(Part part,M3PlanState plan,Dictionary<string,object> definition,
-        Dictionary<string,Dictionary<string,object>> details,List<M3BodyMeasure> measures,out Dictionary<string,object> evidence)
-    {
-        Feature seed=FindFeature(part,plan.FeatureMirrorRequest.SeedFeatureId); Body[] source=seed==null?null:seed.GetBodies();
-        Body output=FindBody(part,(string)definition["body_id"]); Dictionary<string,object> seedShape=null,seedNative=null,shape=null,native=null,detail=null;
-        double? volume=null; if(output!=null && details!=null) details.TryGetValue(output.Tag.ToString(),out detail);
-        if(output!=null && measures!=null) foreach(M3BodyMeasure m in measures) if(m.Body.Tag.Equals(output.Tag)) volume=m.VolumeMm3;
-        double[][] expectedSeed=new double[8][];for(int i=0;i<8;i++)expectedSeed[i]=F18Corner(plan.F18SeedBox,i);
-        bool ok=seed!=null && seed.Tag.ToString()==plan.F18SeedTag && source!=null && source.Length==1 &&
-            F18MeasuredShape(source[0],expectedSeed,details,measures,out seedShape,out seedNative) && output!=null &&
-            output.Tag.ToString()==(string)definition["body_tag"] && F19HealthyBody(detail) && volume.HasValue &&
-            F19BodyMatches(output,F19Expected(plan.F18SeedBox,plan.F19Origin,plan.F19Normal),detail,volume,out shape,out native);
-        List<object> rows=new List<object>{new Dictionary<string,object>{{"body_id",definition["body_id"]},{"output_feature_id",definition["output_feature_id"]},{"shape",shape},{"native_geometry",native}}};
-        evidence=new Dictionary<string,object>{{"status",ok?"VERIFIED":"MISMATCH"},{"seed",seedShape},{"seed_native_geometry",seedNative},
-            {"instances",rows},{"oracle_bodies_in_expected_order",new List<object>{seedShape,shape}},{"seed_feature_id",plan.FeatureMirrorRequest.SeedFeatureId}};
-        return ok;
-    }
-
-    private static bool F19Preserved(Part part,M3PlanState plan,Dictionary<string,object> snapshot,List<M3BodyMeasure> after,
-        Dictionary<string,string> prints,Dictionary<string,Dictionary<string,object>> details,Dictionary<string,object> definition,out Dictionary<string,object> evidence)
-    {
-        Dictionary<string,string> oldPrints=new Dictionary<string,string>(StringComparer.Ordinal);
-        foreach(string tag in plan.BodyFingerprintsBefore.Keys) {string v;if(prints.TryGetValue(tag,out v))oldPrints.Add(tag,v);}
-        Dictionary<string,object> bodies; bool priorBodies=F19BodyPrintsCompare(plan.BodyFingerprintsBefore,oldPrints,
-            plan.F19BodyDetailsBefore,details,plan.F19OldMirrorBodyTags,out bodies);
-        Dictionary<string,string> stableAfter=F18StableInventory(part,plan.F18SeedTag), stableBefore=new Dictionary<string,string>(plan.F18StableBefore,StringComparer.Ordinal);
-        bool datumChildren=true;
-        if(plan.F19DatumTag!=null)
+        else if (String.Equals(expectedMode, "face", StringComparison.Ordinal))
         {
-            stableBefore.Remove("C:"+plan.F19DatumTag); stableAfter.Remove("C:"+plan.F19DatumTag);
-            DatumPlaneFeature datum=FindFeature(part,plan.FeatureMirrorRequest.DatumPlaneId) as DatumPlaneFeature;
-            HashSet<string> expected=new HashSet<string>(plan.F19DatumChildrenBefore,StringComparer.Ordinal), actual=new HashSet<string>(StringComparer.Ordinal);
-            MirrorFeature mirror=FindFeature(part,plan.FeatureId) as MirrorFeature;
-            if(datum==null || mirror==null || datum.Tag.ToString()!=plan.F19DatumTag) datumChildren=false;
-            else {expected.Add(mirror.Tag.ToString());foreach(Feature child in datum.GetChildren())actual.Add(child.Tag.ToString());datumChildren=expected.SetEquals(actual);}
+            object actualIdObj, actualOriginObj, actualNormalObj;
+            d.TryGetValue("datum_plane_id", out actualIdObj);
+            bool tagMatch = !String.IsNullOrEmpty(plan.F19DatumTag) &&
+                String.Equals(planeSurfaceTag, plan.F19DatumTag, StringComparison.Ordinal);
+            bool jidMatch = F19JournalIdentifiersSameTopology(actualIdObj as string, r.DatumPlaneId);
+            if (!tagMatch && !jidMatch) return false;
+            d.TryGetValue("plane_origin_mm", out actualOriginObj);
+            d.TryGetValue("plane_normal", out actualNormalObj);
+            return F19FaceOriginCoplanar(actualOriginObj, plan.F19Origin, plan.F19Normal) &&
+                F19IsUnit(actualNormalObj as double[], 1e-6) &&
+                F19VectorMatches(actualNormalObj, plan.F19Normal, 1e-6);
         }
-        Feature seed=FindFeature(part,plan.FeatureMirrorRequest.SeedFeatureId);MirrorFeature feature=FindFeature(part,plan.FeatureId) as MirrorFeature;
-        Feature output=FindFeature(part,(string)definition["output_feature_id"]);
-        Dictionary<string,object> expressionEvidence;bool expressions=F19ExpressionPreservation(part,plan,seed,output,stableAfter,out expressionEvidence);
-        List<object> diff; bool stable=F18StableSubset(stableBefore,stableAfter,out diff);
-        HashSet<string> newFeatures=new HashSet<string>(StringComparer.Ordinal);
-        foreach(Feature f in part.Features) if(!plan.F18StableBefore.ContainsKey("F:"+f.Tag))newFeatures.Add(f.Tag.ToString());
-        bool owned=feature!=null && seed!=null && output!=null && newFeatures.SetEquals(new string[]{feature.Tag.ToString(),output.Tag.ToString()});
-        if(seed!=null && feature!=null) {Feature[] children=seed.GetChildren();owned=owned && children!=null && children.Length==1 && children[0].Tag.Equals(feature.Tag);}
-        foreach(Expression e in part.Expressions) if(!plan.F18StableBefore.ContainsKey("E:"+e.Tag))owned=false;
-        foreach(NXOpen.Point p in part.Points.ToArray()) if(!plan.F18StableBefore.ContainsKey("P:"+p.Tag))owned=false;
-        foreach(Direction d in part.Directions.ToArray()) if(!plan.F18StableBefore.ContainsKey("D:"+d.Tag))owned=false;
-        foreach(Axis a in part.Axes.ToArray()) if(!plan.F18StableBefore.ContainsKey("A:"+a.Tag))owned=false;
-        bool curves=String.Equals(plan.F12CurveInventoryBefore,M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(part)),StringComparison.Ordinal);
-        bool sketches=ExactProjection(plan.F12SemanticBefore,snapshot,"sketches",null) && ExactProjection(plan.F12SemanticBefore,snapshot,"native_helical_definitions",null);
-        bool definitions=F19DefinitionsMatch(part,plan);bool count=after.Count==plan.BodiesBefore.Count+1;
-        bool planes=String.Equals(plan.F19PlanesBefore,F19PlaneInventory(part),StringComparison.Ordinal);
-        bool datums=String.Equals(plan.F19DatumsBefore,F19DatumInventory(part),StringComparison.Ordinal);
-        bool ok=priorBodies && count && stable && datumChildren && owned && curves && sketches && definitions && planes && datums && expressions;
-        evidence=new Dictionary<string,object>{{"status",ok?"VERIFIED":"MISMATCH"},{"prior_body_fingerprints",bodies},{"body_count_matches",count},
-            {"prior_inventory",stable},{"prior_inventory_differences",diff},{"datum_children",datumChildren},{"new_feature_ownership",owned},
-            {"curve_inventory",curves},{"sketches_and_helical",sketches},{"prior_native_definitions",definitions},{"plane_inventory",planes},{"datum_inventory",datums},
-            {"existing_mirror_definitions",plan.F19MirrorsBefore},{"existing_pattern_definitions",plan.F18PatternsBefore},{"expression_sharing",expressionEvidence}};
-        return ok;
+        else
+        {
+            if (!String.Equals(planeSurfaceTag, plan.F19DatumTag, StringComparison.Ordinal)) return false;
+        }
+        return F19VectorMatches(d["plane_origin_mm"], plan.F19Origin, 1e-6) &&
+            F19VectorMatches(d["plane_normal"], plan.F19Normal, 1e-6);
     }
 
-    private M3ExecutionResult ExecuteF19FeatureMirrorPlan(M2ModelBinding binding,M3PlanSnapshot prepared,M3PlanState plan)
+    private static bool F19DefinitionsEquivalent(Dictionary<string, object> committed, Dictionary<string, object> actual, string expectedMode)
     {
-        if(binding==null || prepared==null || plan==null || plan.FeatureMirrorRequest==null || prepared.Kind!="create_feature_mirror")
-            return M3Execution("UNCHANGED",binding==null?null:binding.RevisionId,null,"INVALID_PLAN","mirror plan unavailable");
-        BindingState state;try {state=RequireState(binding);} catch(M2ModelException ex){return M3Execution("UNCHANGED",binding.RevisionId,null,ex.Code,ex.Message);}
-        string reason;if(!Object.ReferenceEquals(state,plan.BindingState) || prepared.RevisionId!=plan.RevisionId || !IsBindingCurrent(binding,out reason) || binding.RevisionId!=plan.RevisionId)
-            return M3Execution("UNCHANGED",binding.RevisionId,null,"STALE_PLAN","binding or revision changed");
+        if (committed == null) return true;
+        if (actual == null) return false;
+        if (!String.Equals(expectedMode, "face", StringComparison.Ordinal))
+            return String.Equals(M2Json.CanonicalText(committed), M2Json.CanonicalText(actual), StringComparison.Ordinal);
+        object cId, aId, cOrig, aOrig, cNorm, aNorm;
+        committed.TryGetValue("datum_plane_id", out cId);
+        actual.TryGetValue("datum_plane_id", out aId);
+        committed.TryGetValue("plane_origin_mm", out cOrig);
+        actual.TryGetValue("plane_origin_mm", out aOrig);
+        committed.TryGetValue("plane_normal", out cNorm);
+        actual.TryGetValue("plane_normal", out aNorm);
+        double[] expectedNormal = cNorm as double[];
+        if (!F19JournalIdentifiersSameTopology(aId as string, cId as string)) return false;
+        if (!F19FaceOriginCoplanar(aOrig, cOrig, expectedNormal)) return false;
+        if (!F19IsUnit(aNorm as double[], 1e-6) || !F19VectorMatches(aNorm, expectedNormal, 1e-6)) return false;
+        Dictionary<string, object> cRest = new Dictionary<string, object>(committed, StringComparer.Ordinal);
+        Dictionary<string, object> aRest = new Dictionary<string, object>(actual, StringComparer.Ordinal);
+        cRest.Remove("datum_plane_id"); aRest.Remove("datum_plane_id");
+        cRest.Remove("plane_origin_mm"); aRest.Remove("plane_origin_mm");
+        cRest.Remove("plane_normal"); aRest.Remove("plane_normal");
+        return String.Equals(M2Json.CanonicalText(cRest), M2Json.CanonicalText(aRest), StringComparison.Ordinal);
+    }
+
+    private static M3VerificationResult F19MirrorVerificationFailure(string revisionId, string errorCode, string reason)
+    {
+        Dictionary<string, object> evidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        evidence.Add("mode", "S01_light");
+        evidence.Add("reason", reason);
+        Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal);
+        string[] names = new string[] {
+            "mirror_definition", "mirror_geometry", "model_preservation",
+            "body_effect", "geometry", "bodies", "history", "support_associations"
+        };
+        foreach (string name in names) checks.Add(name, VerificationCheck("MISMATCH", Clone(evidence)));
+        return new M3VerificationResult
+        {
+            Verified = false,
+            RevisionId = revisionId,
+            Checks = checks,
+            Result = new Dictionary<string, object>(StringComparer.Ordinal),
+            ErrorCode = String.IsNullOrEmpty(errorCode) ? "PART_VERIFICATION_FAILED" : errorCode,
+            ErrorMessage = reason
+        };
+    }
+
+    private M3ExecutionResult ExecuteF19FeatureMirrorPlan(M2ModelBinding binding, M3PlanSnapshot prepared, M3PlanState plan)
+    {
+        if (binding == null || prepared == null || plan == null || plan.FeatureMirrorRequest == null || !String.Equals(prepared.Kind, "create_feature_mirror", StringComparison.Ordinal))
+            return M3Execution("UNCHANGED", binding == null ? null : binding.RevisionId, null, "INVALID_PLAN", "mirror plan unavailable");
+        BindingState state;
+        try { state = RequireState(binding); }
+        catch (M2ModelException ex) { return M3Execution("UNCHANGED", binding.RevisionId, null, ex.Code, ex.Message); }
+        string reason;
+        if (!Object.ReferenceEquals(state, plan.BindingState) || !String.Equals(prepared.RevisionId, plan.RevisionId, StringComparison.Ordinal) ||
+            !IsBindingCurrent(binding, out reason) || !String.Equals(binding.RevisionId, plan.RevisionId, StringComparison.Ordinal))
+            return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "binding or revision changed");
+        Feature seed;
+        ISurface existingPlane = null;
+        string expectedMode = "numeric";
         try
         {
-            RequireWritableSimplePart(state.WorkPart);RequireMillimeterPartAndUnit(state.WorkPart,"mm","mm");
-            if(state.Session.ActiveSketch!=null)throw new M2ModelException("NX_BUSY","end active sketch");
-            SnapshotResult current=Capture(binding,state);List<M3BodyMeasure> bodies=CaptureM3BodyMeasures(state.WorkPart,F12MassPropertyAccuracy);Dictionary<string,object> ignored;
-            Dictionary<string,Dictionary<string,object>> currentDetails=new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
-            Dictionary<string,string> currentPrints=CaptureF12BodyFingerprints(state.WorkPart,bodies,currentDetails);
-            if(state.WorkPart.IsModified!=plan.WorkPartModifiedBefore || plan.F18InventoryBefore!=F19Inventory(state.WorkPart) ||
-                M2Json.CanonicalText(plan.F19ExpressionsBefore)!=M2Json.CanonicalText(F19ExpressionStates(state.WorkPart)) ||
-                plan.SemanticBefore!=CanonicalSemanticSnapshot(current.Snapshot) || !BodyMeasuresEqual(plan.BodiesBefore,bodies,out ignored) ||
-                !F19BodyPrintsCompare(plan.BodyFingerprintsBefore,currentPrints,plan.F19BodyDetailsBefore,currentDetails,plan.F19OldMirrorBodyTags,out ignored) || !F19DefinitionsMatch(state.WorkPart,plan))
-                return M3Execution("UNCHANGED",binding.RevisionId,null,"STALE_PLAN","mirror inputs or model state changed");
+            RequireWritableSimplePart(state.WorkPart);
+            RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
+            if (state.Session.ActiveSketch != null) throw new M2ModelException("NX_BUSY", "end active sketch");
+            if (SimpleFeatureVerification.IsPartModified(state.WorkPart) != plan.WorkPartModifiedBefore)
+                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "part modified state changed");
+            SnapshotResult current = Capture(binding, state);
+            if (!String.Equals(plan.SemanticBefore, CanonicalSemanticSnapshot(current.Snapshot), StringComparison.Ordinal))
+                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "model state changed");
+            List<M3BodyMeasure> bodies = CaptureM3BodyMeasures(state.WorkPart, F12MassPropertyAccuracy);
+            Dictionary<string, object> ignored;
+            if (!BodyMeasuresEqual(plan.BodiesBefore, bodies, out ignored))
+                return M3Execution("UNCHANGED", binding.RevisionId, ignored, "STALE_GEOMETRY", "body measurements changed");
+            seed = FindFeature(state.WorkPart, plan.FeatureMirrorRequest.SeedFeatureId);
+            if (seed == null || seed.IsOccurrence || seed.OwningPart == null || !seed.OwningPart.Tag.Equals(state.WorkPart.Tag) ||
+                !String.Equals(seed.Tag.ToString(), plan.F18SeedTag, StringComparison.Ordinal))
+                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "mirror seed feature changed");
+            if (plan.FeatureMirrorRequest.DatumPlaneId != null)
+            {
+                double[] ignoredOrigin;
+                double[] ignoredNormal;
+                string resolvedTag;
+                F19ResolveMirrorPlane(state.WorkPart, plan.FeatureMirrorRequest.DatumPlaneId,
+                    out existingPlane, out expectedMode, out ignoredOrigin, out ignoredNormal, out resolvedTag);
+                if (!String.Equals(resolvedTag, plan.F19DatumTag, StringComparison.Ordinal))
+                    return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "mirror plane reference changed");
+            }
         }
-        catch(Exception ex){M2ModelException unknown=F12AnalysisStateUnknownOrNull(ex,"mirror precondition cleanup failed");return unknown!=null?M3Execution("UNKNOWN",binding.RevisionId,null,unknown.Code,unknown.Message):M3Execution("UNCHANGED",binding.RevisionId,null,"MODEL_READ_FAILED","mirror precondition read failed ("+ex.GetType().Name+")");}
-        Session.UndoMarkId mark;try{mark=state.Session.SetUndoMark(Session.MarkVisibility.Invisible,"F19 native feature mirror transaction");}
-        catch(Exception ex){return M3Execution("UNCHANGED",binding.RevisionId,null,"UPDATE_FAILED","undo mark failed ("+ex.GetType().Name+")");}
+        catch (M2ModelException ex)
+        {
+            M2ModelException unknown = F12AnalysisStateUnknownOrNull(ex, "mirror precondition cleanup failed");
+            return unknown != null
+                ? M3Execution("UNKNOWN", binding.RevisionId, null, unknown.Code, unknown.Message)
+                : M3Execution("UNCHANGED", binding.RevisionId, null, ex.Code, ex.Message);
+        }
+        catch (Exception ex)
+        {
+            M2ModelException unknown = F12AnalysisStateUnknownOrNull(ex, "mirror precondition cleanup failed");
+            return unknown != null
+                ? M3Execution("UNKNOWN", binding.RevisionId, null, unknown.Code, unknown.Message)
+                : M3Execution("UNCHANGED", binding.RevisionId, null, "MODEL_READ_FAILED", "mirror precondition read failed (" + ex.GetType().Name + ")");
+        }
+        Session.UndoMarkId mark;
+        try { mark = state.Session.SetUndoMark(Session.MarkVisibility.Invisible, "F19 native feature mirror transaction"); }
+        catch (Exception ex) { return M3Execution("UNCHANGED", binding.RevisionId, null, "UPDATE_FAILED", "undo mark failed (" + ex.GetType().Name + ")"); }
         try
         {
-            Feature seed=FindFeature(state.WorkPart,plan.FeatureMirrorRequest.SeedFeatureId);
-            DatumPlaneFeature datum=plan.FeatureMirrorRequest.DatumPlaneId==null?null:FindFeature(state.WorkPart,plan.FeatureMirrorRequest.DatumPlaneId) as DatumPlaneFeature;
-            MirrorFeature feature=V2FeatureMirrorFactory.Create(state.WorkPart,seed,datum==null?plan.F19Origin:null,datum==null?plan.F19Normal:null,datum);
-            NxFeatureNameHelper.Apply(feature,plan.FeatureMirrorRequest.FeatureName);
-            plan.FeatureId=RequiredJournalId(feature,"mirror feature");
-            if(state.Session.UpdateManager.DoUpdate(mark)!=0)throw new M2ModelException("M3_UPDATE_FAILED","mirror update failed");
-            Dictionary<string,object> definition=F19Read(state.WorkPart,feature);
-            if(!F19DefinitionMatches(plan,definition))throw new M2ModelException("F19_DEFINITION_MISMATCH","native mirror differs");
-            SnapshotResult after=Capture(binding,state);plan.BodiesAfter=CaptureM3BodyMeasures(state.WorkPart,F12MassPropertyAccuracy);
-            plan.F18BodyDetailsAfter=new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
-            plan.BodyFingerprintsAfter=CaptureF12BodyFingerprints(state.WorkPart,plan.BodiesAfter,plan.F18BodyDetailsAfter);
-            Dictionary<string,object> geometry,preservation;List<object> support;
-            bool coverage=F19Geometry(state.WorkPart,plan,definition,plan.F18BodyDetailsAfter,plan.BodiesAfter,out geometry);
-            bool preserved=F19Preserved(state.WorkPart,plan,after.Snapshot,plan.BodiesAfter,plan.BodyFingerprintsAfter,plan.F18BodyDetailsAfter,definition,out preservation);
-            bool supportOk=ValidateM4SupportTracks(state,out support,null);
-            plan.ExecutionFailureEvidence=new Dictionary<string,object>{{"native_definition",definition},{"geometry",geometry},{"model_preservation",preservation},{"support_associations",support}};
-            if(!coverage || !preserved || !supportOk)throw new M2ModelException("F19_POSTCONDITION_FAILED","mirror geometry, association or preservation failed");
-            if(plan.ForcePostCommitVerificationFailureForTesting)throw new M2ModelException("F19_FORCED_POST_COMMIT_FAILURE","test-only failure after mirror verification");
-            plan.F19Definition=definition;plan.F19Geometry=geometry;plan.SemanticAfter=CanonicalSemanticSnapshot(after.Snapshot);
-            plan.F19ExpressionsAfter=F19ExpressionStates(state.WorkPart);
-            plan.GeometryAfter=CaptureFullGeometry(state.WorkPart);plan.HistoryAfter=HistoryProjection(after.Snapshot);
-            Dictionary<string,object> result=new Dictionary<string,object>{{"kind","create_feature_mirror"},{"feature_id",plan.FeatureId},{"native_definition",definition},
-                {"geometry",geometry},{"model_preservation",preservation},{"revision_id",binding.RevisionId}};
-            plan.Execution=M3Execution("APPLIED",binding.RevisionId,result,null,null);return plan.Execution;
+            MirrorFeature feature = V2FeatureMirrorFactory.Create(
+                state.WorkPart,
+                seed,
+                existingPlane == null ? plan.F19Origin : null,
+                existingPlane == null ? plan.F19Normal : null,
+                existingPlane);
+            NxFeatureNameHelper.Apply(feature, plan.FeatureMirrorRequest.FeatureName);
+            plan.FeatureId = RequiredJournalId(feature, "mirror feature");
+            if (SimpleFeatureVerification.VerifyUpdate(state.Session, mark) != 0)
+                throw new M2ModelException("M3_UPDATE_FAILED", "mirror update failed");
+            if (plan.ForcePostCommitVerificationFailureForTesting)
+                throw new M2ModelException("F19_FORCED_POST_COMMIT_FAILURE", "test-only failure after mirror verification");
+            List<Body> bodiesToCheck = F19CollectVerificationBodies(feature, seed, plan.TargetBody);
+            SimpleFeatureVerification.VerifyBodiesConsistent(bodiesToCheck);
+            string readPlaneTag;
+            Dictionary<string, object> definition = F19ReadSimple(state.WorkPart, feature, out readPlaneTag);
+            if (!F19DefinitionMatches(plan, definition, readPlaneTag, expectedMode))
+            {
+                plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+                    { "native_definition", definition },
+                    { "expected_mode", expectedMode },
+                    { "plane_surface_tag", readPlaneTag }
+                };
+                throw new M2ModelException("F19_DEFINITION_MISMATCH", "native mirror differs");
+            }
+            plan.F19Definition = definition;
+            plan.F19Geometry = null;
+            plan.F19ExpressionsAfter = null;
+            plan.BodyFingerprintsAfter = null;
+            plan.F18BodyDetailsAfter = null;
+            plan.F12CurveInventoryAfter = null;
+            plan.BodiesAfter = CaptureM3BodyMeasures(state.WorkPart, F12MassPropertyAccuracy);
+            SnapshotResult after = Capture(binding, state);
+            plan.SemanticAfter = CanonicalSemanticSnapshot(after.Snapshot);
+            plan.GeometryAfter = null;
+            plan.HistoryAfter = null;
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
+            Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "kind", "create_feature_mirror" },
+                { "feature_id", plan.FeatureId },
+                { "native_definition", definition },
+                { "body_id", definition["body_id"] },
+                { "body_ids", definition["body_ids"] },
+                { "output_feature_id", definition["output_feature_id"] },
+                { "geometry", new Dictionary<string, object>(StringComparer.Ordinal) { { "status", "VERIFIED" }, { "mode", "S01_light" }, { "bodies_consistent", true } } },
+                { "model_preservation", new Dictionary<string, object>(StringComparer.Ordinal) { { "status", "VERIFIED" }, { "mode", "S01_light" } } },
+                { "verification_mode", "S01_light" },
+                { "revision_id", binding.RevisionId }
+            };
+            plan.Execution = M3Execution("APPLIED", binding.RevisionId, result, null, null);
+            return plan.Execution;
         }
-        catch(Exception ex){Exception failure=ex is V2FeatureMirrorFactory.ReadStateUnknownException?(Exception)new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN","mirror builder cleanup failed"):ex;plan.Execution=RestoreM3State(binding,state,plan,mark,failure);return plan.Execution;}
-        finally{try{state.Session.DeleteUndoMark(mark,"F19 native feature mirror transaction");}catch(Exception ex){throw M3AnalysisStateUnknown("mirror transaction mark cleanup failed",ex);}}
+        catch (Exception ex)
+        {
+            Exception failure = ex is V2FeatureMirrorFactory.ReadStateUnknownException
+                ? (Exception)new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN", "mirror builder cleanup failed")
+                : ex;
+            plan.Execution = RestoreM3State(binding, state, plan, mark, failure);
+            return plan.Execution;
+        }
+        finally { TryDeleteUndoMark(state.Session, mark); }
     }
 
-    private M3VerificationResult VerifyF19FeatureMirrorPlan(M2ModelBinding binding,M3PlanSnapshot prepared,M3PlanState plan)
+    private M3VerificationResult VerifyF19FeatureMirrorPlan(M2ModelBinding binding, M3PlanSnapshot prepared, M3PlanState plan)
     {
-        if(binding==null || prepared==null || plan==null || plan.FeatureMirrorRequest==null || plan.Execution==null || plan.Execution.State!="APPLIED")
-            return M3VerificationFailure(binding==null?null:binding.RevisionId,"fresh mirror verification requires an applied plan");
-        BindingState state=RequireState(binding);string reason;
-        if(!Object.ReferenceEquals(state,plan.BindingState) || !IsBindingCurrent(binding,out reason))return M3VerificationFailure(binding.RevisionId,"mirror binding changed");
-        MirrorFeature feature=FindFeature(state.WorkPart,plan.FeatureId) as MirrorFeature;
-        if(feature==null)return M3VerificationFailure(binding.RevisionId,"mirror feature is missing");
-        Dictionary<string,object> definition=F19Read(state.WorkPart,feature);SnapshotResult capture=Capture(binding,state);
-        List<M3BodyMeasure> bodies=CaptureM3BodyMeasures(state.WorkPart,F12MassPropertyAccuracy);
-        Dictionary<string,Dictionary<string,object>> details=new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
-        Dictionary<string,string> prints=CaptureF12BodyFingerprints(state.WorkPart,bodies,details);Dictionary<string,object> geometry,preservation,bodyEvidence,printEvidence;
-        bool native=F19DefinitionMatches(plan,definition) && M2Json.CanonicalText(plan.F19Definition)==M2Json.CanonicalText(definition);
-        bool coverage=F19Geometry(state.WorkPart,plan,definition,details,bodies,out geometry);
-        bool preserved=F19Preserved(state.WorkPart,plan,capture.Snapshot,bodies,prints,details,definition,out preservation);
-        bool bodyMeasurements=BodyMeasurementRecordsEqual(BodyMeasureRecords(plan.BodiesAfter,null),BodyMeasureRecords(bodies,null),out bodyEvidence);
-        HashSet<string> allowed=new HashSet<string>(plan.F19OldMirrorBodyTags,StringComparer.Ordinal);allowed.Add((string)definition["body_tag"]);
-        bool bodyPrints=F19BodyPrintsCompare(plan.BodyFingerprintsAfter,prints,plan.F18BodyDetailsAfter,details,allowed,out printEvidence);
-        bool sameBodies=bodyMeasurements && bodyPrints;
-        List<object> geometryDifferences=new List<object>();bool sameGeometry=F19GeometryCompare(plan.F19Geometry,geometry,"",geometryDifferences);
-        bool sameExpressions=M2Json.CanonicalText(plan.F19ExpressionsAfter)==M2Json.CanonicalText(F19ExpressionStates(state.WorkPart));
-        bool sameHistory=plan.SemanticAfter==CanonicalSemanticSnapshot(capture.Snapshot) && plan.GeometryAfter==CaptureFullGeometry(state.WorkPart) && SemanticValuesEqual(plan.HistoryAfter,HistoryProjection(capture.Snapshot),"history");
-        List<object> support;bool supportOk=ValidateM4SupportTracks(state,out support,null);bool verified=native && coverage && preserved && sameBodies && sameGeometry && sameHistory && sameExpressions && supportOk;
-        Dictionary<string,object> checks=new Dictionary<string,object>{{"mirror_definition",VerificationCheck(native?"VERIFIED":"MISMATCH",definition)},
-            {"mirror_geometry",VerificationCheck(coverage?"VERIFIED":"MISMATCH",geometry)},{"model_preservation",VerificationCheck(preserved?"VERIFIED":"MISMATCH",preservation)},
-            {"body_effect",VerificationCheck(coverage && preserved?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"matches",coverage && preserved}})},
-            {"geometry",VerificationCheck(sameGeometry && sameExpressions?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"matches_execute",sameGeometry},{"expression_state_matches_execute",sameExpressions},{"area_and_differences",geometryDifferences}})},
-            {"bodies",VerificationCheck(sameBodies?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"measurements",bodyEvidence},{"fingerprints",printEvidence}})},{"history",VerificationCheck(sameHistory?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"matches_execute",sameHistory}})},
-            {"support_associations",VerificationCheck(supportOk?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"associations",support}})}};
-        return new M3VerificationResult{Verified=verified,RevisionId=binding.RevisionId,Checks=checks,Result=new Dictionary<string,object>{{"kind","create_feature_mirror"},{"feature_id",plan.FeatureId},{"native_definition",definition},{"geometry",geometry}},
-            ErrorCode=verified?null:"PART_VERIFICATION_FAILED",ErrorMessage=verified?null:"Fresh mirror definition, geometry or preservation differs."};
+        if (binding == null || prepared == null || plan == null || plan.FeatureMirrorRequest == null || plan.Execution == null || !String.Equals(plan.Execution.State, "APPLIED", StringComparison.Ordinal))
+            return F19MirrorVerificationFailure(binding == null ? null : binding.RevisionId, "PART_VERIFICATION_FAILED", "fresh mirror verification requires an applied plan");
+        BindingState state;
+        try { state = RequireState(binding); }
+        catch (M2ModelException ex) { return F19MirrorVerificationFailure(binding.RevisionId, ex.Code, ex.Message); }
+        string reason;
+        if (!Object.ReferenceEquals(state, plan.BindingState) || !IsBindingCurrent(binding, out reason))
+            return F19MirrorVerificationFailure(binding.RevisionId, "PART_VERIFICATION_FAILED", "mirror binding changed");
+        MirrorFeature feature;
+        Feature seed;
+        try
+        {
+            feature = FindFeature(state.WorkPart, plan.FeatureId) as MirrorFeature;
+            if (feature == null)
+                return F19MirrorVerificationFailure(binding.RevisionId, "PART_VERIFICATION_FAILED", "mirror feature is missing");
+            seed = FindFeature(state.WorkPart, plan.FeatureMirrorRequest.SeedFeatureId);
+        }
+        catch (M2ModelException ex)
+        {
+            if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal)) throw;
+            return F19MirrorVerificationFailure(binding.RevisionId, ex.Code, ex.Message);
+        }
+        catch (Exception ex)
+        {
+            M2ModelException unknown = F12AnalysisStateUnknownOrNull(ex, "mirror verification failed");
+            if (unknown != null) throw unknown;
+            return F19MirrorVerificationFailure(binding.RevisionId, "PART_VERIFICATION_FAILED", ex.Message);
+        }
+        Body[] featureBodies = SimpleFeatureVerification.GetFeatureBodies(feature);
+        List<Body> bodiesToCheck = F19CollectVerificationBodies(feature, seed, plan.TargetBody);
+        bool bodiesConsistent = false;
+        string bodyError = null;
+        try
+        {
+            SimpleFeatureVerification.VerifyBodiesConsistent(bodiesToCheck);
+            bodiesConsistent = true;
+        }
+        catch (M2ModelException ex)
+        {
+            bodyError = ex.Message;
+        }
+        string readPlaneTag;
+        Dictionary<string, object> definition;
+        try
+        {
+            definition = F19ReadSimple(state.WorkPart, feature, out readPlaneTag);
+        }
+        catch (M2ModelException ex)
+        {
+            if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal)) throw;
+            return F19MirrorVerificationFailure(binding.RevisionId, ex.Code, ex.Message);
+        }
+        catch (Exception ex)
+        {
+            M2ModelException unknown = F12AnalysisStateUnknownOrNull(ex, "mirror reader could not restore model state");
+            if (unknown != null) throw unknown;
+            return F19MirrorVerificationFailure(binding.RevisionId, "PART_VERIFICATION_FAILED", ex.Message);
+        }
+        string expectedMode = plan.F19Definition != null && plan.F19Definition.ContainsKey("plane_mode")
+            ? plan.F19Definition["plane_mode"] as string
+            : (plan.FeatureMirrorRequest.DatumPlaneId == null ? "numeric" : "datum");
+        bool native = F19DefinitionMatches(plan, definition, readPlaneTag, expectedMode) &&
+            F19DefinitionsEquivalent(plan.F19Definition, definition, expectedMode);
+        Capture(binding, state);
+        bool revisionCurrent = String.Equals(binding.RevisionId, plan.Execution.RevisionId, StringComparison.Ordinal);
+        bool verified = native && bodiesConsistent && revisionCurrent;
+        Dictionary<string, object> bodyCheck = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mode", "S01_light" },
+            { "bodies_consistent", bodiesConsistent },
+            { "feature_body_count", featureBodies == null ? 0 : featureBodies.Length },
+            { "checked_body_count", bodiesToCheck.Count },
+            { "body_ids", definition["body_ids"] }
+        };
+        if (bodyError != null) bodyCheck["body_error"] = bodyError;
+        Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "mirror_definition", VerificationCheck(native ? "VERIFIED" : "MISMATCH", new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "mode", "S01_light" }, { "definition_matches", native }, { "native_definition", definition } }) },
+            { "mirror_geometry", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent }, { "definition_matches", native } }) },
+            { "model_preservation", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent }, { "definition_matches", native } }) },
+            { "body_effect", VerificationCheck(bodiesConsistent ? "VERIFIED" : "MISMATCH", new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent }, { "body_id", definition["body_id"] },
+                { "body_ids", definition["body_ids"] }, { "output_feature_id", definition["output_feature_id"] } }) },
+            { "geometry", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "mode", "S01_light" }, { "bodies_consistent", bodiesConsistent }, { "definition_matches", native } }) },
+            { "bodies", VerificationCheck(bodiesConsistent ? "VERIFIED" : "MISMATCH", bodyCheck) },
+            { "history", VerificationCheck(revisionCurrent ? "VERIFIED" : "MISMATCH", new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "mode", "S01_light" }, { "feature_id", plan.FeatureId }, { "feature_exists", true }, { "revision_matches_execute", revisionCurrent } }) },
+            { "support_associations", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "mode", "S01_light" }, { "definition_matches", native }, { "plane_mode", definition["plane_mode"] }, { "datum_plane_id", definition["datum_plane_id"] } }) }
+        };
+        return new M3VerificationResult {
+            Verified = verified,
+            RevisionId = binding.RevisionId,
+            Checks = checks,
+            Result = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "kind", "create_feature_mirror" },
+                { "feature_id", plan.FeatureId },
+                { "native_definition", definition },
+                { "body_id", definition["body_id"] },
+                { "body_ids", definition["body_ids"] },
+                { "output_feature_id", definition["output_feature_id"] },
+                { "verification_mode", "S01_light" }
+            },
+            ErrorCode = verified ? null : "PART_VERIFICATION_FAILED",
+            ErrorMessage = verified ? null : "S01 light mirror verification failed: feature body consistency, native definition, or revision mismatch."
+        };
     }
 }

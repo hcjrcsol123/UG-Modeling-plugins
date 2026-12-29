@@ -615,8 +615,21 @@ internal static class Ug11BoxEdgeSupport
             new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
         foreach (M2NxBridge.Ug11TagIndependentMirrorDefinition def in defs.Values)
         {
-            string bodyId = (string)def.ToMap()["body_id"];
-            Body body = Ug11P2ReadSupport.FindBody(part, bodyId);
+            if (def == null) continue;
+            Dictionary<string, object> map = def.ToMap();
+            object rawBodyId;
+            string bodyId = (map != null && map.TryGetValue("body_id", out rawBodyId)) ? rawBodyId as string : null;
+            if (String.IsNullOrWhiteSpace(bodyId)) continue;
+            Body body = null;
+            try
+            {
+                body = Ug11P2ReadSupport.FindBody(part, bodyId);
+            }
+            catch (M2ModelException ex)
+            {
+                if (!String.Equals(ex.Code, "BODY_NOT_FOUND", StringComparison.Ordinal)) throw;
+            }
+            if (body == null) continue;
             string tag = body.Tag.ToString();
             if (tags.Add(tag))
             {

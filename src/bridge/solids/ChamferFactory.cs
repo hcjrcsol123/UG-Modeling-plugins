@@ -14,9 +14,19 @@ public static class V2ChamferFactory
 {
     public static Feature Create(Part part, Edge[] edges, M3ChamferRequest request, bool reverse)
     {
-        if (part == null || request == null || edges == null || edges.Length != 1 || edges[0] == null ||
-            edges[0].OwningPart == null || !edges[0].OwningPart.Tag.Equals(part.Tag))
-            throw new ArgumentException("One edge owned by the part is required.");
+        if (part == null || request == null || edges == null || edges.Length < 1 || edges.Length > 32)
+            throw new ArgumentException("Between 1 and 32 edges owned by the part are required.");
+        if (request.Mode != "equal_distance" && request.Mode != "two_distances" && request.Mode != "distance_angle")
+            throw new ArgumentException("Unsupported chamfer mode.");
+        HashSet<string> seenTags = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < edges.Length; i++)
+        {
+            Edge edge = edges[i];
+            if (edge == null || edge.Tag == Tag.Null || edge.OwningPart == null || !edge.OwningPart.Tag.Equals(part.Tag))
+                throw new ArgumentException("All chamfer edges must be valid and owned by the part.");
+            if (!seenTags.Add(edge.Tag.ToString()))
+                throw new ArgumentException("Chamfer edges must be distinct.");
+        }
         ChamferBuilder builder = null;
         try {
             builder = part.Features.CreateChamferBuilder(null);
@@ -81,18 +91,40 @@ public static class V2ChamferFactory
             SelectionIntentRule[] rules; b.SmartCollector.GetRules(out rules);
             if (rules == null || rules.Length != 1 || !(rules[0] is EdgeDumbRule)) throw new InvalidOperationException("Expected one edge dumb rule.");
             Edge[] ruleEdges; ((EdgeDumbRule)rules[0]).GetData(out ruleEdges);
+            if (ruleEdges == null || ruleEdges.Length < 1) throw new InvalidOperationException("Expected at least one chamfer rule edge.");
+            string[] ruleEdgeTags = new string[ruleEdges.Length];
+            HashSet<string> ruleTags = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < ruleEdges.Length; i++)
+            {
+                if (ruleEdges[i] == null || ruleEdges[i].Tag == Tag.Null) throw new InvalidOperationException("Chamfer rule contains an invalid edge.");
+                string ruleTag = ruleEdges[i].Tag.ToString();
+                if (!ruleTags.Add(ruleTag)) throw new InvalidOperationException("Chamfer rule contains duplicate edges.");
+                ruleEdgeTags[i] = ruleTag;
+            }
             TaggedObject[] objects = b.SmartCollector.GetObjects();
-            if (objects == null || objects.Length != 1 || ruleEdges == null || ruleEdges.Length != 1 || !(objects[0] is Edge) || ruleEdges[0] == null || !objects[0].Tag.Equals(ruleEdges[0].Tag))
-                throw new InvalidOperationException("Chamfer collector and rule edge differ.");
-            Edge edge=(Edge)objects[0];
-            if (String.IsNullOrWhiteSpace(edge.JournalIdentifier)) throw new InvalidOperationException("Chamfer edge ID unavailable.");
+            if (objects == null || objects.Length < 1) throw new InvalidOperationException("Chamfer collector is empty.");
+            string[] edgeIds = new string[objects.Length];
+            string[] edgeTags = new string[objects.Length];
+            HashSet<string> collectorTags = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < objects.Length; i++)
+            {
+                Edge edge = objects[i] as Edge;
+                if (edge == null || edge.Tag == Tag.Null) throw new InvalidOperationException("Chamfer collector contains a non-edge or invalid object.");
+                string edgeTag = edge.Tag.ToString();
+                if (!collectorTags.Add(edgeTag)) throw new InvalidOperationException("Chamfer collector contains duplicate edges.");
+                // Committed input edges may be suppressed; never query geometry and tolerate empty journal IDs.
+                edgeTags[i] = edgeTag;
+                edgeIds[i] = edge.JournalIdentifier ?? "";
+            }
+            if (!collectorTags.SetEquals(ruleTags))
+                throw new InvalidOperationException("Chamfer collector and rule edges differ.");
             return new Dictionary<string,object> {
                 {"feature_id",chamfer.JournalIdentifier},{"feature_tag",chamfer.Tag.ToString()},
                 {"option",b.Option.ToString()},{"method",b.Method.ToString()},{"reverse_offsets",b.ReverseOffsets},
                 {"all_instances",b.AllInstances},{"save_feature",b.SaveFeature},{"tolerance",b.Tolerance},{"first_offset",Expr(b.FirstOffsetExp)},
                 {"second_offset",Expr(b.SecondOffsetExp)},{"angle",Expr(b.AngleExp)},
-                {"edge_ids",new string[]{edge.JournalIdentifier}},{"edge_tags",new string[]{edge.Tag.ToString()}},
-                {"rule_types",new string[]{rules[0].Type.ToString()}},{"rule_edge_tags",new string[]{ruleEdges[0].Tag.ToString()}},
+                {"edge_ids",edgeIds},{"edge_tags",edgeTags},
+                {"rule_types",new string[]{rules[0].Type.ToString()}},{"rule_edge_tags",ruleEdgeTags},
                 {"rule_edges_match_collector",true},{"feature_expressions",FeatureExpressions(chamfer)}
             };
         } finally {if (b != null) Destroy(b);}
@@ -101,11 +133,11 @@ public static class V2ChamferFactory
     private static List<Dictionary<string, object>> FeatureExpressions(Feature feature)
     {
         Expression[] values = feature.GetExpressions();
-        if (values == null) throw new InvalidOperationException("NX returned no expression list for the edge blend.");
+        if (values == null) throw new InvalidOperationException("NX returned no expression list for the chamfer.");
         List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
         foreach (Expression expression in values)
         {
-            if (expression == null) throw new InvalidOperationException("NX returned an invalid edge blend expression.");
+            if (expression == null) throw new InvalidOperationException("NX returned an invalid chamfer expression.");
             Feature owner = expression.GetOwningFeature();
             Feature[] users = expression.GetUsingFeatures();
             if (users == null) throw new InvalidOperationException("NX returned no expression user list.");

@@ -3219,7 +3219,7 @@ namespace NxSketchMcp.M2
                     Dictionary<string, object> diagnostics = ExceptionDiagnostics(ex);
                     Dictionary<string, object> unknown = new Dictionary<string, object>(StringComparer.Ordinal);
                     unknown.Add("preparation_state", "UNKNOWN");
-                    unknown.Add("kind", extrudeRequest != null ? "create_extrude" : revolveRequest != null ? "create_revolve" : booleanRequest != null ? "create_boolean" : chamferRequest != null ? "create_chamfer" : edgeBlendRequest != null ? "create_edge_blend" : holeRequest != null ? "create_hole" : threadRequest != null ? "create_thread" : grooveRequest != null ? "create_helical_groove" : sweepRequest != null ? "create_sweep" : spatialCurveRequest != null ? "create_spatial_curve" : operation.Kind);
+                    unknown.Add("kind", extrudeRequest != null ? "create_extrude" : revolveRequest != null ? "create_revolve" : booleanRequest != null ? "create_boolean" : chamferRequest != null ? "create_chamfer" : edgeBlendRequest != null ? "create_edge_blend" : featurePatternRequest != null ? "create_feature_pattern" : featureMirrorRequest != null ? "create_feature_mirror" : holeRequest != null ? "create_hole" : threadRequest != null ? "create_thread" : grooveRequest != null ? "create_helical_groove" : sweepRequest != null ? "create_sweep" : spatialCurveRequest != null ? "create_spatial_curve" : operation.Kind);
                     unknown.Add("part_path", binding.PartPath);
                     unknown.Add("revision_id", binding.RevisionId);
                     unknown.Add("error", ErrorObject(ex.Code, ex.Message, diagnostics));
@@ -4680,28 +4680,46 @@ namespace NxSketchMcp.M2
             string revisionId, string owner, int epoch, out Dictionary<string, object> normalized)
         {
             string mode = RequiredString(args, "mode");
-            List<string> fields = new List<string>(new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "target_body_id", "edge_ids", "mode", "reference_axis", "distance_mm" });
+            List<string> fields = new List<string>(new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "target_body_id", "edge_ids", "mode", "distance_mm" });
+            bool hasReferenceAxis = args.ContainsKey("reference_axis");
+            if (hasReferenceAxis) fields.Add("reference_axis");
             if (mode == "two_distances") fields.Add("second_distance_mm");
             else if (mode == "distance_angle") fields.Add("angle_deg");
             else if (mode != "equal_distance") throw new BridgeException("INVALID_REQUEST", "unsupported chamfer mode");
             RequireExactKeysWithOptionalFeatureName(args, fields.ToArray(), "operation.prepare_chamfer params");
             string target = NormalizeRequiredString(RequiredString(args, "target_body_id"), "target_body_id", 4096);
-            string axis = RequiredString(args, "reference_axis");
-            if (axis != "x" && axis != "y" && axis != "z") throw new BridgeException("INVALID_REQUEST", "reference_axis must be x, y or z");
-            object raw; args.TryGetValue("edge_ids", out raw);
+            string axis = null;
+            if (hasReferenceAxis && args["reference_axis"] != null)
+            {
+                axis = RequiredString(args, "reference_axis");
+                if (axis != "x" && axis != "y" && axis != "z") throw new BridgeException("INVALID_REQUEST", "reference_axis must be x, y or z");
+            }
+            object raw;
+            if (!args.TryGetValue("edge_ids", out raw)) throw new BridgeException("INVALID_REQUEST", "edge_ids is required");
             System.Collections.IList values = raw as System.Collections.IList;
-            if (values == null || values.Count != 1 || !(values[0] is string)) throw new BridgeException("INVALID_REQUEST", "exactly one edge ID is required");
-            string edge = NormalizeRequiredString((string)values[0], "edge_ids", 4096);
+            if (values == null || values.Count < 1 || values.Count > 32)
+                throw new BridgeException("INVALID_REQUEST", "edge_ids must contain 1 to 32 IDs");
+            List<string> edges = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (object value in values)
+            {
+                string id = value as string;
+                if (id == null) throw new BridgeException("INVALID_REQUEST", "edge ID must be a string");
+                id = NormalizeRequiredString(id, "edge_ids", 4096);
+                if (!seen.Add(id)) throw new BridgeException("INVALID_REQUEST", "edge IDs must be unique");
+                edges.Add(id);
+            }
             double distance = RequiredPositiveNumber(args, "distance_mm");
             double second = mode == "two_distances" ? RequiredPositiveNumber(args, "second_distance_mm") : 0;
             double angle = mode == "distance_angle" ? RequiredPositiveNumber(args, "angle_deg") : 0;
             if (mode == "distance_angle" && angle >= 90) throw new BridgeException("INVALID_REQUEST", "angle_deg must be less than 90");
             string featureName = OptionalFeatureName(args);
             M3ChamferRequest request = new M3ChamferRequest { RevisionId = revisionId, TargetBodyId = target,
-                EdgeIds = new string[] { edge }, Mode = mode, ReferenceAxis = axis, DistanceMm = distance, SecondDistanceMm = second, AngleDeg = angle, FeatureName = featureName };
+                EdgeIds = edges.ToArray(), Mode = mode, ReferenceAxis = axis, DistanceMm = distance, SecondDistanceMm = second, AngleDeg = angle, FeatureName = featureName };
             normalized = new Dictionary<string, object>(StringComparer.Ordinal) { { "ownership_id", owner }, { "binding_epoch", epoch },
                 { "revision_id", revisionId }, { "target_body_id", target }, { "edge_ids", request.EdgeIds },
-                { "mode", mode }, { "reference_axis", axis }, { "distance_mm", NormalizeNumberField(args["distance_mm"], "distance_mm") } };
+                { "mode", mode }, { "distance_mm", NormalizeNumberField(args["distance_mm"], "distance_mm") } };
+            if (axis != null) normalized.Add("reference_axis", axis);
             if (mode == "two_distances") normalized.Add("second_distance_mm", NormalizeNumberField(args["second_distance_mm"], "second_distance_mm"));
             if (mode == "distance_angle") normalized.Add("angle_deg", NormalizeNumberField(args["angle_deg"], "angle_deg"));
             if (featureName != null) normalized.Add("feature_name", featureName);

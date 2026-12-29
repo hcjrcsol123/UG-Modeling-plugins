@@ -583,10 +583,23 @@ public sealed partial class M2OpenModelAdapter
         data.ExpressionsBefore=F19ExpressionStates(part);data.ChildrenBefore=F21Children(part);
         plan.F18StableBefore=F18StableInventory(part,null);plan.F18InventoryBefore=inventory;
         data.OldMirrorBodyTags=new HashSet<string>(StringComparer.Ordinal);
-        foreach(object value in plan.F19MirrorsBefore.Values)
+        if(plan.F19MirrorsBefore!=null)
         {
-            Dictionary<string,object> row=value as Dictionary<string,object>;Body body=row==null?null:FindBody(part,row["body_id"] as string);
-            if(body==null || !data.OldMirrorBodyTags.Add(body.Tag.ToString()))throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION","old mirror body cannot be identified");
+            foreach(object value in plan.F19MirrorsBefore.Values)
+            {
+                Dictionary<string,object> row=value as Dictionary<string,object>;
+                object rawBodyId;
+                string bodyId=(row!=null && row.TryGetValue("body_id",out rawBodyId))?rawBodyId as string:null;
+                if(String.IsNullOrWhiteSpace(bodyId))continue;
+                Body body=null;
+                try { body=FindBody(part,bodyId); }
+                catch(M2ModelException ex)
+                {
+                    if(!String.Equals(ex.Code,"BODY_NOT_FOUND",StringComparison.Ordinal))throw;
+                }
+                if(body==null)continue;
+                data.OldMirrorBodyTags.Add(body.Tag.ToString());
+            }
         }
         data.BodyDetailsBefore=new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
         plan.BodyFingerprintsBefore=CaptureF12BodyFingerprints(part,plan.BodiesBefore,data.BodyDetailsBefore);

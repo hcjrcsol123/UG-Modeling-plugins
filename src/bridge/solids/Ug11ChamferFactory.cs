@@ -24,18 +24,27 @@ public static class Ug11ChamferFactory
         internal Dictionary<string, object> FirstOffset;
         internal Dictionary<string, object> SecondOffset;
         internal Dictionary<string, object> Angle;
-        internal string EdgeId;
-        internal string EdgeTag;
+        internal string[] EdgeIds;
+        internal string[] EdgeTags;
         internal string RuleType;
-        internal string RuleEdgeTag;
+        internal string[] RuleEdgeTags;
     }
 
     public static Feature Create(Part part, Edge[] edges, M3ChamferRequest request, bool reverse)
     {
         if (part == null || part.PartUnits != BasePart.Units.Millimeters || request == null ||
-            edges == null || edges.Length != 1 || edges[0] == null ||
-            edges[0].IsOccurrence || edges[0].OwningPart == null || !edges[0].OwningPart.Tag.Equals(part.Tag))
-            throw new ArgumentException("One edge owned by the millimeter work part is required.");
+            edges == null || edges.Length < 1 || edges.Length > 32)
+            throw new ArgumentException("1 to 32 edges owned by the millimeter work part are required.");
+        HashSet<string> seenTags = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < edges.Length; i++)
+        {
+            Edge edge = edges[i];
+            if (edge == null || edge.IsOccurrence || edge.OwningPart == null ||
+                !edge.OwningPart.Tag.Equals(part.Tag))
+                throw new ArgumentException("Every edge must be non-occurrence and owned by the millimeter work part.");
+            if (!seenTags.Add(edge.Tag.ToString()))
+                throw new ArgumentException("Chamfer edges must be distinct.");
+        }
         if (request.Mode != "equal_distance" && request.Mode != "two_distances" && request.Mode != "distance_angle")
             throw new ArgumentException("Chamfer mode must be equal_distance, two_distances, or distance_angle.");
 
@@ -156,23 +165,48 @@ public static class Ug11ChamferFactory
 
                 SelectionIntentRule[] rules;
                 b.SmartCollector.GetRules(out rules);
-                if (rules == null || rules.Length != 1 || !(rules[0] is EdgeDumbRule))
+                if (rules == null || rules.Length != 1 || rules[0] == null || !(rules[0] is EdgeDumbRule))
                     throw new InvalidOperationException("Expected one edge dumb rule.");
 
                 Edge[] ruleEdges;
                 ((EdgeDumbRule)rules[0]).GetData(out ruleEdges);
-                TaggedObject[] objects = b.SmartCollector.GetObjects();
-                if (objects == null || objects.Length != 1 || ruleEdges == null || ruleEdges.Length != 1 ||
-                    !(objects[0] is Edge) || ruleEdges[0] == null || !objects[0].Tag.Equals(ruleEdges[0].Tag))
-                    throw new InvalidOperationException("Chamfer collector and rule edge differ.");
+                if (ruleEdges == null || ruleEdges.Length == 0)
+                    throw new InvalidOperationException("Expected at least one edge in chamfer dumb rule.");
+                HashSet<string> ruleTagSet = new HashSet<string>(StringComparer.Ordinal);
+                string[] ruleEdgeTags = new string[ruleEdges.Length];
+                for (int i = 0; i < ruleEdges.Length; i++)
+                {
+                    if (ruleEdges[i] == null)
+                        throw new InvalidOperationException("Chamfer dumb rule contains a null edge.");
+                    string ruleTag = ruleEdges[i].Tag.ToString();
+                    if (!ruleTagSet.Add(ruleTag))
+                        throw new InvalidOperationException("Chamfer dumb rule contains duplicate edges.");
+                    ruleEdgeTags[i] = ruleTag;
+                }
 
-                // CRITICAL NX 11 TRAP #2: Collector edges on a committed chamfer are SUPPRESSED
-                // original edges (UF_OBJ_DELETED / status 2). Read only Tag and JournalIdentifier;
-                // never invoke geometry queries (GetVertices/GetFaces/GetLength) on them.
-                Edge edge = (Edge)objects[0];
-                string edgeId = edge.JournalIdentifier;
-                if (String.IsNullOrWhiteSpace(edgeId))
-                    throw new InvalidOperationException("Chamfer edge ID unavailable.");
+                TaggedObject[] objects = b.SmartCollector.GetObjects();
+                if (objects == null || objects.Length == 0)
+                    throw new InvalidOperationException("Chamfer collector is empty.");
+                HashSet<string> collectorTagSet = new HashSet<string>(StringComparer.Ordinal);
+                string[] edgeIds = new string[objects.Length];
+                string[] edgeTags = new string[objects.Length];
+                for (int i = 0; i < objects.Length; i++)
+                {
+                    Edge edge = objects[i] as Edge;
+                    if (edge == null)
+                        throw new InvalidOperationException("Chamfer collector contains a non-edge object.");
+                    string edgeTag = edge.Tag.ToString();
+                    if (!collectorTagSet.Add(edgeTag))
+                        throw new InvalidOperationException("Chamfer collector contains duplicate edges.");
+                    // CRITICAL NX 11 TRAP #2: Collector edges on a committed chamfer are SUPPRESSED
+                    // original edges (UF_OBJ_DELETED / status 2). Read only Tag and JournalIdentifier;
+                    // never invoke geometry queries (GetVertices/GetFaces/GetLength) on them.
+                    // Suppressed/absorbed edges may lose JournalIdentifier; tolerate empty IDs.
+                    edgeIds[i] = edge.JournalIdentifier ?? String.Empty;
+                    edgeTags[i] = edgeTag;
+                }
+                if (!collectorTagSet.SetEquals(ruleTagSet))
+                    throw new InvalidOperationException("Chamfer collector and rule edges differ.");
 
                 return new ChamferBuilderReadback
                 {
@@ -184,10 +218,10 @@ public static class Ug11ChamferFactory
                     FirstOffset = Expr(b.FirstOffsetExp),
                     SecondOffset = Expr(b.SecondOffsetExp),
                     Angle = Expr(b.AngleExp),
-                    EdgeId = edgeId,
-                    EdgeTag = edge.Tag.ToString(),
+                    EdgeIds = edgeIds,
+                    EdgeTags = edgeTags,
                     RuleType = rules[0].Type.ToString(),
-                    RuleEdgeTag = ruleEdges[0].Tag.ToString()
+                    RuleEdgeTags = ruleEdgeTags
                 };
             }
             finally
@@ -210,10 +244,10 @@ public static class Ug11ChamferFactory
             { "first_offset", rb.FirstOffset },
             { "second_offset", rb.SecondOffset },
             { "angle", rb.Angle },
-            { "edge_ids", new string[] { rb.EdgeId } },
-            { "edge_tags", new string[] { rb.EdgeTag } },
+            { "edge_ids", rb.EdgeIds },
+            { "edge_tags", rb.EdgeTags },
             { "rule_types", new string[] { rb.RuleType } },
-            { "rule_edge_tags", new string[] { rb.RuleEdgeTag } },
+            { "rule_edge_tags", rb.RuleEdgeTags },
             { "rule_edges_match_collector", true },
             { "feature_expressions", featureExpressions }
         };
@@ -275,11 +309,25 @@ public static class Ug11ChamferFactory
     public static Dictionary<string, object> ToTagIndependentDefinition(Dictionary<string, object> raw)
     {
         if (raw == null) throw new ArgumentNullException("raw");
+        string[] ids = raw.ContainsKey("edge_ids") ? raw["edge_ids"] as string[] : null;
+        if (ids == null || ids.Length == 0)
+            throw new InvalidOperationException("Existing chamfer edge identities are missing.");
+        string[] sortedEdgeIds = new string[ids.Length];
+        HashSet<string> seenNonEmpty = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < ids.Length; i++)
+        {
+            string id = ids[i] ?? String.Empty;
+            if (!String.IsNullOrWhiteSpace(id) && !seenNonEmpty.Add(id))
+                throw new InvalidOperationException("Existing chamfer edge identities are ambiguous.");
+            sortedEdgeIds[i] = id;
+        }
+        Array.Sort(sortedEdgeIds, StringComparer.Ordinal);
         Dictionary<string, object> stable = new Dictionary<string, object>(StringComparer.Ordinal);
+        stable.Add("edge_ids", sortedEdgeIds);
         string[] scalarKeys = new string[]
         {
             "feature_id", "option", "method", "reverse_offsets", "all_instances",
-            "save_feature", "tolerance", "edge_ids", "rule_types", "rule_edges_match_collector"
+            "save_feature", "tolerance", "rule_types", "rule_edges_match_collector"
         };
         foreach (string key in scalarKeys)
         {

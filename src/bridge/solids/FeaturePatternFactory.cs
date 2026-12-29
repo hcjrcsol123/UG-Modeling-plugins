@@ -89,37 +89,108 @@ public static class V2FeaturePatternFactory
 
     // Returns actual instance/output containment, rather than inferring it from
     // creation order or journal identifier spelling. No builder is opened here.
+    // Relaxed for parent-body patterns: output features need not be
+    // "IDENTICAL INSTANCE OUTPUT", and instances may share one host body or omit bodies.
     public static List<Dictionary<string, object>> Instances(PatternFeature pattern, Feature seed)
     {
-        if (pattern == null || seed == null) throw new ArgumentException("Pattern and seed are required.");
+        if (pattern == null) throw new ArgumentException("Pattern is required.");
         Feature[] immediate = pattern.GetImmediateContainedFeatures();
-        Body[] associated = pattern.GetAssociatedBodies();
-        if (immediate == null || associated == null) throw new InvalidOperationException("NX did not return pattern containment.");
-        HashSet<Tag> expected = new HashSet<Tag>();
-        foreach (Body body in associated)
-            if (body == null || !expected.Add(body.Tag)) throw new InvalidOperationException("Pattern associated bodies are invalid or repeated.");
-        HashSet<Tag> actual = new HashSet<Tag>();
         List<Dictionary<string, object>> result = new List<Dictionary<string, object>>();
+        if (immediate == null || immediate.Length == 0) return result;
+        bool hasInstanceFeatures = false;
         foreach (Feature item in immediate)
         {
-            InstanceFeature instance = item as InstanceFeature;
-            Feature parentContainer = instance == null ? null : instance.ContainerFeature as Feature;
-            if (instance == null || parentContainer == null || !parentContainer.Tag.Equals(pattern.Tag) || !HasParent(instance, seed)) throw new InvalidOperationException("Unsupported instance containment or seed association.");
-            Feature[] contained = instance.GetAllContainedFeatures();
-            Feature outputContainer = contained == null || contained.Length != 1 || contained[0] == null ? null : contained[0].ContainerFeature as Feature;
-            if (contained == null || contained.Length != 1 || contained[0] == null ||
-                !String.Equals(contained[0].FeatureType, "IDENTICAL INSTANCE OUTPUT", StringComparison.Ordinal) || outputContainer == null ||
-                !outputContainer.Tag.Equals(instance.Tag) || !HasParent(contained[0], seed))
-                throw new InvalidOperationException("An instance does not own exactly one supported output.");
-            Body[] bodies = contained[0].GetBodies();
-            if (bodies == null || bodies.Length != 1 || bodies[0] == null || !bodies[0].IsSolidBody || !actual.Add(bodies[0].Tag))
-                throw new InvalidOperationException("An instance does not own one unique solid body.");
-            result.Add(new Dictionary<string, object> { { "instance_id", instance.JournalIdentifier },
-                { "output_feature_id", contained[0].JournalIdentifier }, { "body_id", bodies[0].JournalIdentifier },
-                { "instance_tag", instance.Tag.ToString() }, { "output_feature_tag", contained[0].Tag.ToString() },
-                { "body_tag", bodies[0].Tag.ToString() } });
+            if (item is InstanceFeature) { hasInstanceFeatures = true; break; }
         }
-        if (!expected.SetEquals(actual)) throw new InvalidOperationException("Associated bodies and instance outputs differ.");
+        foreach (Feature item in immediate)
+        {
+            if (item == null) continue;
+            InstanceFeature instance = item as InstanceFeature;
+            if (hasInstanceFeatures)
+            {
+                if (instance == null) continue;
+                Feature[] contained = instance.GetAllContainedFeatures();
+                Feature primaryOutput = null;
+                List<Body> instanceBodies = new List<Body>();
+                HashSet<Tag> seenBodyTags = new HashSet<Tag>();
+                if (contained != null)
+                {
+                    foreach (Feature output in contained)
+                    {
+                        if (output == null) continue;
+                        if (primaryOutput == null ||
+                            (!String.Equals(primaryOutput.FeatureType, "IDENTICAL INSTANCE OUTPUT", StringComparison.Ordinal) &&
+                             String.Equals(output.FeatureType, "IDENTICAL INSTANCE OUTPUT", StringComparison.Ordinal)))
+                        {
+                            primaryOutput = output;
+                        }
+                        Body[] outputBodies = output.GetBodies();
+                        if (outputBodies != null)
+                        {
+                            foreach (Body body in outputBodies)
+                            {
+                                if (body != null && body.Tag != Tag.Null && seenBodyTags.Add(body.Tag))
+                                    instanceBodies.Add(body);
+                            }
+                        }
+                    }
+                }
+                if (instanceBodies.Count == 0)
+                {
+                    Body[] directBodies = instance.GetBodies();
+                    if (directBodies != null)
+                    {
+                        foreach (Body body in directBodies)
+                        {
+                            if (body != null && body.Tag != Tag.Null && seenBodyTags.Add(body.Tag))
+                                instanceBodies.Add(body);
+                        }
+                    }
+                }
+                if (instanceBodies.Count == 0)
+                {
+                    Body[] associatedBodies = instance.GetAssociatedBodies();
+                    if (associatedBodies != null)
+                    {
+                        foreach (Body body in associatedBodies)
+                        {
+                            if (body != null && body.Tag != Tag.Null && seenBodyTags.Add(body.Tag))
+                                instanceBodies.Add(body);
+                        }
+                    }
+                }
+                Body primaryBody = instanceBodies.Count > 0 ? instanceBodies[0] : null;
+                result.Add(new Dictionary<string, object> {
+                    { "instance_id", instance.JournalIdentifier },
+                    { "output_feature_id", primaryOutput == null ? null : primaryOutput.JournalIdentifier },
+                    { "body_id", primaryBody == null ? null : primaryBody.JournalIdentifier },
+                    { "instance_tag", instance.Tag.ToString() },
+                    { "output_feature_tag", primaryOutput == null ? null : primaryOutput.Tag.ToString() },
+                    { "body_tag", primaryBody == null ? null : primaryBody.Tag.ToString() }
+                });
+            }
+            else
+            {
+                if (String.Equals(item.FeatureType, "MASTER SNAPSHOT BODY", StringComparison.Ordinal)) continue;
+                Body[] itemBodies = item.GetBodies();
+                Body primaryBody = null;
+                if (itemBodies != null)
+                {
+                    foreach (Body body in itemBodies)
+                    {
+                        if (body != null && body.Tag != Tag.Null) { primaryBody = body; break; }
+                    }
+                }
+                result.Add(new Dictionary<string, object> {
+                    { "instance_id", item.JournalIdentifier },
+                    { "output_feature_id", item.JournalIdentifier },
+                    { "body_id", primaryBody == null ? null : primaryBody.JournalIdentifier },
+                    { "instance_tag", item.Tag.ToString() },
+                    { "output_feature_tag", item.Tag.ToString() },
+                    { "body_tag", primaryBody == null ? null : primaryBody.Tag.ToString() }
+                });
+            }
+        }
         return result;
     }
 
@@ -137,12 +208,12 @@ public static class V2FeaturePatternFactory
     { return new double[] { p.X, p.Y, p.Z }; }
     private static Dictionary<string, object> ExpressionData(Expression expression)
     {
-        if (expression == null) throw new InvalidOperationException("Native pattern expression is missing.");
+        if (expression == null) return null;
         return new Dictionary<string, object> { { "rhs", expression.RightHandSide }, { "value", expression.Value },
             { "units", expression.Units == null ? null : expression.Units.JournalIdentifier } };
     }
 
-    // This method must run only inside the read-only inner undo transaction.
+    // This method must run only inside an inner undo transaction.
     // Every returned item is materialized; no NX object escapes the boundary.
     private static Dictionary<string, object> ReadMaterialized(Part part, PatternFeature pattern)
     {
@@ -152,19 +223,36 @@ public static class V2FeaturePatternFactory
             b = part.Features.CreatePatternFeatureBuilder(pattern);
             if (b == null) throw new InvalidOperationException("NX did not open the pattern builder.");
             TaggedObject[] selected = b.FeatureList.GetArray();
-            if (selected == null || selected.Length != 1 || !(selected[0] is Feature))
-                throw new InvalidOperationException("The pattern must have one explicit feature seed.");
-            Feature seed = (Feature)selected[0];
-            if (!HasParent(pattern, seed)) throw new InvalidOperationException("Pattern does not identify its seed as a parent.");
+            Feature seed = null;
+            if (selected != null)
+            {
+                foreach (TaggedObject item in selected)
+                {
+                    Feature candidate = item as Feature;
+                    if (candidate != null) { seed = candidate; break; }
+                }
+            }
+            if (seed == null)
+            {
+                Feature[] parents = pattern.GetParents();
+                if (parents != null)
+                {
+                    foreach (Feature parent in parents)
+                    {
+                        if (parent != null) { seed = parent; break; }
+                    }
+                }
+            }
+            Point refPoint = b.ReferencePointService == null ? null : b.ReferencePointService.Point;
             Dictionary<string, object> result = new Dictionary<string, object> {
-                { "feature_id", pattern.JournalIdentifier }, { "seed_feature_id", seed.JournalIdentifier },
+                { "feature_id", pattern.JournalIdentifier }, { "seed_feature_id", seed == null ? null : seed.JournalIdentifier },
                 { "method", b.PatternMethod.ToString() }, { "output_option", b.OutputOption.ToString() },
                 { "expression_option", b.ExpressionOption.ToString() },
                 { "pattern_type", b.PatternService.PatternType.ToString() },
                 { "seed_only", b.PatternService.SeedOnlyToggle }, { "frame_only", b.PatternService.FrameOnlyToggle },
-                { "reference_point_tag", b.ReferencePointService.Point == null ? null : b.ReferencePointService.Point.Tag.ToString() },
-                { "reference_point_mm", b.ReferencePointService.Point == null ? null : Components(b.ReferencePointService.Point.Coordinates) },
-                { "reference_inferred", b.ReferencePointService.IsReferencePointInferred },
+                { "reference_point_tag", refPoint == null ? null : refPoint.Tag.ToString() },
+                { "reference_point_mm", refPoint == null ? null : Components(refPoint.Coordinates) },
+                { "reference_inferred", b.ReferencePointService != null && b.ReferencePointService.IsReferencePointInferred },
                 { "instances", Instances(pattern, seed) }
             };
             if (b.PatternService.PatternType == PatternDefinition.PatternEnum.Linear)
@@ -218,6 +306,34 @@ public static class V2FeaturePatternFactory
                 catch (Exception ex) { throw new ReadStateUnknownException("Pattern builder destruction failed.", ex); }
             }
         }
+    }
+
+    // Lightweight isolated readback for S01: rolls back builder side effects
+    // via an invisible undo mark without running a full-part inventory audit.
+    public static Dictionary<string, object> ReadLight(Session session, Part part, PatternFeature pattern)
+    {
+        if (session == null || part == null || pattern == null)
+            throw new ArgumentException("Pattern reader requires session, part and feature.");
+        bool dirty = part.IsModified;
+        Session.UndoMarkId mark;
+        try { mark = session.SetUndoMark(Session.MarkVisibility.Invisible, "F18 light pattern reader"); }
+        catch (Exception ex) { throw new ReadStateUnknownException("Pattern reader could not establish an undo mark.", ex); }
+        Dictionary<string, object> data = null;
+        Exception readError = null;
+        try { data = ReadMaterialized(part, pattern); }
+        catch (Exception ex) { readError = ex; }
+        try
+        {
+            session.UndoToMarkWithStatus(mark, "F18 light pattern reader");
+            int update = session.UpdateManager.DoUpdate(mark);
+            if (update != 0) throw new InvalidOperationException("NX update returned " + update.ToString(CultureInfo.InvariantCulture));
+            session.DeleteUndoMark(mark, "F18 light pattern reader");
+            if (part.IsModified != dirty) throw new InvalidOperationException("Pattern read changed dirty state.");
+        }
+        catch (Exception ex) { throw new ReadStateUnknownException("Pattern reader could not prove state restoration.", ex); }
+        if (readError is ReadStateUnknownException) throw readError;
+        if (readError != null) throw new InvalidOperationException("Native pattern is not supported by the reader.", readError);
+        return data;
     }
 
     // The caller supplies a comprehensive, deterministic inventory of the

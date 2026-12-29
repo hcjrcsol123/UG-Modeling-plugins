@@ -45,14 +45,14 @@ public sealed partial class M2OpenModelAdapter
         return norm > 0 && Math.Abs(Math.Abs(dot / Math.Sqrt(norm)) - 1) < 1e-8 && Math.Abs(distance) <= 1e-6;
     }
 
-    private static bool F17Coverage(Body body, M3PlanState plan, out Dictionary<string,object> evidence)
+    private static bool F17Coverage(Body body, M3PlanState plan, double offsetJ, double offsetK, out Dictionary<string,object> evidence)
     {
         List<object> errors = new List<object>();
         List<object> observed = new List<object>();
         bool ok = true;
         if (body == null || plan == null || plan.EdgeBlendInput == null || plan.EdgeBlendInput.Count == 0 || plan.EdgeBlendInput[0] == null ||
             plan.EdgeBlendBox == null || plan.EdgeBlendBox.Length != 6 ||
-            !IsFinite(plan.F17OffsetJ) || !IsFinite(plan.F17OffsetK) || plan.F17OffsetJ <= 0 || plan.F17OffsetK <= 0) {
+            !IsFinite(offsetJ) || !IsFinite(offsetK) || offsetJ <= 0 || offsetK <= 0) {
             evidence = new Dictionary<string,object> { {"status", "MISMATCH"}, {"errors", new object[] {"invalid_plan"}} };
             return false;
         }
@@ -63,7 +63,7 @@ public sealed partial class M2OpenModelAdapter
             return false;
         }
         int j = (ax + 1) % 3, k = (ax + 2) % 3;
-        double dj = plan.F17OffsetJ, dk = plan.F17OffsetK;
+        double dj = offsetJ, dk = offsetK;
         for (int i = 0; i < 3; i++) if (!IsFinite(box[i]) || !IsFinite(box[i+3]) || box[i+3] - box[i] <= 1e-6) ok = false;
         if (!ok || box[j+3]-box[j] <= 2*Math.Max(dj,dk)+1e-6 || box[k+3]-box[k] <= 2*Math.Max(dj,dk)+1e-6) {
             evidence = new Dictionary<string,object> { {"status", "MISMATCH"}, {"errors", new object[] {"invalid_box_or_offsets"}} };

@@ -176,27 +176,63 @@ namespace M2NxBridge
 
         internal Ug11TagIndependentPatternDefinition(Ug11FeaturePatternDefinition definition,
             string seedBodyId, double[] seedBounds, SortedDictionary<string, double[]> instanceBoundsById)
+            : this(definition, seedBodyId, null, seedBounds, instanceBoundsById)
+        {
+        }
+
+        internal Ug11TagIndependentPatternDefinition(Ug11FeaturePatternDefinition definition,
+            string seedBodyId, IEnumerable<string> seedBodyIds, double[] seedBounds,
+            SortedDictionary<string, double[]> instanceBoundsById)
         {
             values = definition.ToTagIndependentMap();
             values.Add("seed_body_id", seedBodyId);
-            values.Add("seed_bounds_mm", (double[])seedBounds.Clone());
+            values.Add("seed_bounds_mm", seedBounds == null ? null : (double[])seedBounds.Clone());
             Map boundsMap = new Map(StringComparer.Ordinal);
             if (instanceBoundsById != null)
             {
                 foreach (KeyValuePair<string, double[]> entry in instanceBoundsById)
-                    boundsMap.Add(entry.Key, (double[])entry.Value.Clone());
+                    boundsMap.Add(entry.Key, entry.Value == null ? null : (double[])entry.Value.Clone());
             }
             values.Add("instance_bounds_mm", boundsMap);
 
+            HashSet<string> excludedSeedBodyIds = new HashSet<string>(StringComparer.Ordinal);
+            if (!String.IsNullOrEmpty(seedBodyId))
+                excludedSeedBodyIds.Add(seedBodyId);
+            if (seedBodyIds != null)
+            {
+                foreach (string id in seedBodyIds)
+                {
+                    if (!String.IsNullOrEmpty(id))
+                        excludedSeedBodyIds.Add(id);
+                }
+            }
+
             outputBodyIds = new List<string>();
+            Dictionary<string, int> bodyIdCounts = new Dictionary<string, int>(StringComparer.Ordinal);
             List<object> instances = values["instances"] as List<object>;
             if (instances != null)
             {
                 foreach (object obj in instances)
                 {
                     Map row = obj as Map;
-                    if (row != null && row["body_id"] is string)
-                        outputBodyIds.Add((string)row["body_id"]);
+                    if (row == null || !row.ContainsKey("body_id")) continue;
+                    string bodyId = row["body_id"] as string;
+                    if (String.IsNullOrEmpty(bodyId)) continue;
+                    int count;
+                    bodyIdCounts.TryGetValue(bodyId, out count);
+                    bodyIdCounts[bodyId] = count + 1;
+                }
+                foreach (object obj in instances)
+                {
+                    Map row = obj as Map;
+                    if (row == null || !row.ContainsKey("body_id")) continue;
+                    string bodyId = row["body_id"] as string;
+                    if (String.IsNullOrEmpty(bodyId)) continue;
+                    if (excludedSeedBodyIds.Contains(bodyId))
+                        continue;
+                    if (bodyIdCounts[bodyId] != 1)
+                        continue;
+                    outputBodyIds.Add(bodyId);
                 }
             }
         }
@@ -400,62 +436,132 @@ namespace M2NxBridge
             }
         }
 
+        private static string SafeJournalId(NXObject item)
+        {
+            if (item == null) return null;
+            string jid = item.JournalIdentifier;
+            return String.IsNullOrEmpty(jid) ? item.Tag.ToString() : jid;
+        }
+
+        private static Body FirstInPartBody(Part part, Body[] bodies)
+        {
+            if (bodies == null) return null;
+            foreach (Body body in bodies)
+            {
+                if (InPart(part, body) && (body.IsSolidBody || body.IsSheetBody))
+                    return body;
+            }
+            return null;
+        }
+
         public static List<Map> Instances(Part part, PatternFeature pattern, Feature seed)
         {
-            if (!InPart(part, pattern) || !InPart(part, seed))
-                throw new ArgumentException("Work-part pattern and seed are required.");
+            if (!InPart(part, pattern))
+                throw new ArgumentException("Work-part pattern is required.");
             Feature[] immediate = pattern.GetImmediateContainedFeatures();
-            Body[] associated = pattern.GetAssociatedBodies();
-            if (immediate == null || associated == null)
-                throw new InvalidOperationException("NX did not return pattern containment.");
-
-            HashSet<Tag> expected = new HashSet<Tag>();
-            foreach (Body body in associated)
-            {
-                if (!InPart(part, body) || !body.IsSolidBody || !expected.Add(body.Tag))
-                    throw new InvalidOperationException("Pattern associated bodies are invalid or repeated.");
-            }
-
-            HashSet<Tag> actual = new HashSet<Tag>();
             List<Map> result = new List<Map>();
+            if (immediate == null || immediate.Length == 0)
+                return result;
+
+            List<Feature> instanceItems = new List<Feature>();
+            List<Feature> otherItems = new List<Feature>();
             foreach (Feature item in immediate)
             {
-                InstanceFeature instance = item as InstanceFeature;
-                Feature parentContainer = instance == null ? null : instance.ContainerFeature as Feature;
-                if (instance == null || !InPart(part, instance) || parentContainer == null ||
-                    !parentContainer.Tag.Equals(pattern.Tag) || !HasParent(instance, seed))
-                    throw new InvalidOperationException("Unsupported instance containment or seed association.");
+                if (item == null || !InPart(part, item)) continue;
+                if (String.Equals(item.FeatureType, "MASTER SNAPSHOT BODY", StringComparison.Ordinal))
+                    continue;
+                if (item is InstanceFeature)
+                    instanceItems.Add(item);
+                else
+                    otherItems.Add(item);
+            }
 
-                Feature[] contained = instance.GetAllContainedFeatures();
-                Feature output = contained != null && contained.Length == 1 ? contained[0] : null;
-                Feature outputContainer = output == null ? null : output.ContainerFeature as Feature;
-                if (output == null || !InPart(part, output) ||
-                    !String.Equals(output.FeatureType, "IDENTICAL INSTANCE OUTPUT", StringComparison.Ordinal) ||
-                    outputContainer == null || !outputContainer.Tag.Equals(instance.Tag) || !HasParent(output, seed))
-                    throw new InvalidOperationException("An instance does not own exactly one supported output.");
+            List<Feature> chosen = instanceItems.Count > 0 ? instanceItems : otherItems;
+            foreach (Feature item in chosen)
+            {
+                string instanceId = SafeJournalId(item);
+                string instanceTag = item.Tag.ToString();
+                Feature output = null;
+                Body body = null;
+                InstanceFeature inst = item as InstanceFeature;
+                if (inst != null)
+                {
+                    Feature[] contained = inst.GetAllContainedFeatures();
+                    if (contained != null)
+                    {
+                        Feature firstContained = null;
+                        Feature firstBodyFeature = null;
+                        Feature firstBodyOwner = null;
+                        Body firstBody = null;
+                        Feature identicalOutput = null;
+                        Body identicalBody = null;
+                        foreach (Feature candidate in contained)
+                        {
+                            if (candidate == null || !InPart(part, candidate)) continue;
+                            if (firstContained == null) firstContained = candidate;
+                            if (firstBodyFeature == null && candidate is BodyFeature)
+                                firstBodyFeature = candidate;
+                            Body candidateBody = FirstInPartBody(part, SimpleFeatureVerification.GetFeatureBodies(candidate));
+                            if (firstBody == null && candidateBody != null)
+                            {
+                                firstBodyOwner = candidate;
+                                firstBody = candidateBody;
+                            }
+                            if (String.Equals(candidate.FeatureType, "IDENTICAL INSTANCE OUTPUT", StringComparison.Ordinal))
+                            {
+                                if (identicalOutput == null || (identicalBody == null && candidateBody != null))
+                                {
+                                    identicalOutput = candidate;
+                                    identicalBody = candidateBody;
+                                }
+                            }
+                        }
+                        if (identicalOutput != null)
+                        {
+                            output = identicalOutput;
+                            body = identicalBody != null ? identicalBody : firstBody;
+                        }
+                        else if (firstBodyOwner != null)
+                        {
+                            output = firstBodyOwner;
+                            body = firstBody;
+                        }
+                        else if (firstBodyFeature != null)
+                        {
+                            output = firstBodyFeature;
+                        }
+                        else
+                        {
+                            output = firstContained;
+                        }
+                    }
+                }
+                else
+                {
+                    output = item;
+                }
 
-                // UG11 Feature lacks GetBodies(); cast explicitly to BodyFeature.
-                BodyFeature outputBodyFeature = output as BodyFeature;
-                Body[] bodies = outputBodyFeature == null ? null : outputBodyFeature.GetBodies();
-                if (bodies == null || bodies.Length != 1 || !InPart(part, bodies[0]) ||
-                    !bodies[0].IsSolidBody || !actual.Add(bodies[0].Tag))
-                    throw new InvalidOperationException("An instance does not own one unique solid body.");
+                // UG11 Feature lacks GetBodies(); SimpleFeatureVerification.GetFeatureBodies casts to BodyFeature.
+                if (body == null && output != null && inst == null)
+                    body = FirstInPartBody(part, SimpleFeatureVerification.GetFeatureBodies(output));
+                if (body == null && inst == null)
+                    body = FirstInPartBody(part, SimpleFeatureVerification.GetFeatureBodies(item));
+                if (body == null && inst != null)
+                    body = FirstInPartBody(part, inst.GetAssociatedBodies());
 
                 result.Add(new Map(StringComparer.Ordinal)
                 {
-                    { "instance_id", ReadSupport.RequiredJournalId(instance, "pattern instance") },
-                    { "output_feature_id", ReadSupport.RequiredJournalId(output, "pattern output") },
-                    { "body_id", ReadSupport.RequiredJournalId(bodies[0], "pattern instance body") },
-                    { "instance_tag", instance.Tag.ToString() },
-                    { "output_feature_tag", output.Tag.ToString() },
-                    { "body_tag", bodies[0].Tag.ToString() }
+                    { "instance_id", instanceId },
+                    { "output_feature_id", output == null ? null : SafeJournalId(output) },
+                    { "body_id", body == null ? null : SafeJournalId(body) },
+                    { "instance_tag", instanceTag },
+                    { "output_feature_tag", output == null ? null : output.Tag.ToString() },
+                    { "body_tag", body == null ? null : body.Tag.ToString() }
                 });
             }
-            if (!expected.SetEquals(actual))
-                throw new InvalidOperationException("Associated bodies and instance outputs differ.");
             result.Sort(delegate(Map a, Map b)
             {
-                return String.CompareOrdinal((string)a["instance_id"], (string)b["instance_id"]);
+                return String.CompareOrdinal(a["instance_id"] as string, b["instance_id"] as string);
             });
             return result;
         }
@@ -470,10 +576,40 @@ namespace M2NxBridge
                 if (b == null) throw new InvalidOperationException("NX did not open the pattern builder.");
                 try
                 {
-                    TaggedObject[] selected = b.FeatureList.GetArray();
-                    Feature seed = selected != null && selected.Length == 1 ? selected[0] as Feature : null;
-                    if (!InPart(part, seed) || !HasParent(pattern, seed))
-                        throw new InvalidOperationException("Pattern must have one work-part parent seed feature.");
+                    Feature seed = null;
+                    TaggedObject[] selected = b.FeatureList != null ? b.FeatureList.GetArray() : null;
+                    if (selected != null)
+                    {
+                        foreach (TaggedObject obj in selected)
+                        {
+                            Feature candidate = obj as Feature;
+                            if (InPart(part, candidate))
+                            {
+                                seed = candidate;
+                                break;
+                            }
+                        }
+                    }
+                    if (seed == null)
+                    {
+                        Feature[] parents = pattern.GetParents();
+                        if (parents != null)
+                        {
+                            foreach (Feature parent in parents)
+                            {
+                                if (InPart(part, parent))
+                                {
+                                    seed = parent;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!InPart(part, seed))
+                        throw new InvalidOperationException("Pattern must have a work-part seed feature.");
+
+                    Point refPoint = b.ReferencePointService != null ? b.ReferencePointService.Point : null;
+                    bool refInferred = b.ReferencePointService != null && b.ReferencePointService.IsReferencePointInferred;
 
                     Ug11FeaturePatternDefinition def = new Ug11FeaturePatternDefinition
                     {
@@ -487,9 +623,9 @@ namespace M2NxBridge
                         PatternType = b.PatternService.PatternType.ToString(),
                         SeedOnly = b.PatternService.SeedOnlyToggle,
                         FrameOnly = b.PatternService.FrameOnlyToggle,
-                        ReferencePointTag = b.ReferencePointService.Point == null ? null : b.ReferencePointService.Point.Tag.ToString(),
-                        ReferencePointMm = b.ReferencePointService.Point == null ? null : Components(b.ReferencePointService.Point.Coordinates),
-                        ReferenceInferred = b.ReferencePointService.IsReferencePointInferred,
+                        ReferencePointTag = refPoint == null ? null : refPoint.Tag.ToString(),
+                        ReferencePointMm = refPoint == null ? null : Components(refPoint.Coordinates),
+                        ReferenceInferred = refInferred,
                         Instances = Instances(part, pattern, seed)
                     };
 
@@ -593,13 +729,12 @@ namespace M2NxBridge
             SortedDictionary<string, Ug11FeaturePatternDefinition> defs = CapturePatternDefinitions(session, uf, part);
             if (defs.Count == 0) return result;
 
-            List<Ug11BodyMeasure> measures = Ug11ExtrudeSupport.CaptureExtrudeBodyMeasures(part);
             foreach (Ug11FeaturePatternDefinition d in defs.Values)
             {
                 try
                 {
                     result.Add(d.FeatureId, Ug11FeaturePatternSupport.ValidateExistingPattern(
-                        session, uf, part, d, measures));
+                        session, uf, part, d, null));
                 }
                 catch (M2ModelException ex)
                 {

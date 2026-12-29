@@ -269,9 +269,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         internal Dictionary<string, string> F18StableBefore;
         internal Dictionary<string, string> F18PatternReferenceTagsBefore;
         internal Dictionary<string, Dictionary<string, object>> F18BodyDetailsAfter;
-        internal double F17OffsetJ, F17OffsetK;
-        internal bool F17Reverse, F17ReverseBefore, F17Corrected;
-        internal Dictionary<string, object> F17SwappedCoverage, F17PreCorrectionGeometry, F17PreCorrectionDefinition;
+        internal bool F17Reverse;
         internal Dictionary<string, object> ChamferDefinition, ChamferGeometry, ChamferDefinitionsBefore;
         internal Edge[] EdgeBlendEdges;
         internal string[] EdgeBlendTags;
@@ -4810,9 +4808,12 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             bool holeHelpersRestored = true;
             bool holeDefinitionsRestored = true;
             string curveInventoryAfterUndo = null;
-            if (plan.ExtrudeRequest != null || plan.RevolveRequest != null || plan.HoleRequest != null || (plan.BooleanRequest != null || plan.EdgeBlendRequest != null || plan.ChamferRequest != null || plan.FeaturePatternRequest != null || plan.FeatureMirrorRequest != null))
+            bool isLightS01 = plan.HoleRequest != null || plan.BooleanRequest != null ||
+                plan.EdgeBlendRequest != null || plan.ChamferRequest != null ||
+                plan.FeaturePatternRequest != null || plan.FeatureMirrorRequest != null;
+            if (plan.ExtrudeRequest != null || plan.RevolveRequest != null || isLightS01)
             {
-                if ((plan.HoleRequest == null && plan.BooleanRequest == null) || plan.BodyFingerprintsBefore != null)
+                if (!isLightS01 || plan.BodyFingerprintsBefore != null)
                 {
                     Dictionary<string,Dictionary<string,object>> f19RestoredDetails = plan.FeatureMirrorRequest == null ? null : new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
                     Dictionary<string, string> bodyFingerprints = CaptureF12BodyFingerprints(state.WorkPart, bodies, f19RestoredDetails);
@@ -4826,7 +4827,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                     bodyGeometryEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
                     bodyGeometryEvidence.Add("status", "SKIPPED_LIGHT_VERIFICATION");
                 }
-                if ((plan.HoleRequest == null && plan.BooleanRequest == null) || plan.F12CurveInventoryBefore != null)
+                if (!isLightS01 || plan.F12CurveInventoryBefore != null)
                 {
                     curveInventoryAfterUndo = M3SketchProjectionCurveInventoryText(
                         CaptureM3SketchProjectionCurveInventory(state.WorkPart));
@@ -4839,23 +4840,31 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 }
                 if ((plan.BooleanRequest != null || plan.EdgeBlendRequest != null || plan.ChamferRequest != null || plan.FeaturePatternRequest != null || plan.FeatureMirrorRequest != null))
                 {
-                    holeHelpersRestored = (plan.BooleanRequest != null && plan.HoleHelpersBefore == null)
+                    holeHelpersRestored = plan.HoleHelpersBefore == null
                         ? true
                         : F14HelpersMatch(plan.HoleHelpersBefore, F14CaptureHelpers(state.WorkPart), null, null, null);
-                    bool booleanHoleDefinitionsRestored = (plan.BooleanRequest != null && plan.HoleDefinitionsBefore == null)
+                    bool booleanHoleDefinitionsRestored = plan.HoleDefinitionsBefore == null
                         ? true
                         : F14PersistentHoleDefinitionsEqual(plan.HoleDefinitionsBefore, F14CapturePersistentHoleDefinitions(state.WorkPart, null));
-                    bool booleanDefinitionsRestored = (plan.BooleanRequest != null && plan.BooleanDefinitionsBefore == null)
+                    bool booleanDefinitionsRestored = plan.BooleanDefinitionsBefore == null
                         ? true
                         : F15DefinitionsEqual(plan.BooleanDefinitionsBefore, F15CaptureDefinitions(state.WorkPart, null));
+                    bool edgeBlendDefinitionsRestored = (plan.EdgeBlendRequest == null && plan.ChamferRequest == null && plan.FeaturePatternRequest == null && plan.FeatureMirrorRequest == null) ||
+                        plan.EdgeBlendDefinitionsBefore == null ||
+                        F16DefinitionsEqual(plan.EdgeBlendDefinitionsBefore, F16CaptureDefinitions(state.WorkPart, null));
+                    bool chamferDefinitionsRestored = (plan.ChamferRequest == null && plan.FeaturePatternRequest == null && plan.FeatureMirrorRequest == null) ||
+                        plan.ChamferDefinitionsBefore == null ||
+                        F16DefinitionsEqual(plan.ChamferDefinitionsBefore, F17CaptureDefinitions(state.WorkPart, null));
+                    bool patternDefinitionsRestored = plan.FeaturePatternRequest == null ||
+                        ((plan.F18PatternsBefore == null || F18RelatedDefinitionsMatch(state.WorkPart, plan, null)) &&
+                         (plan.F18InventoryBefore == null || String.Equals(plan.F18InventoryBefore, F18Inventory(state.WorkPart), StringComparison.Ordinal)));
+                    bool mirrorDefinitionsRestored = plan.FeatureMirrorRequest == null ||
+                        ((plan.F19MirrorsBefore == null || F19DefinitionsMatch(state.WorkPart, plan)) &&
+                         (plan.F18InventoryBefore == null || String.Equals(plan.F18InventoryBefore, F19Inventory(state.WorkPart), StringComparison.Ordinal)) &&
+                         (plan.F19ExpressionsBefore == null || String.Equals(M2Json.CanonicalText(plan.F19ExpressionsBefore), M2Json.CanonicalText(F19ExpressionStates(state.WorkPart)), StringComparison.Ordinal)));
                     holeDefinitionsRestored = booleanHoleDefinitionsRestored && booleanDefinitionsRestored &&
-                        ((plan.EdgeBlendRequest == null && plan.ChamferRequest == null && plan.FeaturePatternRequest == null && plan.FeatureMirrorRequest == null) || F16DefinitionsEqual(plan.EdgeBlendDefinitionsBefore, F16CaptureDefinitions(state.WorkPart, null))) &&
-                        ((plan.ChamferRequest == null && plan.FeaturePatternRequest == null && plan.FeatureMirrorRequest == null) || F16DefinitionsEqual(plan.ChamferDefinitionsBefore, F17CaptureDefinitions(state.WorkPart, null))) &&
-                        (plan.FeaturePatternRequest == null || (F18RelatedDefinitionsMatch(state.WorkPart, plan, null) &&
-                            String.Equals(plan.F18InventoryBefore, F18Inventory(state.WorkPart), StringComparison.Ordinal))) &&
-                        (plan.FeatureMirrorRequest == null || (F19DefinitionsMatch(state.WorkPart, plan) &&
-                            String.Equals(plan.F18InventoryBefore, F19Inventory(state.WorkPart), StringComparison.Ordinal) &&
-                            String.Equals(M2Json.CanonicalText(plan.F19ExpressionsBefore), M2Json.CanonicalText(F19ExpressionStates(state.WorkPart)), StringComparison.Ordinal)));
+                        edgeBlendDefinitionsRestored && chamferDefinitionsRestored &&
+                        patternDefinitionsRestored && mirrorDefinitionsRestored;
                 }
                 else if (plan.HoleRequest != null)
                 {
@@ -5586,7 +5595,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             evidence["native_swept_definitions_after"] = sweptDefinitionsAfter;
             evidence["native_swept_identity_mappings"] = sweepMappings;
             if (!sweptDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_SWEPT_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
-            bool mirrorDefinitionsMatch = F16DefinitionsEqual(mirrorDefinitionsBefore, mirrorDefinitionsAfter);
+            bool mirrorDefinitionsMatch = F19SaveMirrorDefinitionsEqual(mirrorDefinitionsBefore, mirrorDefinitionsAfter);
             evidence["native_feature_mirror_definitions_before"] = mirrorDefinitionsBefore;
             evidence["native_feature_mirror_definitions_after"] = mirrorDefinitionsAfter;
             if (!mirrorDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_FEATURE_MIRROR_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
@@ -7305,6 +7314,132 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         return ok;
     }
 
+    private static object F19RowValueOrNull(Dictionary<string, object> row, string key)
+    {
+        object value;
+        return row != null && row.TryGetValue(key, out value) ? value : null;
+    }
+
+    private static bool F19SameJournalIdList(object leftObj, object rightObj)
+    {
+        if (leftObj == null && rightObj == null) return true;
+        if (leftObj == null || rightObj == null) return false;
+        System.Collections.IList leftList = leftObj as System.Collections.IList;
+        System.Collections.IList rightList = rightObj as System.Collections.IList;
+        if (leftList == null || rightList == null || leftList.Count != rightList.Count) return false;
+        for (int i = 0; i < leftList.Count; i++)
+        {
+            string leftItem = leftList[i] as string;
+            string rightItem = rightList[i] as string;
+            if (leftItem == null && rightItem == null)
+            {
+                if (!Object.Equals(leftList[i], rightList[i])) return false;
+                continue;
+            }
+            if (!F19JournalIdentifiersSameTopology(leftItem, rightItem)) return false;
+        }
+        return true;
+    }
+
+    private static bool F19SaveMirrorRowEqual(Dictionary<string, object> left, Dictionary<string, object> right)
+    {
+        if (left == null || right == null) return left == right;
+        bool leftReadable = !Object.Equals(F19RowValueOrNull(left, "readable"), false);
+        bool rightReadable = !Object.Equals(F19RowValueOrNull(right, "readable"), false);
+        if (leftReadable != rightReadable) return false;
+        if (!leftReadable)
+            return String.Equals(M2Json.CanonicalText(left), M2Json.CanonicalText(right), StringComparison.Ordinal);
+
+        if (!String.Equals(F19RowValueOrNull(left, "feature_id") as string, F19RowValueOrNull(right, "feature_id") as string, StringComparison.Ordinal))
+            return false;
+        if (!String.Equals(F19RowValueOrNull(left, "seed_feature_id") as string, F19RowValueOrNull(right, "seed_feature_id") as string, StringComparison.Ordinal))
+            return false;
+        if (!Object.Equals(F19RowValueOrNull(left, "seed_feature_count"), F19RowValueOrNull(right, "seed_feature_count")))
+            return false;
+
+        string leftMode = F19RowValueOrNull(left, "plane_mode") as string;
+        string rightMode = F19RowValueOrNull(right, "plane_mode") as string;
+        if (String.IsNullOrEmpty(leftMode) || !String.Equals(leftMode, rightMode, StringComparison.Ordinal))
+            return false;
+
+        string leftDatum = F19RowValueOrNull(left, "datum_plane_id") as string;
+        string rightDatum = F19RowValueOrNull(right, "datum_plane_id") as string;
+        bool isFaceMode = String.Equals(leftMode, "face", StringComparison.Ordinal);
+        if (isFaceMode)
+        {
+            if (!F19JournalIdentifiersSameTopology(leftDatum, rightDatum)) return false;
+        }
+        else
+        {
+            if (!String.Equals(leftDatum, rightDatum, StringComparison.Ordinal)) return false;
+        }
+
+        double[] leftOrigin;
+        double[] rightOrigin;
+        double[] leftNormal;
+        double[] rightNormal;
+        if (!F19Vector(F19RowValueOrNull(left, "plane_origin_mm"), 3, out leftOrigin) ||
+            !F19Vector(F19RowValueOrNull(right, "plane_origin_mm"), 3, out rightOrigin) ||
+            !F19Vector(F19RowValueOrNull(left, "plane_normal"), 3, out leftNormal) ||
+            !F19Vector(F19RowValueOrNull(right, "plane_normal"), 3, out rightNormal))
+            return false;
+        if (!F19IsUnit(leftNormal, 1e-6) || !F19IsUnit(rightNormal, 1e-6) ||
+            !F19VectorMatches(rightNormal, leftNormal, 1e-8))
+            return false;
+
+        if (isFaceMode)
+        {
+            double leftNorm = F19Norm(leftNormal);
+            if (!IsFinite(leftNorm) || leftNorm <= 1e-12) return false;
+            double[] delta = new double[]
+            {
+                rightOrigin[0] - leftOrigin[0],
+                rightOrigin[1] - leftOrigin[1],
+                rightOrigin[2] - leftOrigin[2]
+            };
+            double scale = Math.Max(1.0, Math.Max(F19Norm(leftOrigin), F19Norm(rightOrigin)));
+            double coplanarResidual = Math.Abs(F19Dot(delta, leftNormal)) / leftNorm;
+            if (!IsFinite(coplanarResidual) || coplanarResidual > 1e-8 * scale) return false;
+        }
+        else
+        {
+            if (!F19VectorMatches(rightOrigin, leftOrigin, 1e-8)) return false;
+        }
+
+        if (!F19JournalIdentifiersSameTopology(
+                F19RowValueOrNull(left, "body_id") as string,
+                F19RowValueOrNull(right, "body_id") as string))
+            return false;
+        if (!Object.Equals(F19RowValueOrNull(left, "body_count"), F19RowValueOrNull(right, "body_count")))
+            return false;
+        if (!F19SameJournalIdList(F19RowValueOrNull(left, "body_ids"), F19RowValueOrNull(right, "body_ids")))
+            return false;
+        if (!String.Equals(F19RowValueOrNull(left, "output_feature_id") as string, F19RowValueOrNull(right, "output_feature_id") as string, StringComparison.Ordinal))
+            return false;
+
+        return true;
+    }
+
+    private static bool F19SaveMirrorDefinitionsEqual(Dictionary<string, object> before, Dictionary<string, object> after)
+    {
+        if (before == null || after == null) return false;
+        if (before.Count != after.Count) return false;
+        foreach (KeyValuePair<string, object> entry in before)
+        {
+            object afterValue;
+            if (!after.TryGetValue(entry.Key, out afterValue)) return false;
+            Dictionary<string, object> left = entry.Value as Dictionary<string, object>;
+            Dictionary<string, object> right = afterValue as Dictionary<string, object>;
+            if (left == null || right == null)
+            {
+                if (!Object.Equals(entry.Value, afterValue)) return false;
+                continue;
+            }
+            if (!F19SaveMirrorRowEqual(left, right)) return false;
+        }
+        return true;
+    }
+
     private static string CanonicalSemanticSnapshot(Dictionary<string, object> snapshot)
     {
         Dictionary<string, object> copy = DeepCloneValue(snapshot) as Dictionary<string, object>;
@@ -8155,6 +8290,17 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
     {
         if (String.IsNullOrWhiteSpace(requestedId) || String.IsNullOrWhiteSpace(readbackId)) return false;
         if (String.Equals(readbackId, requestedId, StringComparison.Ordinal)) return true;
+        DatumPlaneFeature dpf = feature as DatumPlaneFeature;
+        if (dpf != null && datum != null)
+        {
+            string expectedReadbackId = M3DatumPlaneIdentifier(datum, dpf);
+            if (!String.Equals(readbackId, expectedReadbackId, StringComparison.Ordinal))
+                return false;
+            string planeJid = datum.JournalIdentifier;
+            if (!String.IsNullOrEmpty(planeJid) && String.Equals(planeJid, requestedId, StringComparison.Ordinal))
+                return true;
+            return false;
+        }
         DatumCsys csys = feature as DatumCsys;
         if (csys != null && datum != null)
         {
@@ -8197,14 +8343,17 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             DatumPlaneFeature dpf = candidate as DatumPlaneFeature;
             if (dpf != null)
             {
-                if (String.Equals(dpf.JournalIdentifier, datumPlaneId, StringComparison.Ordinal))
+                DatumPlane dp = null;
+                try { dp = dpf.DatumPlane; }
+                catch { dp = null; }
+                bool matched = (!String.IsNullOrEmpty(dpf.JournalIdentifier) &&
+                        String.Equals(dpf.JournalIdentifier, datumPlaneId, StringComparison.Ordinal)) ||
+                    (dp != null && !String.IsNullOrEmpty(dp.JournalIdentifier) &&
+                        String.Equals(dp.JournalIdentifier, datumPlaneId, StringComparison.Ordinal));
+                if (matched && dp != null && matchedTags.Add(dp.Tag))
                 {
-                    DatumPlane dp = dpf.DatumPlane;
-                    if (dp != null && matchedTags.Add(dp.Tag))
-                    {
-                        matchedPlanes.Add(dp);
-                        matchedFeatures.Add(dpf);
-                    }
+                    matchedPlanes.Add(dp);
+                    matchedFeatures.Add(dpf);
                 }
                 continue;
             }
