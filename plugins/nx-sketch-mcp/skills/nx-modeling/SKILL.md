@@ -1,15 +1,15 @@
 ---
 name: nx-modeling
-description: Connect to local Siemens NX (NX2506 Full) or UG11 (UG11Direct) via UG-Modeling-plugins V2 (2.0.0, 48 tools), inspect the work part or imported STEP, and build or edit models with flexible manual engineering habits, default plain numeric constant dimensions, semantic Chinese feature-tree naming, real-time viewport refresh, one-step execution, and safe session return.
+description: Connect to local Siemens NX (verified baselines NX2506 Full 2506.0.0.0 / UG11 UG11Direct 11.0.0.33; relaxed compatibility mode for NX 11-2612+) via UG-Modeling-plugins V2 (2.0.0, 48 tools), inspect the work part or imported STEP, and build or edit models with flexible manual engineering habits, default plain numeric constant dimensions, semantic Chinese feature-tree naming, real-time viewport refresh, one-step execution, and safe session return.
 ---
 
 # NX 建模与会话交还（UG-Modeling-plugins V2 / 2.0.0）
 
-本技能适用于 **UG-Modeling-plugins V2（Runtime `2.0.0` / Plugin `2.0.0`，共 48 个 MCP 工具）**，支持 **NX2506 (`Full`, `2506.0.0.0`)** 与 **UG11 (`UG11Direct`, `11.0.0.33`)** 双版本同等功能开放。
+本技能适用于 **UG-Modeling-plugins V2（Runtime `2.0.0` / Plugin `2.0.0`，共 48 个 MCP 工具）**。实机验证基线为 **NX2506 (`Full`, `2506.0.0.0`)** 与 **UG11 (`UG11Direct`, `11.0.0.33`)**；通过宽松兼容模式支持 **NX 11 至 NX 2612+**（`major >= 11` 且 `ugraf.exe`/`NXOpen.dll` 主版本一致；默认 `NX 11–2412`→`UG11`、`NX 2506+`→`NX2506`；非基线版本未在本机逐一实机验证，遇 API 或 C++ `libufun` 结构体变化需按目标 SDK 重编）。
 
 ## 选择安装与准备连接
 
-1. 向用户确认本次使用的 NX/UG11 安装、日常建模启动入口，以及是否允许启动 NX。共存环境下按用户选择锁定目标。首装时可用包内 `find-nx-installations.ps1` 与 `find-nx-launch-entries.ps1` 核对安装根、NXOpen 版本和日常启动快捷方式（保留原始参数与工作目录）。切换版本或安装根时，先 `nx_return` 归还并由用户保存、正常退出当前会话。
+1. 向用户确认本次使用的 NX 安装（`NX 11`–`NX 2612+`）、日常建模启动入口，以及是否允许启动 NX。共存环境下按用户选择锁定目标。首装时可用包内 `find-nx-installations.ps1`（自动接受 `major >= 11` 且主版本一致的安装及同主版本月度更新）与 `find-nx-launch-entries.ps1` 核对安装根、NXOpen 版本和日常启动快捷方式（保留原始参数与工作目录）；`install.ps1` 默认 `-BridgeFamily Auto`（也可按需指定 `UG11`/`NX2506`，UG11 / NX 11 不可强制使用 `NX2506` 桥接）。非基线版本处于兼容模式时向用户如实说明未逐一实机验证。切换版本或安装根时，先 `nx_return` 归还并由用户保存、正常退出当前会话。
 2. 调用 `nx_ensure_ready` 准备连接（默认仅本机 IPC，绝不暴露到公网）。返回 `READY` 后，用 `nx_bridge_status` / `nx_bridge_ping` 与 `nx_get_capabilities` 确认实际版本、适配器状态、操作范围与单位。工具可见不代表当前零件或当前许可一定可执行，具体结果以桥接返回为准。
 3. V2 运行底座默认操作超时 `45s`（上限 `300s`），IPC 信封上限 `512KiB`，桥接派发上限 `180s`；并保持 **R23 三条安全底线**：NX 主 STA 线程单飞队列串行派发、双 SDK 独立编译与 UG11 底层适配（UG11 独立 Journal 保持 Python 3.4 批处理，不强塞 `ugraf.exe` 主线程）、PID/`session_epoch` 窗口校验与单特征失败自动 `UndoToMark` 回滚。
 

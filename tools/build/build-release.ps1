@@ -34,7 +34,7 @@ function Read-BridgeBuild([string]$root,[string]$family,[string]$expectedVersion
 }
 $nxBuildRecord = Read-BridgeBuild $build 'NX2506' $NxOpenVersion
 $ugBuildRecord = Read-BridgeBuild $ug11Build 'UG11' $Ug11NxOpenVersion
-if ($nxBuildRecord.nxopen_version -ne '2506.0.0.0' -or $ugBuildRecord.nxopen_version -notmatch '^11\.\d+\.\d+\.\d+$') { throw 'Bridge builds require compatible NX2506 and UG11 NXOpen file versions.' }
+if ($nxBuildRecord.nxopen_version -notmatch '^2506\.\d+\.\d+\.\d+$' -or $ugBuildRecord.nxopen_version -notmatch '^11\.\d+\.\d+\.\d+$') { throw 'Bridge builds require compatible NX2506 and UG11 NXOpen file versions.' }
 if ([IO.Path]::GetExtension($output) -ne '.zip') { throw 'OutputZip must have a .zip extension.' }
 if (Test-Path -LiteralPath $output) { throw 'OutputZip already exists; select a new output path.' }
 $nativeNames = @('M2Bridge.dll','M2Entry.dll','M2JsonlHelper.exe','M2Startup.dll','ReferenceGeometryNative.dll')
@@ -122,8 +122,8 @@ try {
     if ([string]$plugin.version -cne $expectedVersion) {
         throw "Plugin version mismatch: expected $expectedVersion, got $($plugin.version)."
     }
-    $manifest = [ordered]@{schema_version=2;brand=$brand;version=[string]$smoke.version;codex_plugin_version=[string]$plugin.version;families=[ordered]@{NX2506=[string]$nxBuildRecord.nxopen_version;UG11=[string]$ugBuildRecord.nxopen_version};bridge_flavors=[ordered]@{NX2506=[string]$nxBuildRecord.build_flavor;UG11=[string]$ugBuildRecord.build_flavor}}
-    [IO.File]::WriteAllText((Join-Path $stage 'release.json'),($manifest | ConvertTo-Json),[Text.UTF8Encoding]::new($false))
+    $manifest = [ordered]@{schema_version=2;brand=$brand;version=[string]$smoke.version;codex_plugin_version=[string]$plugin.version;families=[ordered]@{NX2506=[string]$nxBuildRecord.nxopen_version;UG11=[string]$ugBuildRecord.nxopen_version};bridge_flavors=[ordered]@{NX2506=[string]$nxBuildRecord.build_flavor;UG11=[string]$ugBuildRecord.build_flavor};compatibility=[ordered]@{min_nx_major=11;default_ug11_bridge_range='NX 11 - NX 2412';default_full_bridge_range='NX 2506+';verified_versions=@([string]$ugBuildRecord.nxopen_version,[string]$nxBuildRecord.nxopen_version)}}
+    [IO.File]::WriteAllText((Join-Path $stage 'release.json'),($manifest | ConvertTo-Json -Depth 4),[Text.UTF8Encoding]::new($false))
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($stage,$output,[IO.Compression.CompressionLevel]::Optimal,$false)
     Write-Output ("Release: $output; brand: $brand; version: $($smoke.version); plugin: $($plugin.version); tools: $($smoke.tool_count); offline STDIO: PASS; native execution: NOT_RUN")

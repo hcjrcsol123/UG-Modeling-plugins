@@ -63,18 +63,25 @@ $candidates = @($roots | ForEach-Object {
     }
     $missing = @($files.Keys | Where-Object { -not $files[$_].exists })
     $family = 'unknown'
+    $majorVersion = $null
+    $recommendedBridgeFamily = $null
     $exeVersion = $files.ugraf.file_version
     $nxopenVersion = $files.nxopen.file_version
-    if ($exeVersion -match '^11\.' -and $nxopenVersion -match '^11\.') { $family = 'UG11' }
-    if ($exeVersion -match '^2506\.' -and $nxopenVersion -match '^2506\.') { $family = 'NX2506' }
+    $exeMajor = if ($exeVersion -match '^([0-9]+)(?:\.[0-9]+){1,3}$') { [int]$Matches[1] } else { 0 }
+    $nxopenMajor = if ($nxopenVersion -match '^([0-9]+)(?:\.[0-9]+){1,3}$') { [int]$Matches[1] } else { 0 }
+    if ($exeMajor -ge 11 -and $exeMajor -eq $nxopenMajor) {
+        $majorVersion = $exeMajor
+        $family = if ($exeMajor -eq 11) { 'UG11' } else { 'NX' + $exeMajor }
+        $recommendedBridgeFamily = if ($exeMajor -ge 2506) { 'NX2506' } else { 'UG11' }
+    }
     $status = if ($missing.Count -eq $files.Count) { 'not_found' } elseif ($missing.Count) { 'incomplete' } elseif ($family -eq 'unknown') { 'version_unconfirmed' } else { 'identified' }
     $reason = switch ($status) {
         'not_found' { 'NX runtime files were not found under this root.' }
         'incomplete' { 'One or more checked runtime files are missing.' }
-        'version_unconfirmed' { 'Executable and NXOpen file versions do not establish UG11 or NX2506.' }
+        'version_unconfirmed' { 'Executable and NXOpen file versions do not establish a supported NX installation (NX 11 or later with matching major version).' }
         default { $null }
     }
-    [ordered]@{root=$root; source=$_.source; status=$status; family=$family; files=$files; missing=$missing; reason=$reason}
+    [ordered]@{root=$root; source=$_.source; status=$status; family=$family; major_version=$majorVersion; recommended_bridge_family=$recommendedBridgeFamily; files=$files; missing=$missing; reason=$reason}
 })
 $selected = $null
 if ($SelectRoot) {

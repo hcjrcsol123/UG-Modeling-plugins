@@ -1,6 +1,14 @@
 # UG-Modeling-plugins V2 功能与使用边界
 
-**UG-Modeling-plugins V2**（运行库与插件版本均为 `2.0.0`，正式发布包 `UG-Modeling-plugins-2.0.0-v2.zip`）在 **NX2506（`Full`，`2506.0.0.0`）** 与 **UG11（`UG11Direct`，`11.0.0.33`）** 上同步全量对齐 **48 项**公共 MCP 工具（新增 `nx_unfreeze` 与 `nx_terminate_journal`，已移除旧版冒烟块绑定工具）。安装、客户端连接（含非 Codex / Antigravity 客户端的[通用 AI 客户端自适配配置引导](../../README.md#通用-ai-客户端自适配配置引导非-codex--antigravity-环境)）、最小建模和排障步骤见[安装指南](../../README.md)。工具参数以客户端 `tools/list` 为准；连接桥接后可通过 `nx_get_capabilities` 查看当前 NX 版本、已加载适配器和可用能力。
+**UG-Modeling-plugins V2**（运行库与插件版本均为 `2.0.0`，正式发布包 `UG-Modeling-plugins-2.0.0-v2.zip`）在实机验证基线 **NX2506（`Full`，`2506.0.0.0`）** 与 **UG11（`UG11Direct`，`11.0.0.33`）** 上同步全量对齐 **48 项**公共 MCP 工具（新增 `nx_unfreeze` 与 `nx_terminate_journal`，已移除旧版冒烟块绑定工具），并通过宽松兼容模式覆盖 **NX 11 至 NX 2612+**。安装、客户端连接（含非 Codex / Antigravity 客户端的[通用 AI 客户端自适配配置引导](../../README.md#通用-ai-客户端自适配配置引导非-codex--antigravity-环境)）、最小建模和排障步骤见[安装指南](../../README.md)。工具参数以客户端 `tools/list` 为准；连接桥接后可通过 `nx_get_capabilities` 查看当前 NX 版本、已加载适配器和可用能力。
+
+## 版本兼容边界（NX 11 – NX 2612+）
+
+- **实机验证基线**：仅 `UG11 (11.0.0.33)`（`UG11Direct`）与 `NX2506 (2506.0.0.0)`（`Full`）完成本机实机验证。
+- **宽松版本匹配**：不再硬锁 4 段精确 `NXOpen.dll` 版本号；同主版本月度更新自动放行，`find-nx-installations.ps1`、`install.ps1`、`config.py` 与 `start-nx-global.ps1` 均接受 `major >= 11` 且 `ugraf.exe` 与 `NXOpen.dll` 主版本一致的 NX 安装。
+- **默认桥接选择（`install.ps1 -BridgeFamily Auto`，默认）**：`NX 11` 与 `NX 12–2412` 绑定随包 `UG11`（`UG11Direct`）桥接；`NX 2506` 与 `NX 2512/2606/2612+` 绑定随包 `NX2506`（`Full`）桥接（`NXOpen.dll` 为弱命名 `PublicKeyToken=null`，NX 2506–2612+ 保持 `.NET Framework 4.8`）。进阶用户可通过 `-BridgeFamily UG11|NX2506` 覆盖（UG11 / NX 11 不能强制使用 `NX2506` 桥接），或用 `build-nx-bridge.ps1` + `build-reference-native.ps1` 按目标 SDK 自编 `NX<major>` 桥接。
+- **兼容模式诚实声明**：除 `11.0.0.33` 与 `2506.0.0.0` 外，其余版本均运行在**兼容模式**下（未在本机逐一实机验证）；若中间或更新版本 NX 移除了已弃用 API 或改动了 `ReferenceGeometryNative.dll` 依赖的 C++ `libufun` 结构体，请针对该目标 NX SDK 重新编译。
+- **NX 2612 共存说明**：在 NX 2612（Designcenter 2612）环境下，本本机 Named-Pipe/STDIO 插件与 Siemens 官方 Designcenter MCP Server 不冲突，可使用独立 MCP 服务名共存（避免同时对同一已打开零件并发写入）。
 
 ## 核心工程建模风格
 

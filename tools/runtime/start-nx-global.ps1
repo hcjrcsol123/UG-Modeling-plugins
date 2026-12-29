@@ -19,6 +19,11 @@ function Test-AbsoluteWindowsPath([string] $PathValue) {
     return $PathValue -match '^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+[\\/])'
 }
 
+function Get-NxMajorVersion([string] $VersionValue) {
+    if ($VersionValue -match '^([0-9]+)(?:\.[0-9]+){1,3}$') { return [int]$Matches[1] }
+    return 0
+}
+
 function Get-NxEnvironmentOverride([string] $ProcessValue, [string] $UserValue, [string] $MachineValue) {
     # Preserve explicit per-process settings, including session-specific choices.
     if (-not [string]::IsNullOrWhiteSpace($ProcessValue)) { return $null }
@@ -155,7 +160,8 @@ try {
     if ([bool]$familyProperty -ne [bool]$versionProperty) { throw 'Bridge family and NXOpen version must be configured together.' }
     $family = if ($familyProperty) { [string]$familyProperty.Value } else { 'NX2506' }
     $sdkVersion = if ($versionProperty) { [string]$versionProperty.Value } else { '2506.0.0.0' }
-    if ($family -notin @('UG11','NX2506') -or $sdkVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw 'Bridge family and NXOpen version must identify a supported build.' }
+    $configuredMajor = Get-NxMajorVersion $sdkVersion
+    if ($family -cnotmatch '^(?:UG11|NX[0-9]+)$' -or $configuredMajor -lt 11) { throw 'Bridge family and NXOpen version must identify a supported build.' }
     $nativeRoot = Join-Path (Split-Path -Parent $PSScriptRoot) 'native'
     if ($familyProperty -and (Test-Path -LiteralPath $nativeRoot -PathType Container)) {
         $expected = Join-Path $nativeRoot $family
@@ -169,9 +175,15 @@ try {
     $nxRoot = Split-Path -Parent (Split-Path -Parent $nxPath)
     $report = (& $discovery -NxRoot @($nxRoot) -SelectRoot $nxRoot | Out-String) | ConvertFrom-Json
     $candidate = @($report.candidates | Where-Object { $_.root -ieq $report.selected_root })
-    if ($report.result -ne 'selected' -or $candidate.Count -ne 1 -or $candidate[0].family -ne $family -or
-        $candidate[0].files.nxopen.file_version -ne $sdkVersion -or $candidate[0].files.ugraf.path -ine $nxPath) {
-        throw 'The selected NX installation does not match the configured bridge family and NXOpen file version.'
+    if ($report.result -ne 'selected' -or $candidate.Count -ne 1 -or $candidate[0].files.ugraf.path -ine $nxPath) {
+        throw 'The selected NX installation does not match the configured bridge family and NX major version.'
+    }
+    $actualMajor = Get-NxMajorVersion ([string]$candidate[0].files.nxopen.file_version)
+    if ($actualMajor -lt 11 -or $actualMajor -ne $configuredMajor) {
+        throw 'The selected NX installation does not match the configured bridge family and NX major version.'
+    }
+    if ($actualMajor -eq 11 -and $family -cne 'UG11') {
+        throw 'UG11 (NX 11) requires the UG11 bridge family.'
     }
     $startOptions = Get-NxStartOptions $configData.launch $nxPath
     if ((Split-Path -Leaf $startupPath) -ine 'startup') { throw 'startup_directory must identify the NX user directory startup subdirectory.' }
@@ -359,7 +371,8 @@ catch {
                 'nx_executable must identify ugraf.exe.',
                 'The configured NX shortcut is missing or invalid.',
                 'The NX shortcut no longer targets the selected ugraf.exe.',
-                'The selected NX installation does not match the configured bridge family and NXOpen file version.',
+                'The selected NX installation does not match the configured bridge family and NX major version.',
+                'UG11 (NX 11) requires the UG11 bridge family.',
                 'Bridge family and NXOpen version must be configured together.',
                 'Bridge family and NXOpen version must identify a supported build.',
                 'The helper and startup paths must belong to the selected bridge family.',

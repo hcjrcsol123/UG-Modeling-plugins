@@ -1,6 +1,6 @@
 # UG-Modeling-plugins V2 · Windows 安装与更新指南
 
-**UG-Modeling-plugins V2**（发布包 `UG-Modeling-plugins-2.0.0-v2.zip`，Runtime `2.0.0` / Plugin `2.0.0`）用于已有获授权 NX 的 64 位 Windows。`release.json` 记录双版本各自对应的 NXOpen 版本：**`NX2506`（`Full`，`2506.0.0.0`）** 与 **`UG11`（`UG11Direct`，`11.0.0.33`）**。安装器按本机实际发现的安装目录和 SDK 版本选择桥接；连接后用 `nx_get_capabilities` 确认所选版本与当前可用能力。
+**UG-Modeling-plugins V2**（发布包 `UG-Modeling-plugins-2.0.0-v2.zip`，Runtime `2.0.0` / Plugin `2.0.0`）用于已有获授权 NX 的 64 位 Windows。`release.json` 记录随包预编译的实机验证基线：**`NX2506`（`Full`，`2506.0.0.0`）** 与 **`UG11`（`UG11Direct`，`11.0.0.33`）**。安装器按宽松兼容策略支持 **NX 11 至 NX 2612+**（不再硬锁 4 段精确 `NXOpen.dll` 版本，同主版本月度更新自动放行，`find-nx-installations.ps1` / `install.ps1` / `config.py` / `start-nx-global.ps1` 均接受 `major >= 11` 且 `ugraf.exe` 与 `NXOpen.dll` 主版本一致的安装）；连接后用 `nx_get_capabilities` 确认所选版本与当前可用能力。
 
 当前 `UG11Direct` 与 `NX2506` 双版本同步放开全部 **48/48 个 MCP 工具**，适用于已保存、独立打开或当前活动的毫米 `.prt` 工作件（支持从空白工作件或含手工特征/导入实体的真实工程零件开始；UG11 暂不支持装配或带外部依赖的零件，独立 Journal 暂不支持 C# 脚本）：
 
@@ -18,7 +18,7 @@
 | 由谁提供 | 组件与用途 |
 | --- | --- |
 | 目标机预装 | 64 位 CPython 3.11+（`python.exe` 在 `PATH` 中，找不到合格版本时回退 `py.exe -3`，安装器与启动器会跳过未配置的 WindowsApps 占位别名并保留 `-I -B`；服务只用标准库）；PowerShell 7.x（`pwsh.exe` 在客户端 PATH 中，用于安装和 STDIO）；Windows PowerShell 5.1（用于启动 NX 和读取系统策略）。 |
-| 目标机预装 | .NET Framework 4.8 / 4.8.1；所选 UG11 或 NX2506 的 `NXBIN`、`managed` 运行库、有效许可及对应 Windows 运行组件。 |
+| 目标机预装 | .NET Framework 4.8 / 4.8.1；所选 NX 11–NX 2612+（实机验证基线：UG11 `11.0.0.33`、NX2506 `2506.0.0.0`）的 `NXBIN`、`managed` 运行库、有效许可及对应 Windows 运行组件。 |
 | 发布包 | `UG-Modeling-plugins-2.0.0-v2.zip` 根目录的 `install.ps1`、`release.json`、本指南；`app` 下包含 Python 服务、启动与诊断脚本、功能文档和 Codex 本地插件。 |
 | 发布包预编译 | 按 `NX2506` 与 `UG11` 双系列各自提供 `4 + 1` 共 5 项（合计 10 项二进制产物）：`app/native/<系列>/M2` 含 `M2Bridge.dll`、`M2Entry.dll`、`M2JsonlHelper.exe`、`ReferenceGeometryNative.dll` 4 项，`app/native/<系列>/nx-profile/startup/M2Startup.dll` 1 项。NXOpen 由目标机已安装的 NX 提供。 |
 
@@ -31,7 +31,7 @@ python.exe -I -B -c "import sys, struct; print(sys.version.split()[0], struct.ca
 # 若 PATH 中无可用 64 位 Python 3.11+（或命中 WindowsApps 占位别名），可改用：py.exe -3 -I -B -c "import sys, struct; print(sys.version.split()[0], struct.calcsize('P') * 8)"
 $PSVersionTable.PSVersion
 $report = & ./app/tools/diagnostics/find-nx-installations.ps1 | ConvertFrom-Json
-$report.candidates | Select-Object root, family, status
+$report.candidates | Select-Object root, family, major_version, recommended_bridge_family, status
 $nxRoot = Read-Host '请输入要使用的 NX 安装根目录（包含 NXBIN）'
 $installRoot = Join-Path $env:LOCALAPPDATA 'NX-Sketch-MCP'
 $icons = & ./app/tools/diagnostics/find-nx-launch-entries.ps1 -NxExe "$nxRoot/NXBIN/ugraf.exe" | ConvertFrom-Json
@@ -39,6 +39,8 @@ $icons.entries | Format-List name,path,argument_mode,working_directory
 $iconPath = Read-Host '请输入平时能启动建模功能的那个 .lnk 的完整路径'
 ./install.ps1 -NxRoot $nxRoot -InstallRoot $installRoot -LaunchShortcut $iconPath
 ```
+
+**桥接选择与兼容模式（`-BridgeFamily`）：** 默认为 `Auto`——`NX 11` 与 `NX 12–2412` 绑定随包 `UG11`（`UG11Direct`）桥接，`NX 2506` 与 `NX 2512/2606/2612+` 绑定随包 `NX2506`（`Full`）桥接（`NXOpen.dll` 为弱命名 `PublicKeyToken=null`，NX 2506–2612+ 保持 `.NET Framework 4.8`）。进阶用户可传 `-BridgeFamily UG11|NX2506`（UG11 / NX 11 不能强制使用 `NX2506` 桥接），或通过 `build-nx-bridge.ps1` + `build-reference-native.ps1` 编译目标 SDK 的 `NX<major>` 桥接。除实机验证基线 `11.0.0.33` 与 `2506.0.0.0` 外，其他版本均以**兼容模式**运行（未在本机逐一实机验证；若遇 API 移除或 `ReferenceGeometryNative.dll` 的 C++ `libufun` 结构体变化，请针对目标 NX SDK 重新编译）。
 
 **按日常建模入口选择启动方式。** 上述命令会查找直接指向所选 `ugraf.exe` 的桌面/开始菜单快捷方式，也可以指定自定义 `.lnk`。`argument_mode` 区分无参数（`none`）、`-nx`（`nx`）和自定义参数（`custom`）。不要选用 Viewer 等非建模图标；运行前启动器会核对快捷方式目标版本是否仍匹配。
 
@@ -97,13 +99,13 @@ $server = @{ command = $shellExe; args = @('-NoProfile','-NonInteractive','-File
 请根据我的 Windows 本机环境，为当前 AI 客户端自适配配置已解压/已安装的 UG-Modeling-plugins V2（2.0.0）：
 
 1. 检查本机环境（只读）：
-   - 运行 app/tools/diagnostics/find-nx-installations.ps1 识别 NX11 / NX2506 安装路径；多个候选时先向我确认目标版本。
+   - 运行 app/tools/diagnostics/find-nx-installations.ps1 识别 NX 11–NX 2612+ 安装路径（实机验证基线：UG11 11.0.0.33 / NX2506 2506.0.0.0；其余版本按兼容模式运行）；多个候选时先向我确认目标版本。
    - 运行 app/tools/diagnostics/find-nx-launch-entries.ps1 -NxExe "<NxRoot>\NXBIN\ugraf.exe" 查看日常建模快捷方式；若我直启则记录 -DirectLaunch（或 -DirectLaunch -NxMode），否则确认目标 .lnk。
    - 检查 64 位 CPython >= 3.11（按顺序检测 PATH 中的 python.exe，跳过未配置的 WindowsApps 占位别名；无合格项时检查 py.exe -3）、pwsh.exe（PowerShell 7）、Windows PowerShell 5.1 和 .NET Framework 4.8 系列。
    - 确认独立本地安装根（建议 %LOCALAPPDATA%\NX-Sketch-MCP；双版本共存请分目录）。
 
 2. 安装/更新运行时并离线自检：
-   - 用 PowerShell 7 在解压根目录运行 ./install.ps1（首装或更新均适用，按需传 -NxRoot、-InstallRoot 及启动入口参数）。
+   - 用 PowerShell 7 在解压根目录运行 ./install.ps1（首装或更新均适用，按需传 -NxRoot、-InstallRoot、启动入口参数及可选 -BridgeFamily Auto|UG11|NX2506）。
    - 对已有源码关联安装（installation.json 含匹配的 source_root），更新请改用仓库的 tools/install/install-local.ps1。
    - 使用检出的 64 位 Python >= 3.11 运行离线校验：
      <python> -I -B "<InstallRoot>\app\tools\verify-installed-package.py" "<InstallRoot>\app"

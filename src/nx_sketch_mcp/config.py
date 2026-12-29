@@ -16,6 +16,8 @@ DEFAULT_TIMEOUT_SECONDS = 45.0
 MIN_TIMEOUT_SECONDS = 0.1
 MAX_TIMEOUT_SECONDS = 300.0
 _PIPE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,128}$", re.ASCII)
+_BRIDGE_FAMILY = re.compile(r"^(?:UG11|NX\d+)$", re.ASCII)
+_VERSION_PATTERN = re.compile(r"^(\d+)(?:\.\d+){1,3}$", re.ASCII)
 _ALLOWED_KEYS = {"pipe_name", "token_file", "helper_path", "timeout_seconds", "launch"}
 _CONNECTION_KEYS = {"pipe_name", "token_file", "helper_path"}
 
@@ -47,6 +49,13 @@ class BridgeConfig:
     @property
     def configured(self) -> bool:
         return self.pipe_name is not None
+
+
+def _version_major(value: Any) -> int | None:
+    if not isinstance(value, str):
+        return None
+    match = _VERSION_PATTERN.fullmatch(value)
+    return int(match.group(1)) if match else None
 
 
 def _absolute_file_path(value: Any, field: str, *, must_exist: bool) -> Path:
@@ -105,7 +114,14 @@ def _launch_from_object(raw: Any) -> LaunchConfig:
         raise ConfigError("launch.nx_mode is a boolean for direct executable launches")
     family = raw.get("bridge_family", "NX2506")
     version = raw.get("nxopen_version", "2506.0.0.0")
-    if ("bridge_family" in raw) != ("nxopen_version" in raw) or family not in {"UG11", "NX2506"} or not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version):
+    version_major = _version_major(version)
+    if (
+        ("bridge_family" in raw) != ("nxopen_version" in raw)
+        or not isinstance(family, str)
+        or not _BRIDGE_FAMILY.fullmatch(family)
+        or version_major is None
+        or version_major < 11
+    ):
         raise ConfigError("launch.bridge_family and launch.nxopen_version must identify a supported bridge build")
     return LaunchConfig(nx_executable, startup_directory, timeout, shortcut, nx_mode, family, version)
 
@@ -176,8 +192,29 @@ def load_config(path: str | Path) -> BridgeConfig:
             report = loads_unique(result.stdout.decode("utf-8-sig"))
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise ConfigError("Could not identify the configured NX installation. Check PowerShell 7 and launch.nx_executable.") from exc
-        if report["result"] != "selected" or report["candidates"][0]["family"] != config.launch.bridge_family or report["candidates"][0]["files"]["nxopen"]["file_version"] != config.launch.nxopen_version or (
-            Path(report["candidates"][0]["files"]["ugraf"]["path"]) != executable
-        ):
-            raise ConfigError("The selected NX installation does not match the configured bridge family and NXOpen file version.")
+        if report.get("result") != "selected":
+            raise ConfigError("The selected NX installation does not match the configured bridge family and NX major version.")
+        candidates = report.get("candidates")
+        selected_root = report.get("selected_root")
+        candidate = None
+        if isinstance(candidates, list):
+            if isinstance(selected_root, str):
+                target = selected_root.casefold()
+                candidate = next(
+                    (
+                        item for item in candidates
+                        if isinstance(item, dict) and isinstance(item.get("root"), str) and item["root"].casefold() == target
+                    ),
+                    None,
+                )
+            if candidate is None and candidates and isinstance(candidates[0], dict):
+                candidate = candidates[0]
+        if candidate is None or Path(candidate["files"]["ugraf"]["path"]) != executable:
+            raise ConfigError("The selected NX installation does not match the configured bridge family and NX major version.")
+        actual_major = _version_major(candidate["files"]["nxopen"].get("file_version"))
+        configured_major = _version_major(config.launch.nxopen_version)
+        if actual_major is None or actual_major < 11 or configured_major != actual_major:
+            raise ConfigError("The selected NX installation does not match the configured bridge family and NX major version.")
+        if actual_major == 11 and config.launch.bridge_family != "UG11":
+            raise ConfigError("UG11 (NX 11) requires bridge_family='UG11'.")
     return config

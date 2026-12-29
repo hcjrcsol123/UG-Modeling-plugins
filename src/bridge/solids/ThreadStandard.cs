@@ -55,10 +55,13 @@ public static class F14ThreadStandard
             if (!Path.IsPathRooted(standardDirectory) || Path.GetPathRoot(standardDirectory).Length < 3)
                 throw new InvalidOperationException("Thread standard directory must be absolute.");
 #if UG11_DIRECT || UG11_NATIVE_TRIAL || UG11_EXPERIMENTAL
-            string path = Path.GetFullPath(Path.Combine(standardDirectory, "nx502_Threaded_Hole_Standard.xml"));
+            string primaryPath = Path.GetFullPath(Path.Combine(standardDirectory, "nx502_Threaded_Hole_Standard.xml"));
+            string fallbackPath = Path.GetFullPath(Path.Combine(standardDirectory, "NX_Thread_Standard.xml"));
 #else
-            string path = Path.GetFullPath(Path.Combine(standardDirectory, "NX_Thread_Standard.xml"));
+            string primaryPath = Path.GetFullPath(Path.Combine(standardDirectory, "NX_Thread_Standard.xml"));
+            string fallbackPath = Path.GetFullPath(Path.Combine(standardDirectory, "nx502_Threaded_Hole_Standard.xml"));
 #endif
+            string path = File.Exists(primaryPath) ? primaryPath : (File.Exists(fallbackPath) ? fallbackPath : primaryPath);
             XmlReaderSettings settings = new XmlReaderSettings();
             settings.DtdProcessing = DtdProcessing.Prohibit;
             settings.XmlResolver = null;

@@ -5,10 +5,16 @@ param(
     [string]$InstallRoot = '',
     [string]$LaunchShortcut = '',
     [switch]$DirectLaunch,
-    [switch]$NxMode
+    [switch]$NxMode,
+    [string]$BridgeFamily = 'Auto'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ([string]::IsNullOrWhiteSpace($BridgeFamily) -or $BridgeFamily -ieq 'Auto') { $BridgeFamily = 'Auto' }
+$bridgeFamilyRequested = ($BridgeFamily -cne 'Auto')
+if ($bridgeFamilyRequested -and $BridgeFamily -cnotmatch '^(?:UG11|NX[0-9]+)$') {
+    throw 'BridgeFamily must be Auto, UG11, or NX<major> (e.g. NX2506).'
+}
 if ($LaunchShortcut -and $DirectLaunch) { throw 'Choose either LaunchShortcut or DirectLaunch.' }
 if ($NxMode -and -not $DirectLaunch) { throw 'NxMode is only valid with DirectLaunch.' }
 if ([string]::IsNullOrWhiteSpace($InstallRoot)) {
@@ -34,11 +40,23 @@ $discovery = Join-Path $packageApp 'tools/diagnostics/find-nx-installations.ps1'
 $selection = (& $discovery -NxRoot @($NxRoot) -SelectRoot $NxRoot | Out-String) | ConvertFrom-Json
 if ($selection.result -ne 'selected') { throw ('NX selection failed: ' + $selection.result + '. ' + $selection.reason) }
 $candidate = @($selection.candidates | Where-Object { $_.root -ieq $selection.selected_root })[0]
-if ($candidate.family -notin @('NX2506','UG11')) { throw 'Selected NX family is not supported; no installation was changed.' }
-$family = [string]$candidate.family
+$actualNxOpenVersion = [string]$candidate.files.nxopen.file_version
+$nxMajor = if ($actualNxOpenVersion -match '^([0-9]+)(?:\.[0-9]+){1,3}$') { [int]$Matches[1] } else { 0 }
+if ($candidate.status -ne 'identified' -or $nxMajor -lt 11) { throw 'Selected NX installation is not supported (requires NX 11 or later with matching ugraf/NXOpen major version); no installation was changed.' }
+if ($bridgeFamilyRequested) {
+    if ($nxMajor -eq 11 -and $BridgeFamily -cne 'UG11') { throw 'UG11 (NX 11) requires the UG11 bridge; use -BridgeFamily Auto or UG11.' }
+    $family = $BridgeFamily
+} elseif ($release.families.PSObject.Properties[[string]$candidate.family]) {
+    $family = [string]$candidate.family
+} elseif ($nxMajor -ge 2506) {
+    $family = 'NX2506'
+} else {
+    $family = 'UG11'
+}
 $versionProperty = $release.families.PSObject.Properties[$family]
-if (-not $versionProperty -or [string]$versionProperty.Value -ne [string]$candidate.files.nxopen.file_version) { throw 'Selected NXOpen file version does not match this bridge build; no installation was changed.' }
-$sdkVersion = [string]$versionProperty.Value
+if (-not $versionProperty) { throw "Selected bridge family '$family' is not bundled in this release package; no installation was changed." }
+$builtSdkVersion = [string]$versionProperty.Value
+$sdkVersion = $actualNxOpenVersion
 $selectedExe = [IO.Path]::GetFullPath([string]$candidate.files.ugraf.path)
 function Resolve-SupportedPython {
     $probe = 'import sys; sys.exit(0 if sys.version_info >= (3, 11) and sys.maxsize > 2**32 else 1)'
@@ -102,7 +120,7 @@ $stageApp = Join-Path $stage 'app'
 $backupRoot = Join-Path $stage 'backup'
 $journalPath = Join-Path $stage 'transaction.json'
 $applied = [Collections.Generic.List[object]]::new()
-$lock = $null; $launchMutex = $null; $mutexAcquired = $false; $journalGate = $null; $cleanup = $true; $sessionDir = $null; $sessionCreated = $false; $existing = $true; $newAppCreated = $false; $newAppPlanned = $false
+$lock = $null; $launchMutex = $null; $mutexAcquired = $false; $journalGate = $null; $cleanup = $true; $sessionDir = $null; $sessionCreated = $false; $existing = $true; $isLegacyA2 = $false; $newAppCreated = $false; $newAppPlanned = $false
 function Write-Journal {
     $temporaryJournal = Join-Path $stage 'transaction.json.tmp'
     [IO.File]::WriteAllText($temporaryJournal, (@{entries=@($applied.ToArray()); installation_root=$install; first_install=(-not $existing); new_app_planned=$newAppPlanned; session_dir=$sessionDir} | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
@@ -164,10 +182,36 @@ try {
                 $tokenPath.Equals((Join-Path $install 'README.md'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Existing token overlaps managed files; preserve and relocate it before updating.' }
             Assert-NoReparse $tokenPath
         }
-        $launch = $config.PSObject.Properties['launch']
-        if ($launch -and $launch.Value -and $launch.Value.PSObject.Properties['nx_executable'] -and
-            -not [string]::Equals([IO.Path]::GetFullPath([string]$launch.Value.nx_executable),$selectedExe,[StringComparison]::OrdinalIgnoreCase)) {
+        $oldLaunch = $config.PSObject.Properties['launch']
+        if ($oldLaunch -and $oldLaunch.Value -and $oldLaunch.Value.PSObject.Properties['nx_executable'] -and
+            -not [string]::Equals([IO.Path]::GetFullPath([string]$oldLaunch.Value.nx_executable),$selectedExe,[StringComparison]::OrdinalIgnoreCase)) {
             throw 'Existing launch configuration selects a different NX executable; preserve it and select the configured NX root.'
+        }
+        $helperProp = $config.PSObject.Properties['helper_path']
+        $startupProp = if ($oldLaunch -and $oldLaunch.Value) { $oldLaunch.Value.PSObject.Properties['startup_directory'] } else { $null }
+        $isLegacyA2 = [bool]($oldLaunch -and $oldLaunch.Value -and $helperProp -and $startupProp -and
+            [string]::Equals([string]$helperProp.Value,(Join-Path $app 'workspace/build/current/M2/M2JsonlHelper.exe'),[StringComparison]::OrdinalIgnoreCase) -and
+            [string]::Equals([string]$startupProp.Value,(Join-Path $app 'nx-profile/startup'),[StringComparison]::OrdinalIgnoreCase))
+        if (-not $isLegacyA2) {
+            $bf = if ($oldLaunch -and $oldLaunch.Value) { $oldLaunch.Value.PSObject.Properties['bridge_family'] } else { $null }
+            $preservedFamily = if ($oldLaunch -and $oldLaunch.Value) {
+                if ($bf -and -not [string]::IsNullOrWhiteSpace([string]$bf.Value)) { [string]$bf.Value } else { 'NX2506' }
+            } else { '' }
+            if ($bridgeFamilyRequested) {
+                if ([string]::IsNullOrWhiteSpace($preservedFamily)) {
+                    throw 'Existing configuration has no launch profile. Omit -BridgeFamily to preserve manual configuration, or migrate the configuration separately.'
+                }
+                if ($preservedFamily -cne $BridgeFamily) {
+                    throw 'The requested BridgeFamily differs from the preserved existing configuration; inspect it before changing the bridge family.'
+                }
+            } elseif (-not [string]::IsNullOrWhiteSpace($preservedFamily)) {
+                $family = $preservedFamily
+                $versionProperty = $release.families.PSObject.Properties[$family]
+                if (-not $versionProperty -or $versionProperty.Name -cne $family) {
+                    throw "Preserved bridge family '$family' is not bundled in this release package; no installation was changed."
+                }
+                $builtSdkVersion = [string]$versionProperty.Value
+            }
         }
     } else {
         $configPath = Join-Path $install 'mcp-config.json'
@@ -200,6 +244,10 @@ try {
                 throw 'The requested launch choice differs from the preserved existing configuration; inspect it before changing the launch profile.'
             }
         }
+    }
+    $isVerifiedExact = ([string]$candidate.family -ceq $family -and $actualNxOpenVersion -ceq $builtSdkVersion)
+    if (-not $isVerifiedExact) {
+        Write-Warning ("Compatibility mode: target NX $nxMajor ($actualNxOpenVersion) will use prebuilt $family bridge (built against $builtSdkVersion). Verified baselines are UG11 (11.0.0.33) and NX2506 (2506.0.0.0); if an API mismatch occurs, rebuild from source against the target NX SDK.")
     }
     [IO.Directory]::CreateDirectory($stageApp) | Out-Null
     [IO.Directory]::CreateDirectory($backupRoot) | Out-Null
@@ -282,9 +330,7 @@ try {
         Apply-File $stagedConfig $configPath 'mcp-config.json'
         $metadata | Add-Member -NotePropertyName mcp_config -NotePropertyValue $configPath
     }
-    if ($existing -and $config.PSObject.Properties['launch'] -and $config.launch -and
-        [string]::Equals([string]$config.helper_path,(Join-Path $app 'workspace/build/current/M2/M2JsonlHelper.exe'),[StringComparison]::OrdinalIgnoreCase) -and
-        [string]::Equals([string]$config.launch.startup_directory,(Join-Path $app 'nx-profile/startup'),[StringComparison]::OrdinalIgnoreCase)) {
+    if ($existing -and $isLegacyA2) {
         if ($family -ne 'NX2506') { throw 'Legacy bridge configuration requires NX2506.' }
         # Retain the actual pre-upgrade configuration for a deliberate A2 rollback.
         $configBackup = $configPath + '.pre-a3-' + [guid]::NewGuid().ToString('N') + '.bak'
@@ -318,7 +364,8 @@ try {
     $stagedMetadata = Join-Path $stage 'installation.json'
     [IO.File]::WriteAllText($stagedMetadata,($metadata | ConvertTo-Json -Depth 30),[Text.UTF8Encoding]::new($false))
     Apply-File $stagedMetadata $metadataPath 'installation.json'
-    Write-Output ('Installed UG-Modeling-plugins V2 version ' + $release.version + '; offline MCP verification passed; native execution not run. Client registration is separate.')
+    $compatNote = if ($isVerifiedExact) { "bridge: $family" } else { "bridge: $family (compatibility mode for NX $nxMajor / $actualNxOpenVersion, built against $builtSdkVersion)" }
+    Write-Output ('Installed UG-Modeling-plugins V2 version ' + $release.version + '; ' + $compatNote + '; offline MCP verification passed; native execution not run. Client registration is separate.')
 } catch {
     $failure = $_
     $rollbackErrors = [Collections.Generic.List[string]]::new()

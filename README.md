@@ -2,7 +2,7 @@
 
 ## 项目导航
 
-UG-Modeling-plugins V2（Runtime `2.0.0` / Plugin `2.0.0`）通过本机 STDIO 连接 AI 客户端，通过 NXOpen 桥接 Siemens NX，面向 **NX2506 (`Full`, `2506.0.0.0`)** 与 **UG11 (`UG11Direct`, `11.0.0.33`)** 提供双版本全量对齐的 **48 项** MCP 工具。建模对象由用户的任务和当前 NX 工作零件决定；处理 STEP（`.stp` 或 `.step`）模型时，先在 NX 中打开或导入文件，再读取实体和几何并选择合适的建模操作。
+UG-Modeling-plugins V2（Runtime `2.0.0` / Plugin `2.0.0`）通过本机 STDIO 连接 AI 客户端，通过 NXOpen 桥接 Siemens NX，实机验证基线为 **NX2506 (`Full`, `2506.0.0.0`)** 与 **UG11 (`UG11Direct`, `11.0.0.33`)**，提供双版本全量对齐的 **48 项** MCP 工具；同时支持 **NX 11 至 NX 2612+** 宽松兼容模式（详见[版本兼容策略](#版本兼容策略nx-11--nx-2612)）。建模对象由用户的任务和当前 NX 工作零件决定；处理 STEP（`.stp` 或 `.step`）模型时，先在 NX 中打开或导入文件，再读取实体和几何并选择合适的建模操作。
 
 | 要做的事 | 入口 |
 | --- | --- |
@@ -51,6 +51,14 @@ UG-Modeling-plugins V2（Runtime `2.0.0` / Plugin `2.0.0`）通过本机 STDIO �
 
 ## 环境与构建
 
+### 版本兼容策略（NX 11 – NX 2612+）
+
+- **实机验证基线**：`UG11 (11.0.0.33)`（`UG11Direct`）与 `NX2506 (2506.0.0.0)`（`Full`）。
+- **宽松版本校验**：不再硬锁 4 段精确 `NXOpen.dll` 版本号；同主版本月度更新自动放行，`find-nx-installations.ps1`、`install.ps1`、`config.py` 与 `start-nx-global.ps1` 均接受 `major >= 11` 且 `ugraf.exe` 与 `NXOpen.dll` 主版本一致的安装。
+- **默认桥接路由（`install.ps1 -BridgeFamily Auto`，默认）**：`NX 11` 与 `NX 12–2412` 默认绑定随包 `UG11`（`UG11Direct`）桥接；`NX 2506` 与 `NX 2512/2606/2612+` 默认绑定随包 `NX2506`（`Full`）桥接（`NXOpen.dll` 为弱命名 `PublicKeyToken=null`，且 NX 2506–2612+ 保持 `.NET Framework 4.8`）。进阶用户可通过 `-BridgeFamily UG11|NX2506` 覆盖（UG11 / NX 11 不能强制使用 `NX2506` 桥接），或使用 `build-nx-bridge.ps1` + `build-reference-native.ps1` 按目标 SDK 自编 `NX<major>` 桥接。
+- **兼容模式说明**：除 `11.0.0.33` 与 `2506.0.0.0` 外，其他版本均以**兼容模式**运行（未在本机逐一实机验证）。若中间或更新版 NX 移除了已弃用 API 或改动了 `ReferenceGeometryNative.dll` 依赖的 C++ `libufun` 结构体，请针对目标 NX SDK 重新编译桥接。
+- **NX 2612 共存提示**：在 NX 2612（Designcenter 2612）上，本插件（本机 Named-Pipe/STDIO）与 Siemens 官方 Designcenter MCP Server 不冲突，可使用不同的 MCP 服务名共存（避免同时对同一已打开零件并发写入）。
+
 发布包用户直接使用预编译桥接，目标机需预装 64 位 Python 3.11 及以上（CPython 3.11+；安装器与启动器会按顺序检查 `PATH` 中可用的 `python.exe`，跳过未配置的 WindowsApps 占位别名，若未找到则回退 `py.exe -3`，并保留 `-I -B`）、PowerShell 7.x、Windows PowerShell 5.1、.NET Framework 4.8 系列及所选的匹配 NX 和许可。开发机另需匹配的 NXOpen/UGOPEN SDK 与 C#、C++ 编译工具。
 
 在仓库根目录，以本机 NX 根目录替换示例路径（`NX2506` 与 `UG11` 必须使用不同的输出目录）：
@@ -85,7 +93,7 @@ $report = ./tools/diagnostics/find-nx-installations.ps1 -NxRoot $roots -SelectRo
 $report | Select-Object result, selected_root
 ```
 
-输出为 JSON：`selected`（附 `selected_root`）、`selection_required`（多候选，配合 `-SelectRoot`）、`not_found` 或 `installation_unconfirmed` / `selection_unconfirmed`（查看 `candidates[].missing`、`files` 与 `reason`）。检测读取 `ugraf.exe`、`run_journal.exe`、`NXOpen.dll`、`NXOpen.UF.dll`、`NXOpen.Utilities.dll` 和 `NXOpenUI.dll`；具体操作许可由所选 NX 会话的实际调用确认。
+输出为 JSON：`selected`（附 `selected_root`）、`selection_required`（多候选，配合 `-SelectRoot`）、`not_found` 或 `installation_unconfirmed` / `selection_unconfirmed`（查看 `candidates[].missing`、`files` 与 `reason`）。检测读取 `ugraf.exe`、`run_journal.exe`、`NXOpen.dll`、`NXOpen.UF.dll`、`NXOpen.Utilities.dll` 和 `NXOpenUI.dll`，凡 `major >= 11` 且 `ugraf.exe` 与 `NXOpen.dll` 主版本一致即视为已识别（附 `major_version` 与 `recommended_bridge_family`）；具体操作许可由所选 NX 会话的实际调用确认。
 
 | 观察到的结果 | 如何处理 |
 | --- | --- |
@@ -134,7 +142,7 @@ pwsh -NoProfile -File tools/install/install-local.ps1 -BuildRoot $BridgeBuild -V
 请根据我的 Windows 本机环境，为当前 AI 客户端自适配配置 UG-Modeling-plugins V2（2.0.0，48 项 NX 建模 MCP 工具）：
 
 1. 检查本机环境（只读）：
-   - 运行 tools/diagnostics/find-nx-installations.ps1（安装版位于 app/tools/diagnostics/）识别本机 NX11 / NX2506 目录；多版本先向我确认目标版本。
+   - 运行 tools/diagnostics/find-nx-installations.ps1（安装版位于 app/tools/diagnostics/）识别本机 NX 11–NX 2612+ 目录（实机验证基线：UG11 11.0.0.33 / NX2506 2506.0.0.0；其余版本按兼容模式绑定，默认 -BridgeFamily Auto）；多版本先向我确认目标版本。
    - 运行 find-nx-launch-entries.ps1 -NxExe "<NxRoot>\NXBIN\ugraf.exe" 查看日常启动入口；直启则记录 -DirectLaunch / -NxMode，否则确认 .lnk 路径。
    - 检查 64 位 CPython >= 3.11（跳过 WindowsApps 占位别名；无合格项时检查 py.exe -3）、PowerShell 7（pwsh.exe）、Windows PowerShell 5.1 与 .NET Framework 4.8 系列。
    - 确认独立本地安装根（建议 %LOCALAPPDATA%\NX-Sketch-MCP；双版本共存请分目录区分 UG11 与 NX2506）。
