@@ -14,7 +14,8 @@ public sealed partial class M2OpenModelAdapter
     private static string F18Inventory(Part part, string excludedCurveTag)
     { return F18Inventory(part, excludedCurveTag, true); }
 
-    private static string F18Inventory(Part part, string excludedCurveTag, bool includeSketchSupport)
+    private static string F18Inventory(Part part, string excludedCurveTag, bool includeSketchSupport,
+        Dictionary<string, string> afterToBeforeJids = null)
     {
         Dictionary<string, object> records = new Dictionary<string, object>(StringComparer.Ordinal);
         foreach (Expression e in part.Expressions)
@@ -48,7 +49,7 @@ public sealed partial class M2OpenModelAdapter
                 records.Add("S:"+face.Tag,new object[]{body.Tag.ToString(),face.JournalIdentifier,type,point,direction,bounds,radius,rd,norm,edges.ToArray()});
             }
         }
-        records.Add("geometry", includeSketchSupport ? CaptureFullGeometry(part) : CaptureFullGeometryWithoutSupport(part));
+        records.Add("geometry", includeSketchSupport ? CaptureFullGeometry(part, afterToBeforeJids) : CaptureFullGeometryWithoutSupport(part, afterToBeforeJids));
         Dictionary<string, M3SketchProjectionCurveState> curves=CaptureM3SketchProjectionCurveInventory(part);
         if(excludedCurveTag!=null && !curves.Remove(excludedCurveTag))throw new M2ModelException("MODEL_READ_FAILED","excluded curve is missing from inventory");
         records.Add("curves", M3SketchProjectionCurveInventoryText(curves));

@@ -1,4 +1,4 @@
-# Update one existing installation after staged offline MCP verification.
+# Update one existing UG-Modeling-plugins V2 installation after staged offline MCP verification.
 # This script does not create a client registration, launch/stop NX, or change credentials.
 param([string]$InstallRoot = '', [string]$Version = '', [string]$BuildRoot = '', [switch]$CleanReplace)
 $ErrorActionPreference = 'Stop'
@@ -141,7 +141,7 @@ function Verify-App([string]$path) {
     $out = & $python.Exe @pythonArgs -I -B (Join-Path $projectRoot 'tools/install/verify-installed-package.py') $path
     if ($LASTEXITCODE -ne 0) { throw 'Offline MCP verification failed.' }
     $result = ($out | Out-String) | ConvertFrom-Json
-    if ($result.installed_stdio -ne 'PASS' -or $result.native_execution -ne 'NOT_RUN') { throw 'Invalid offline MCP verification result.' }
+    if ($result.installed_stdio -ne 'PASS' -or $result.native_execution -ne 'NOT_RUN' -or [string]::IsNullOrWhiteSpace([string]$result.version)) { throw 'Invalid offline MCP verification result.' }
     return $result
 }
 try {
@@ -241,7 +241,7 @@ try {
     $metadata | Add-Member -NotePropertyName version -NotePropertyValue $Version -Force
     $metadata | Add-Member -NotePropertyName updated_utc -NotePropertyValue ([DateTime]::UtcNow.ToString('o')) -Force
     [IO.File]::WriteAllText($metadataPath,($metadata | ConvertTo-Json -Depth 30),[Text.UTF8Encoding]::new($false))
-    Write-Output ('Installed version ' + $Version + '; managed files=' + $files.Count + '; offline MCP verification passed; native execution not run. Reconnect MCP; no NX hot reload.')
+    Write-Output ('Installed UG-Modeling-plugins V2 version ' + $Version + '; tools=' + $installedSmoke.tool_count + '; managed files=' + $files.Count + '; offline MCP verification passed; native execution not run. Reconnect MCP; no NX hot reload.')
 } catch {
     $failure = $_
     $rollbackErrors = [Collections.Generic.List[string]]::new()

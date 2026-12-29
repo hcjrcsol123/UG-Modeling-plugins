@@ -12,8 +12,9 @@ public sealed partial class M2OpenModelAdapter
     private static string F19Inventory(Part part)
     { return M2Json.CanonicalText(new object[] { F18Inventory(part), F19PlaneInventory(part), F19DatumInventory(part) }); }
 
-    private static string F19Inventory(Part part, string excludedCurveTag)
-    { return M2Json.CanonicalText(new object[] { F18Inventory(part,excludedCurveTag), F19PlaneInventory(part), F19DatumInventory(part) }); }
+    private static string F19Inventory(Part part, string excludedCurveTag,
+        Dictionary<string, string> afterToBeforeJids = null)
+    { return M2Json.CanonicalText(new object[] { F18Inventory(part, excludedCurveTag, true, afterToBeforeJids), F19PlaneInventory(part, afterToBeforeJids), F19DatumInventory(part) }); }
 
     private static string F19DatumInventory(Part part)
     {
@@ -29,7 +30,7 @@ public sealed partial class M2OpenModelAdapter
         return M2Json.CanonicalText(datums);
     }
 
-    private static string F19PlaneInventory(Part part)
+    private static string F19PlaneInventory(Part part, Dictionary<string, string> afterToBeforeJids = null)
     {
         List<object> planes = new List<object>();
         foreach (Plane p in part.Planes.ToArray())
@@ -39,7 +40,12 @@ public sealed partial class M2OpenModelAdapter
             foreach(NXObject item in geometry)
             {
                 if(item==null)throw new InvalidOperationException("plane geometry reference is null");
-                references.Add(new object[]{item.Tag.ToString(),item.JournalIdentifier,item.GetType().FullName});
+                string itemJid = item.JournalIdentifier;
+                string remappedJid;
+                if (afterToBeforeJids != null && !String.IsNullOrEmpty(itemJid) &&
+                    afterToBeforeJids.TryGetValue(itemJid, out remappedJid))
+                    itemJid = remappedJid;
+                references.Add(new object[]{item.Tag.ToString(),itemJid,item.GetType().FullName});
             }
             Expression expression=p.Expression, offset=p.OffsetExpression;
             planes.Add(new object[] { p.Tag.ToString(), p.JournalIdentifier, F16Point(p.Origin),

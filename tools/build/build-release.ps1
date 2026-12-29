@@ -1,16 +1,23 @@
-# Assemble an offline Windows release from prepared per-family bridge builds.
+# Assemble an offline Windows release for UG-Modeling-plugins V2 (runtime 2.0.0, plugin 2.0.0) from prepared NX2506 Full and UG11 UG11Direct bridge builds.
 param(
     [Parameter(Mandatory=$true)][string]$BuildRoot,
-    [Parameter(Mandatory=$true)][string]$OutputZip,
+    [string]$OutputZip = '',
     [Parameter(Mandatory=$true)][string]$NxOpenVersion,
     [Parameter(Mandatory=$true)][string]$Ug11BuildRoot,
     [Parameter(Mandatory=$true)][string]$Ug11NxOpenVersion
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+$brand = 'UG-Modeling-plugins V2'
+$expectedVersion = '2.0.0'
+$expectedToolCount = 48
+$defaultZipName = 'UG-Modeling-plugins-2.0.0-v2.zip'
 $project = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
 $build = (Resolve-Path -LiteralPath $BuildRoot).Path
 $ug11Build = (Resolve-Path -LiteralPath $Ug11BuildRoot).Path
+if ([string]::IsNullOrWhiteSpace($OutputZip)) {
+    $OutputZip = Join-Path $project ('artifacts/releases/' + $defaultZipName)
+}
 $output = [IO.Path]::GetFullPath($OutputZip)
 if ([string]::Equals($build,$ug11Build,[StringComparison]::OrdinalIgnoreCase)) { throw 'NX2506 and UG11 require separate bridge build roots.' }
 function Read-BridgeBuild([string]$root,[string]$family,[string]$expectedVersion) {
@@ -20,8 +27,8 @@ function Read-BridgeBuild([string]$root,[string]$family,[string]$expectedVersion
     if ($record.schema_version -ne 1 -or $record.bridge_family -cne $family -or
         [string]$record.nxopen_version -cne $expectedVersion) { throw "Bridge build metadata does not match $family and the requested SDK file version." }
     if (($family -eq 'NX2506' -and $record.build_flavor -cne 'Full') -or
-        ($family -eq 'UG11' -and $record.build_flavor -cnotin @('UG11Minimum','UG11ReadOnly','UG11Direct'))) {
-        throw "Unsupported bridge build flavor for $family."
+        ($family -eq 'UG11' -and $record.build_flavor -cne 'UG11Direct')) {
+        throw "UG-Modeling-plugins V2 requires NX2506 Full and UG11 UG11Direct bridge builds; got $($record.build_flavor) for $family."
     }
     return $record
 }
@@ -107,13 +114,19 @@ try {
     $result = & $python @pythonArgs -I -B (Join-Path $stage 'app/tools/verify-installed-package.py') (Join-Path $stage 'app')
     if ($LASTEXITCODE -ne 0) { throw 'Staged offline MCP verification failed.' }
     $smoke = ($result | Out-String) | ConvertFrom-Json
-    if ($smoke.installed_stdio -ne 'PASS' -or $smoke.native_execution -ne 'NOT_RUN' -or -not $smoke.version) { throw 'Invalid staged verification result.' }
+    if ($smoke.installed_stdio -ne 'PASS' -or $smoke.native_execution -ne 'NOT_RUN' -or
+        [string]$smoke.version -cne $expectedVersion -or [int]$smoke.tool_count -ne $expectedToolCount) {
+        throw "Invalid staged V2 verification result (expected version=$expectedVersion, tools=$expectedToolCount)."
+    }
     $plugin = Get-Content -LiteralPath (Join-Path $stage 'app/codex-marketplace/plugins/nx-sketch-mcp/plugin.json') -Raw -Encoding utf8 | ConvertFrom-Json
-    $manifest = [ordered]@{schema_version=2;version=[string]$smoke.version;codex_plugin_version=[string]$plugin.version;families=[ordered]@{NX2506=[string]$nxBuildRecord.nxopen_version;UG11=[string]$ugBuildRecord.nxopen_version};bridge_flavors=[ordered]@{NX2506=[string]$nxBuildRecord.build_flavor;UG11=[string]$ugBuildRecord.build_flavor}}
+    if ([string]$plugin.version -cne $expectedVersion) {
+        throw "Plugin version mismatch: expected $expectedVersion, got $($plugin.version)."
+    }
+    $manifest = [ordered]@{schema_version=2;brand=$brand;version=[string]$smoke.version;codex_plugin_version=[string]$plugin.version;families=[ordered]@{NX2506=[string]$nxBuildRecord.nxopen_version;UG11=[string]$ugBuildRecord.nxopen_version};bridge_flavors=[ordered]@{NX2506=[string]$nxBuildRecord.build_flavor;UG11=[string]$ugBuildRecord.build_flavor}}
     [IO.File]::WriteAllText((Join-Path $stage 'release.json'),($manifest | ConvertTo-Json),[Text.UTF8Encoding]::new($false))
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($stage,$output,[IO.Compression.CompressionLevel]::Optimal,$false)
-    Write-Output ("Release: $output; version: $($smoke.version); tools: $($smoke.tool_count); offline STDIO: PASS; native execution: NOT_RUN")
+    Write-Output ("Release: $output; brand: $brand; version: $($smoke.version); plugin: $($plugin.version); tools: $($smoke.tool_count); offline STDIO: PASS; native execution: NOT_RUN")
 } finally {
     if (Test-Path -LiteralPath $stage) {
         $resolved = (Resolve-Path -LiteralPath $stage).Path

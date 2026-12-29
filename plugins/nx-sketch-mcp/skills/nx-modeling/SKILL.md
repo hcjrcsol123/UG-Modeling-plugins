@@ -1,39 +1,78 @@
 ---
 name: nx-modeling
-description: Set up the local Siemens NX (NX2506) or UG11 connection, inspect the work part or imported STEP, and build or reconstruct authorized NX models following flexible manual engineering habits with simplified, editable feature history, default plain numeric constant dimensions, optional Chinese feature-tree naming, and verified parameters.
+description: Connect to local Siemens NX (NX2506 Full) or UG11 (UG11Direct) via UG-Modeling-plugins V2 (2.0.0, 48 tools), inspect the work part or imported STEP, and build or edit models with flexible manual engineering habits, default plain numeric constant dimensions, semantic Chinese feature-tree naming, real-time viewport refresh, one-step execution, and safe session return.
 ---
 
-# NX 建模与会话交还
+# NX 建模与会话交还（UG-Modeling-plugins V2 / 2.0.0）
 
-## 选择安装和准备连接
+本技能适用于 **UG-Modeling-plugins V2（Runtime `2.0.0` / Plugin `2.0.0`，共 48 个 MCP 工具）**，支持 **NX2506 (`Full`, `2506.0.0.0`)** 与 **UG11 (`UG11Direct`, `11.0.0.33`)** 双版本同等功能开放。
 
-1. 向用户确认本次用哪套 NX、哪个 Windows 用户的日常建模启动入口，以及是否允许启动 NX。共存时按实际安装与用户选择确定目标。安装与插件加载步骤见随包 Windows 首装指南。需要切换版本或安装根时，先归还并由用户保存、正常退出所用会话，再启用指向另一套安装的插件配置。
-2. 首装时用包内 `find-nx-installations.ps1` 查找安装，核对所选 NX 与发布包的 NXOpen 文件版本。用 `find-nx-launch-entries.ps1` 查找直接指向该 `ugraf.exe` 的日常建模快捷方式。保留它的原始参数和工作目录。只有用户确认其日常方式是直启时才选择相应直启模式。企业包装器或特殊许可环境请部署管理员确认等效入口。
-3. 经用户请求或授权准备连接时，调用插件的 `nx_ensure_ready`。它可启动专用 NX 或复用已连接的目标，所有权仍在用户手中。返回 `READY` 后用 `nx_bridge_status` 和必要的 `nx_bridge_ping` 核对目标桥接，再查询 `nx_get_capabilities`，确认实际版本、适配器、操作、几何、单位及约束范围。工具发现只说明接口可见。适配器加载与可执行状态以本次会话返回为准，具体操作的许可结果以 NX 返回为准。
+## 选择安装与准备连接
 
-## 从当前工作件确定设计意图
+1. 向用户确认本次使用的 NX/UG11 安装、日常建模启动入口，以及是否允许启动 NX。共存环境下按用户选择锁定目标。首装时可用包内 `find-nx-installations.ps1` 与 `find-nx-launch-entries.ps1` 核对安装根、NXOpen 版本和日常启动快捷方式（保留原始参数与工作目录）。切换版本或安装根时，先 `nx_return` 归还并由用户保存、正常退出当前会话。
+2. 调用 `nx_ensure_ready` 准备连接（默认仅本机 IPC，绝不暴露到公网）。返回 `READY` 后，用 `nx_bridge_status` / `nx_bridge_ping` 与 `nx_get_capabilities` 确认实际版本、适配器状态、操作范围与单位。工具可见不代表当前零件或当前许可一定可执行，具体结果以桥接返回为准。
+3. V2 运行底座默认操作超时 `45s`（上限 `300s`），IPC 信封上限 `512KiB`，桥接派发上限 `180s`；并保持 **R23 三条安全底线**：NX 主 STA 线程单飞队列串行派发、双 SDK 独立编译与 UG11 底层适配（UG11 独立 Journal 保持 Python 3.4 批处理，不强塞 `ugraf.exe` 主线程）、PID/`session_epoch` 窗口校验与单特征失败自动 `UndoToMark` 回滚。
 
-1. 在选定的 NX 窗口由用户打开工作件。使用 STEP 时，在该窗口导入并将结果设为当前工作件。将获授权的、需要写入的 STEP 派生件另存为独立 PRT，保留原 STEP 和源 PRT。确认当前工作件、单位、依赖和编辑范围。STEP 几何可提供参考并辅助选择，原始特征历史和约束意图由用户确认。
-2. 明确本次任务是检查、在现有零件上编辑，还是创建新特征。对照用户意图确定基准、定位参考、轮廓、尺寸、约束关系、方向和结果类型。读回当前实体、草图、特征及约束后再绑定几何。多个候选或设计意图不足时，请用户确认会改变结果的选择。现有可用草图、基准与特征优先按用户意图复用。对象标识取自当前查询，重开或绑定变化后重新查询。
-3. 在用户明确授权接管且核对当前 PID、`session_epoch`、工作件路径和范围后，方可调用 `nx_takeover`，传入对应的 `expected_pid`、`expected_session_epoch`、`expected_part_path`、`artifact_scope`、`authorize=true`。支持的已保存独立件用 `saved_independent_copy`。`current_work_part` 可在能力允许时用于当前零件检查或约定的原位编辑，无法调用 `nx_save_copy`。接管失败或目标不匹配时请用户确认实际工作件和连接。旧会话的授权及绑定到此结束。
-4. 用 `nx_inspect_part` 和适用的草图或参考查询取得当前库存、实体、尺寸和约束。写入前再次调用 `nx_get_capabilities`，确认属于当前用户授权的 `AI_OWNED` 会话、`model_write_enabled=true`、`writes_halted=false` 且操作及参数确实在适配范围内。UG11 和 NX2506 的支持取决于已加载桥接和当前零件。几何、版本、接口或许可超出范围时，报告实际限制与可用的受支持步骤。
+## 接管工作件与确认设计意图
 
-## 建模规范
+1. 由用户在选定 NX/UG11 窗口打开工作件；若使用 STEP，导入后设为当前工作件，建议将需写入的 STEP 派生件另存为独立 `.prt` 以保留源件。先确认当前工作件、单位、编辑范围与设计意图，多个候选或会改变结果的选择先向用户确认。对象标识取自当前查询，重开或修订变化后重新查询。
+2. **简化接管（S06）**：`nx_takeover` 在 V2 中默认 `authorize=true`、`artifact_scope="current_work_part"`，且在省略 `expected_pid` / `expected_session_epoch` / `expected_part_path` 时可自动绑定当前活跃会话；需要严格防改错窗口时，仍可显式传入 `expected_pid`、`expected_session_epoch`、`expected_part_path` 进行强校验。若操作专用独立副本，可传 `artifact_scope="saved_independent_copy"`。接管后 `current_work_part` 同样支持检查、编辑与 `nx_save_copy`（按所传选项保存）。
+3. 读取现状可使用 `nx_get_session`、`nx_inspect_part`、`nx_inspect_sketch`、`nx_inspect_reference`、`nx_query_faces`。写入前确认会话处于 `AI_OWNED`、`model_write_enabled=true`、`writes_halted=false`。
 
-- **灵活遵循工程师手工建模风格并简化步骤**：按清晰、可追溯的结构与工艺顺序组织特征树（如先建立基准与主体成形特征，再做孔、槽、特征阵列或镜像，最后加倒斜角与边倒圆），并在“手工风格清晰度”与“步骤简洁度”之间做好平衡，避免过度拆分或冗长构造，方便后续需求变更时局部修改。
-- **按几何性质与设计意图自由选用原生特征与高级建模方法**：不局限于草图——需要后续调整的平面轮廓按需使用可编辑的 NX 原生草图（同一轮廓的直线、圆弧等尽量放在同一张草图内完成闭合、基准定位、几何约束与驱动尺寸），并默认全部采用纯数值常量尺寸（方便在 NX 中直接双击修改）；仅当用户明确要求参数化/公式关联时，才使用命名表达式或公式引用。直接特征与高级方法如基准面、孔与标准螺纹孔、实体外螺纹、螺旋齿槽、空间曲线、扫掠、拉伸、旋转、布尔运算、特征阵列/镜像、倒斜角、边倒圆、参数/块绑定，以及在授权范围内使用 `nx_run_journal` 完成复杂高级建模均可直接使用。合理关联或拆分独立部位，避免意外耦合影响后续局部修改，并核对驱动参数与特征父项。
-- **默认“设为常量”风格（纯数值常量尺寸）**：默认情况下，所有草图驱动尺寸与三维特征参数（如拉伸范围、基准面偏置、孔径/孔深、倒斜角、边倒圆、阵列间距/角度等）均必须创建为**纯数值常量**（保持 NX 原生系统表达式 `p#=<num>`，不调用 `Expressions.Rename` 改为自定义/用户表达式名，不使用 `p#=width` 等公式或变量引用），与 NX/UG11 手工建模一致，方便用户在 NX/UG11 中直接双击尺寸修改。仅当用户明确要求参数化/公式关联时，才使用命名表达式、公式引用或参数绑定。在 `nx_run_journal` 脚本或 `nx_prepare_v3_composition` 中，除非用户明确要求参数化关联，严禁创建不必要的用户命名表达式（如 `CreateWithUnits("W=...")`）、严禁建立公式右值（formula RHS）关联，也严禁对草图尺寸调用 `Expressions.Rename`。
-- **特征树命名优先使用中文**：创建基准面、草图、空间曲线及各类建模特征时，优先通过可选 `feature_name` 参数（UTF-8、不超过 128 字符，不可含 `\`、`:`、`*` 及控制字符；或在授权的 `nx_run_journal` 脚本中调用 `SetName`）赋予直观中文语义名（如 `顶面基准面`、`底座轮廓草图`、`主体底座拉伸`、`主安装孔`、`外缘倒斜角`、`边倒圆`），方便在 NX 部件导航器中一眼查阅与维护（不改内部 `journal_id` 对象绑定，后续绑定与查询仍使用当前返回的 `journal_id` 等标识）。
-- **STEP 重建与可编辑性验证**：从 STEP 重建时，结合实际导入几何和用户确认的设计意图，按常规人工建模与简化步骤思路分解主体与二次特征，标明确认值及估算项，按当前能力选择可编辑的原生曲线、尺寸和特征；需要补充步骤时在用户授权范围内明确入口并分开记录实测与补充结果。交付要求可编辑且用户授权验证时，在独立副本中改一项代表性驱动尺寸或特征参数，检查草图与下游关联特征重算再生，再保存、重开并读回；名义交付件使用约定的原尺寸。
+## 核心工程建模风格（必须遵守）
 
-## 执行、独立读回和归还
+- **灵活遵循工程师手工建模风格并简化步骤**：按清晰、可追溯的工艺顺序组织特征树（如基准 → 主体成形 → 孔/槽/扫掠 → 阵列或镜像 → 倒斜角/边倒圆），平衡可读性与步骤简洁度，方便后续局部修改；允许在含手工历史特征的零件上直接增量建模。
+- **按几何性质自由选用原生特征与高级方法**：需要后续调整的平面轮廓优先用原生草图（同一轮廓尽量闭合在同一草图内，做好定位与约束）；实体/曲面/空间曲线/扫掠/孔/螺纹/螺旋槽/阵列/镜像/倒角/圆角/布尔运算/V3 组合与授权范围内的 `nx_run_journal` 均可直接使用。
+- **默认“设为常量”纯数值常量尺寸**：除非用户明确要求参数化公式关联，否则所有草图驱动尺寸与 3D 特征参数（拉伸范围、基准面偏置、孔径/孔深、倒斜角、边倒圆、阵列间距/角度、通用改参等）一律保持为**纯数值常量**（NX 原生系统表达式 `p#=<num>`）；不调用 `Expressions.Rename` 改成自定义名，不创建不必要的命名表达式（如 `CreateWithUnits("W=...")`）或公式右值关联，方便工程师在 NX/UG11 中直接双击尺寸修改。
+- **特征树中文语义命名**：创建基准面、草图、空间曲线与建模特征时，优先传入可选 `feature_name` 参数（UTF-8、≤128 字符，不含 `\`、`:`、`*` 及控制字符；或在授权的 `nx_run_journal` 中调用 `SetName`）赋予直观中文名（如 `顶面基准面`、`底座轮廓草图`、`主体底座拉伸`、`主安装孔`、`外缘倒斜角`、`边倒圆`）。内部绑定仍使用当前查询返回的 `journal_id` 等对象标识。
+- **视口实时联动**：V2 每次特征创建或参数修改 `DoUpdate` 成功后自动调用 `part.Views.Refresh()`（`RefreshViews`），确保打开的 NX/UG11 窗口实时呈现每一步建模结果。
+- **STEP 重建与可编辑性验证**：按实际导入几何和用户意图分解主体与二次特征，标明实测/确认值与估算项；若要求验证可编辑性且已授权，可在独立副本中修改一项代表性尺寸或特征参数，检查草图与下游特征再生、保存并重开读回，正式交付件保持约定名义尺寸。
 
-1. 用当前返回的所有权、绑定和修订，按工具参数准备所需操作。执行前记录本次操作编号；准备、执行、核验、保存各用自己的编号。用 `nx_get_operation` 按原编号查询在途操作，等终态后再安排下一项。
-2. 执行回执后调用 `nx_verify_part` 并按需要再次查询实际零件与草图。按用户意图核对原生特征、依赖、实体、尺寸及约束；在适用时核对位置、包围盒和体积。报告已独立读回的结果和仍缺少的证据。
-3. 用户要求保存并且本次能力允许时，以 `nx_save_copy` 写入明确授权的独立目标，目标路径应未存在。需要重开检查时使用适用的重开选项。等待操作终态，从保存回执拿到新的所有权及绑定，查询当前修订与对象后复查新 PRT。用当前有效绑定调用 `nx_return`，确认 `ownership_state=HUMAN_OWNED` 与 `safe_for_human=true`。持久化需要独立重开证据时，在新会话用新授权和新绑定读回，并再次安全归还。若未接管，则报告所有权始终在用户手中；若归还未确认，则报告实际状态。用户在确认安全后继续操作或正常退出 NX。
+## V2 已全面开放的建模能力（R01–R20）
 
-## 启动及故障处理
+双版本（NX2506 `Full` + UG11 `UG11Direct`）均已开放以下能力（均使用轻量一致验真 + `UndoToMark` + `RefreshViews`）：
 
-- 未找到 NX 或版本不匹配时，核对探测结果、目标机实际安装根与发布包要求。许可或启动返回 `STARTING` 时，先请用户处理目标 NX 窗口的许可对话框或等待启动，再查询准备状态。记录原始错误码、失败阶段和实际版本。许可服务器、建模模块和独立 Journal 的许可分别判断，由许可管理员处理环境或授权问题。
-- `NEEDS_MANUAL_ACTION` 或 `FAILED` 时先看返回的阶段、原因和建议。核对快捷方式是否仍指向所选 NX、工作目录及日常参数、是否有其它用户会话、桥接版本及本机诊断结果。启动加载失败时检查安装配置所指私有会话目录的 `startup.last_error.txt`，超时时查看 NX 提示和桥接状态。由管理员处理确有需要的系统策略问题。回执和日志避免公开令牌或私有模型信息。
-- 一旦出现 `UNKNOWN`、`UNKNOWN_FROZEN`、停写或无法确认写入结果，立即停止写入并保留会话、零件、日志、原请求及操作编号。用 `nx_get_operation` 按原编号查状态，结合 `nx_bridge_status` 和人工核对检查内存、磁盘及其它可能副作用。禁止重放、更换编号绕过、自动解冻和强制关闭。只有在实际状态与可安全归还都确认后才报告完成；无法确认时把现场和原编号交给人工处理。
+- **查询与草图基准**：
+  - `nx_query_faces`（R17）：支持方向平面选择器及 `all_planar`、`all_cylindrical`、`all_conical`、`all_faces`，覆盖实体与片体。
+  - `nx_prepare_datum_plane`（R10）：支持 `DATUM_CSYS` 内部平面、实体线性棱边与片体平面。
+  - `nx_prepare_sketch`（R11）：单草图支持最多 `256` 个图元，`face_frame` 投影、放宽 `selector_face` 限制、允许参考线交叉。
+- **孔、布尔、螺纹/螺旋槽、空间曲线**：
+  - `nx_prepare_hole`（R07）：支持普通孔/沉头孔/埋头孔/螺纹孔、平底盲孔（`tip_angle_deg=0`）、出口悬挑与交叉/分裂孔。
+  - `nx_prepare_boolean`（R16）：`unite`/`subtract`/`intersect`，不再因体积变化方向回滚。
+  - `nx_prepare_thread` & `nx_prepare_helical_groove`（R15）：支持 `flank_angle_deg=0` 直壁槽、自定义 `axis_direction`，双版本齐平，无额外规格排斥。
+  - `nx_prepare_spatial_curve`（R14）：支持 `line`/`arc`/`circle`（自动单位化/正交化方向向量），以及 3D `spline`（`points_mm`、`degree`）与 3D `helix`（`pitch_mm`、`turns`、`handedness`）。
+- **倒角、倒圆、镜像、阵列**：
+  - `nx_prepare_chamfer` & `nx_prepare_edge_blend`（R02/R03）：支持 `1..32` 条边与连续倒斜角/边倒圆（含球角、孔口及复杂实体）。
+  - `nx_prepare_feature_mirror` & `nx_prepare_feature_pattern`（R04/R05）：支持直接以孔/槽/凸台/贴面特征为母体进行镜像或阵列，无旧版间隙限制。
+- **通用改参、扫掠、拉伸/旋转、草图编辑、V3 组合**：
+  - `nx_prepare_operation`（R06）：支持全部草图 `Driving` 尺寸以及通过 `feature_id` / `expression_name` 的通用 3D 特征/表达式改参（默认保持纯数值常量）。
+  - `nx_prepare_sweep`（R08）：支持圆/弧/样条截面、居中截面、草图路径（`path_curve_ids`）与布尔 `mode`（`create`/`unite`/`subtract`/`intersect`）。
+  - `nx_prepare_extrude` & `nx_prepare_revolve`（R12）：拉伸支持拔模角 `draft_angle_deg`、薄壁/轮廓偏置 `offset_start_mm`/`offset_end_mm`（同时设置时需 `|offset_end_mm - offset_start_mm| > 1e-6 mm`）及局部闭合环 `curve_ids`；旋转支持局部闭合环 `curve_ids`。
+  - **5 对草图编辑工具**（R13，`nx_prepare_sketch_*` + `nx_edit_sketch_*`）：`corner`、`offset`（支持 `copy_count`、`symmetric`）、`pattern`（支持线性/圆形/镜像与 `axis_origin_xy`/`axis_direction_xy`）、`projection`、`reference_conversion`。
+  - **V3 增量组合**（R20，`nx_prepare_v3_composition`、`nx_analyze_v3_reference`、`nx_v3_compare_design_options`）：支持在非空白已有零件上直接增量组合，上限 `512` 步 / `256KB`，无强制命名前缀限制。
+
+## 执行方式、保存与安全归还
+
+### 一步直执行与两步预览（S02b）
+
+- **推荐一步直执行**：所有 `nx_prepare_*` 工具均支持 `execute=true`（默认 `false`），在当前有效 `AI_OWNED` 绑定下一次调用完成准备与执行，省去多轮往返。
+- **需要预览时走两步**：先调用 `nx_prepare_*(..., execute=false)` 获取 `plan_id`，核对计划后调用 `nx_execute_plan(wait=true)`（`wait` 默认 `true`，会直接等到终态返回；传 `wait=false` 可异步发起并用 `nx_get_operation` 按原 `operation_id` 查询状态）。
+- 准备、执行、核验、保存各自使用独立 `operation_id`。需要独立读回证据时，执行后调用 `nx_verify_part` 与 `nx_inspect_part` / `nx_inspect_sketch` 核对特征树、实体、尺寸、包围盒与体积。
+
+### 存盘选项（S04）
+
+`nx_save_copy` 支持以下可选控制：
+- `reopen`（默认 `true`）：设为 `false` 可仅保存文件而不触发重开刷新；设为 `true` 时会重开并更新回执中的新绑定/修订，请用返回的新绑定继续后续操作或归还。
+- `allow_overwrite`（默认 `false`）：设为 `true` 时允许覆盖已存在目标路径（覆盖失败时具备原子备份恢复）。
+- `in_place`（默认 `false`）：设为 `true` 时在授权范围内对当前工作件原位保存。
+
+### 结束归还（必须）
+
+全部建模与核验完成后，使用当前最新有效 `ownership_id` 与 `binding_epoch` 调用 `nx_return`，确认返回 `ownership_state=HUMAN_OWNED` 与 `safe_for_human=true` 后再交还用户。若从未接管，明确告知所有权始终在用户手中。
+
+## 故障恢复与异常处理（S03）
+
+- **读错误不再连坐锁死**：只读查询报错不会冻结写入，也**永不锁死 `nx_return`**；任何情况下均可用当前有效绑定归还所有权。
+- **写入状态未知或停写**：若遇到 `UNKNOWN`、`UNKNOWN_FROZEN` 或 `writes_halted=true`，先停止新写入并保留现场与原 `operation_id`，用 `nx_get_operation` 与 `nx_bridge_status` 核实内存/磁盘实际状态。在人工或状态核对确认安全后，可调用 **`nx_unfreeze`** 受控解除冻结继续工作或执行 `nx_return` 归还。禁止盲目重放或换号绕过。
+- **Journal 僵尸锁与卡死清理**：失效的 `active.json` PID 锁会自动清理；若独立 Journal 子进程（`run_journal.exe` / supervisor）卡死，调用 **`nx_terminate_journal`**（默认 `force=true`）清理，该工具**不会触碰或结束 `ugraf.exe` 主进程**。
+- **启动/许可异常**：`STARTING` 时请用户处理许可对话框或等待启动完成；`NEEDS_MANUAL_ACTION` / `FAILED` 时核对启动快捷方式、私有会话目录的 `startup.last_error.txt`、桥接状态与本机日志（勿公开令牌或私有模型信息）。

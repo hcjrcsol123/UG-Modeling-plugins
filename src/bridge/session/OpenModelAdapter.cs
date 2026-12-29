@@ -273,6 +273,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         internal F20SpatialGeometry F20Geometry;
         internal string F20CurveId, F20CurveTag, F20InventoryBefore, F20SemanticBefore, F20GeometryAfter;
         internal Dictionary<string, M3SketchProjectionCurveState> F20CurvesBefore;
+        public Dictionary<string, string> F20SketchGeometryJidsBefore;
         internal Dictionary<string, object> F19Definition, F19Geometry, F19MirrorsBefore;
         internal double[] F19Origin, F19Normal;
         internal string F19DatumTag;
@@ -6034,7 +6035,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             if (String.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir))
                 return SaveCopyRejected("TARGET_DIRECTORY_NOT_FOUND", "target_path directory does not exist.", evidence);
 
-            string targetLeaf = Path.GetFileName(fullTarget);
+            string targetLeaf = SafePartLeafName(fullTarget);
             BasePart[] openParts = state.Session.Parts.ToArray();
             if (openParts != null)
             {
@@ -6042,12 +6043,15 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 {
                     if (openPart == null || openPart.Tag == state.WorkPart.Tag) continue;
                     string openPath = openPart.FullPath;
-                    if (String.IsNullOrEmpty(openPath)) continue;
-                    if (String.Equals(CanonicalPartIdentityPath(openPath), canonicalTarget, StringComparison.OrdinalIgnoreCase))
+                    if (!String.IsNullOrEmpty(openPath) &&
+                        String.Equals(CanonicalPartIdentityPath(openPath), canonicalTarget, StringComparison.OrdinalIgnoreCase))
                         return SaveCopyRejected("TARGET_PART_OPEN", "target_path is currently open in another part in the NX session.", evidence);
-                    string openLeaf = null;
-                    try { openLeaf = Path.GetFileName(openPath); }
-                    catch { openLeaf = null; }
+                    string openLeaf = SafePartLeafName(openPath);
+                    if (String.IsNullOrEmpty(openLeaf))
+                    {
+                        try { openLeaf = SafePartLeafName(openPart.Leaf); }
+                        catch { openLeaf = ""; }
+                    }
                     if (!String.IsNullOrEmpty(openLeaf) && !String.IsNullOrEmpty(targetLeaf) &&
                         String.Equals(openLeaf, targetLeaf, StringComparison.OrdinalIgnoreCase))
                         return SaveCopyRejected("TARGET_PART_NAME_CONFLICT", "another open part in the NX session already uses the same filename.", evidence);
@@ -8590,6 +8594,8 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
     private static HashSet<Tag> ReadPartObjectTags(Part part, UFSession uf)
     {
+        if (part == null) throw new ArgumentNullException("part");
+        if (uf == null) throw new ArgumentNullException("uf");
         HashSet<Tag> tags = new HashSet<Tag>();
         Tag tag = Tag.Null;
         int count = 0;
@@ -8666,7 +8672,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             try
             {
                 result.Add(id, V2SweepFactory.ReadDiscoveredIsolated(Session.GetSession(), part, swept,
-                    delegate { return F19Inventory(part); }));
+                    delegate { return F21SupportInventory(part); }));
             }
             catch (V2SweepFactory.ReadStateUnknownException ex)
             { throw M3AnalysisStateUnknown("Swept reader could not prove state restoration", ex); }
@@ -8678,22 +8684,23 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
     private static Dictionary<string, object> F21SnapshotDefinitions(Part part)
     {
-        try
+        List<string> sweptIds = new List<string>();
+        Feature[] features = part == null ? null : part.Features.GetFeatures();
+        if (features != null)
         {
-            Dictionary<string, object> definitions = F21CaptureDefinitions(part, null);
-            try { F21SweepDefinitionComparison.Normalize(definitions); }
-            catch (F21SweepDefinitionComparison.UnsupportedDefinitionException ex)
+            foreach (Feature feature in features)
             {
-                return new Dictionary<string, object> { { "status", "UNSUPPORTED" },
-                    { "reason", "UNSUPPORTED_SWEEP_COMPARISON_PROJECTION" }, { "detail", ex.Message }, { "definitions", definitions } };
+                if (feature == null || !String.Equals(feature.FeatureType, "SKIN", StringComparison.Ordinal) ||
+                    M7HasNativeDefinition(feature) || !(feature is Swept)) continue;
+                if (!String.IsNullOrEmpty(feature.JournalIdentifier)) sweptIds.Add(feature.JournalIdentifier);
             }
-            return new Dictionary<string, object> { { "status", "SUPPORTED" }, { "definitions", definitions } };
         }
-        catch (M2ModelException ex)
-        {
-            if (ex.Code != "UNSUPPORTED_SWEEP_PRESERVATION") throw;
-            return new Dictionary<string, object> { { "status", "UNSUPPORTED" }, { "reason", ex.Code } };
-        }
+        sweptIds.Sort(StringComparer.Ordinal);
+        return new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "status", "LIGHT_S01" },
+            { "swept_feature_ids", ObjectStrings(sweptIds) },
+            { "definitions", new Dictionary<string, object>(StringComparer.Ordinal) }
+        };
     }
 
     private static object F21DictGet(Dictionary<string, object> map, string key)
@@ -9055,20 +9062,21 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         return value;
     }
 
-    private static string CaptureFullGeometry(Part part)
+    private static string CaptureFullGeometry(Part part, Dictionary<string, string> afterToBeforeJids = null)
     {
-        return M2Json.CanonicalText(CaptureGeometryRecords(part, true));
+        return M2Json.CanonicalText(CaptureGeometryRecords(part, true, true, afterToBeforeJids));
     }
 
-    private static string CaptureFullGeometryWithoutSupport(Part part)
+    private static string CaptureFullGeometryWithoutSupport(Part part, Dictionary<string, string> afterToBeforeJids = null)
     {
-        return M2Json.CanonicalText(CaptureGeometryRecords(part, true, false));
+        return M2Json.CanonicalText(CaptureGeometryRecords(part, true, false, afterToBeforeJids));
     }
 
     private static List<object> CaptureGeometryRecords(Part part, bool includeTag)
-    { return CaptureGeometryRecords(part, includeTag, true); }
+    { return CaptureGeometryRecords(part, includeTag, true, null); }
 
-    private static List<object> CaptureGeometryRecords(Part part, bool includeTag, bool includeSupport)
+    private static List<object> CaptureGeometryRecords(Part part, bool includeTag, bool includeSupport,
+        Dictionary<string, string> afterToBeforeJids = null)
     {
         Sketch[] sketches = part.Sketches.ToArray();
         if (sketches == null) throw new M2ModelException("MODEL_READ_FAILED", "Sketches.ToArray returned null during geometry verification");
@@ -9131,6 +9139,10 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 string itemTag = item.Tag.ToString();
                 bool isOwned = ownedTags.Contains(itemTag);
                 string id = isOwned ? RequiredJournalId(item, "sketch geometry") : OperandJournalIdOrPlaceholder(item);
+                string remappedId;
+                if (afterToBeforeJids != null && !String.IsNullOrEmpty(id) &&
+                    afterToBeforeJids.TryGetValue(id, out remappedId))
+                    id = remappedId;
                 Dictionary<string, object> record = new Dictionary<string, object>(StringComparer.Ordinal);
                 record.Add("journal_id", id);
                 if (includeTag) record.Add("tag", itemTag);
@@ -12334,7 +12346,20 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
     private static string F21SupportInventory(Part work)
     {
-        return M2Json.CanonicalText(new object[] { F18Inventory(work, null, false), F19PlaneInventory(work), F19DatumInventory(work) });
+        if (work == null) throw new ArgumentNullException("work");
+        HashSet<Tag> tags = ReadPartObjectTags(work, UFSession.GetUFSession());
+        List<uint> sorted = new List<uint>(tags.Count);
+        foreach (Tag tag in tags) sorted.Add((uint)tag);
+        sorted.Sort();
+        StringBuilder sb = new StringBuilder(sorted.Count * 8 + 2);
+        sb.Append('[');
+        for (int i = 0; i < sorted.Count; i++)
+        {
+            if (i != 0) sb.Append(',');
+            sb.Append(sorted[i].ToString(CultureInfo.InvariantCulture));
+        }
+        sb.Append(']');
+        return sb.ToString();
     }
 
     private static Dictionary<string, object> F21ReadFixedSupportAudited(Part work, Sketch sketch,
@@ -13630,6 +13655,23 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
     {
         return String.Equals(CanonicalPartIdentityPath(actualPath), CanonicalPartIdentityPath(expectedPath),
             StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string SafePartLeafName(string path)
+    {
+        if (String.IsNullOrWhiteSpace(path)) return "";
+        try
+        {
+            string name = Path.GetFileName(path.Trim());
+            if (String.IsNullOrEmpty(name)) return "";
+            if (!name.EndsWith(".prt", StringComparison.OrdinalIgnoreCase))
+                name = name + ".prt";
+            return name;
+        }
+        catch (Exception)
+        {
+            return "";
+        }
     }
 
     private static bool IsPartReadOnly(BasePart part)

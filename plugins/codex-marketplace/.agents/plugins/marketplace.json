@@ -1,6 +1,6 @@
 {
   "name": "nx-sketch-local",
-  "interface": { "displayName": "UG-Modeling-plugins" },
+  "interface": { "displayName": "UG-Modeling-plugins V2" },
   "plugins": [
     {
       "name": "nx-sketch-mcp",

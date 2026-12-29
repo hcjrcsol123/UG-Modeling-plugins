@@ -996,6 +996,8 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         {
             bool function = formula.Substring(match.Index + match.Length).TrimStart().StartsWith("(", StringComparison.Ordinal);
             if (IsCompositionExponentToken(formula, match, function)) continue;
+            if (match.Index > 0 && formula[match.Index - 1] >= '0' && formula[match.Index - 1] <= '9')
+                throw CompositionInvalid("unsupported composition formula operand " + match.Value);
             if (function ? !functions.Contains(match.Value) : !expressions.Contains(match.Value))
                 throw CompositionInvalid("unsupported composition formula operand " + match.Value);
         }

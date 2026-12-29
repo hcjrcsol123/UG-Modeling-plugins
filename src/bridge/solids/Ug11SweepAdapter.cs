@@ -562,7 +562,8 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
         bool history = canonical == plan.CanonicalAfter && (immediate || binding.RevisionId == plan.AppliedRevision);
         bool verified = native && coverage && preserved && measured && samePrints && sameGeometry &&
             sameExpressions && history && supportOk;
-        var definitionEvidence = new Map(definition) { { "verification_mode", "LIGHT_VERIFIED_S01" } };
+        var definitionEvidence = new Map(definition, StringComparer.Ordinal);
+        definitionEvidence["verification_mode"] = "LIGHT_VERIFIED_S01";
         Map checks = new Map {
             { "sweep_definition", SweepCheck(native, definitionEvidence) },
             { "sweep_geometry", SweepCheck(coverage, geometry) },

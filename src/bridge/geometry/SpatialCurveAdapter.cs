@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using NXOpen;
 using NXOpen.UF;
 using NxSketchMcp.M2;
@@ -96,10 +97,274 @@ public sealed partial class M2OpenModelAdapter
         return ok;
     }
 
-    private static string F20SemanticWithoutCurves(Dictionary<string,object> snapshot)
+    private static Dictionary<string, string> F20CaptureSketchGeometryJids(Part part)
+    {
+        Dictionary<string, string> map = new Dictionary<string, string>(StringComparer.Ordinal);
+        Sketch[] sketches = part.Sketches.ToArray();
+        if (sketches == null) throw new M2ModelException("MODEL_READ_FAILED", "Sketches.ToArray returned null during spatial curve preparation");
+        foreach (Sketch sketch in sketches)
+        {
+            if (sketch == null) throw new M2ModelException("MODEL_READ_FAILED", "null sketch in spatial curve inventory");
+            NXObject[] members = sketch.GetAllGeometry();
+            if (members == null) throw new M2ModelException("MODEL_READ_FAILED", "sketch membership unavailable");
+            foreach (NXObject obj in members)
+            {
+                if (obj == null) continue;
+                string tagKey = ((uint)obj.Tag).ToString(CultureInfo.InvariantCulture);
+                string jid = RequiredJournalId(obj, "sketch geometry");
+                string existing;
+                if (map.TryGetValue(tagKey, out existing))
+                {
+                    if (!String.Equals(existing, jid, StringComparison.Ordinal))
+                        throw new M2ModelException("MODEL_READ_FAILED", "inconsistent sketch geometry JournalIdentifier for tag " + tagKey);
+                }
+                else
+                {
+                    map.Add(tagKey, jid);
+                }
+            }
+        }
+        return map;
+    }
+
+    private static Dictionary<string, string> F20BuildAfterToBeforeSketchJids(Part part, Dictionary<string, string> beforeJids)
+    {
+        if (part == null || beforeJids == null || beforeJids.Count == 0) return null;
+        Sketch[] sketches = part.Sketches.ToArray();
+        if (sketches == null) return null;
+        Dictionary<string, string> currentByTag = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (Sketch sketch in sketches)
+        {
+            if (sketch == null) return null;
+            NXObject[] members = sketch.GetAllGeometry();
+            if (members == null) return null;
+            foreach (NXObject obj in members)
+            {
+                if (obj == null) continue;
+                string tagKey = ((uint)obj.Tag).ToString(CultureInfo.InvariantCulture);
+                string afterJid = obj.JournalIdentifier;
+                if (String.IsNullOrEmpty(afterJid)) return null;
+                string existing;
+                if (currentByTag.TryGetValue(tagKey, out existing))
+                {
+                    if (!String.Equals(existing, afterJid, StringComparison.Ordinal)) return null;
+                }
+                else
+                {
+                    currentByTag.Add(tagKey, afterJid);
+                }
+            }
+        }
+        HashSet<string> seenAfterJids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string afterJid in currentByTag.Values)
+        {
+            if (!seenAfterJids.Add(afterJid)) return null;
+        }
+        Dictionary<string, string> afterToBefore = new Dictionary<string, string>(StringComparer.Ordinal);
+        HashSet<string> seenRemappedJids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, string> entry in currentByTag)
+        {
+            string beforeJid;
+            if (beforeJids.TryGetValue(entry.Key, out beforeJid) &&
+                !String.Equals(entry.Value, beforeJid, StringComparison.Ordinal))
+            {
+                if (String.IsNullOrEmpty(beforeJid)) return null;
+                if (afterToBefore.ContainsKey(entry.Value)) return null;
+                afterToBefore.Add(entry.Value, beforeJid);
+                if (!seenRemappedJids.Add(beforeJid)) return null;
+            }
+            else
+            {
+                if (!seenRemappedJids.Add(entry.Value)) return null;
+            }
+        }
+        return afterToBefore.Count == 0 ? null : afterToBefore;
+    }
+
+    private static string F20RemapRef(string reference, Dictionary<string, string> afterToBeforeJids)
+    {
+        if (String.IsNullOrEmpty(reference) || afterToBeforeJids == null || afterToBeforeJids.Count == 0)
+            return reference;
+        string mapped;
+        if (afterToBeforeJids.TryGetValue(reference, out mapped))
+            return mapped;
+        int colon = reference.LastIndexOf(':');
+        if (colon < 0)
+            return reference;
+        string prefix = reference.Substring(0, colon);
+        string suffix = reference.Substring(colon);
+        if (afterToBeforeJids.TryGetValue(prefix, out mapped))
+            return mapped + suffix;
+        return reference;
+    }
+
+    private static void F20RemapDatumPlaneRefs(Dictionary<string, object> datumPlane,
+        Dictionary<string, string> afterToBeforeJids)
+    {
+        if (datumPlane == null || afterToBeforeJids == null || afterToBeforeJids.Count == 0) return;
+        string[] singleKeys = new string[] { "axis_line_id", "line1_id", "line2_id" };
+        for (int i = 0; i < singleKeys.Length; i++)
+        {
+            object val;
+            if (datumPlane.TryGetValue(singleKeys[i], out val))
+            {
+                string jid = val as string;
+                string mapped;
+                if (!String.IsNullOrEmpty(jid) && afterToBeforeJids.TryGetValue(jid, out mapped))
+                    datumPlane[singleKeys[i]] = mapped;
+            }
+        }
+        string[] listKeys = new string[] { "native_geometry_line_ids", "native_geometry_ids" };
+        for (int i = 0; i < listKeys.Length; i++)
+        {
+            object val;
+            if (datumPlane.TryGetValue(listKeys[i], out val))
+            {
+                List<object> list = val as List<object>;
+                if (list == null) continue;
+                for (int j = 0; j < list.Count; j++)
+                {
+                    string jid = list[j] as string;
+                    string mapped;
+                    if (!String.IsNullOrEmpty(jid) && afterToBeforeJids.TryGetValue(jid, out mapped))
+                        list[j] = mapped;
+                }
+            }
+        }
+    }
+
+    private static void F20RemapSnapshotSketches(Dictionary<string, object> snapshot,
+        Dictionary<string, string> afterToBeforeJids)
+    {
+        if (snapshot == null || afterToBeforeJids == null || afterToBeforeJids.Count == 0) return;
+        object featuresObj;
+        if (snapshot.TryGetValue("features", out featuresObj))
+        {
+            List<object> features = featuresObj as List<object>;
+            if (features != null)
+            {
+                foreach (object featureObj in features)
+                {
+                    Dictionary<string, object> feature = featureObj as Dictionary<string, object>;
+                    if (feature == null) continue;
+                    object datumObj;
+                    if (feature.TryGetValue("datum_plane", out datumObj))
+                        F20RemapDatumPlaneRefs(datumObj as Dictionary<string, object>, afterToBeforeJids);
+                }
+            }
+        }
+        object sketchesObj;
+        if (!snapshot.TryGetValue("sketches", out sketchesObj)) return;
+        List<object> sketches = sketchesObj as List<object>;
+        if (sketches == null) return;
+        foreach (object sketchObj in sketches)
+        {
+            Dictionary<string, object> sketch = sketchObj as Dictionary<string, object>;
+            if (sketch == null) continue;
+
+            object supportAssocObj;
+            if (sketch.TryGetValue("support_association", out supportAssocObj))
+            {
+                Dictionary<string, object> supportAssoc = supportAssocObj as Dictionary<string, object>;
+                object datumObj;
+                if (supportAssoc != null && supportAssoc.TryGetValue("datum_plane", out datumObj))
+                    F20RemapDatumPlaneRefs(datumObj as Dictionary<string, object>, afterToBeforeJids);
+            }
+
+            object geomObj;
+            if (sketch.TryGetValue("geometry", out geomObj))
+            {
+                List<object> geomList = geomObj as List<object>;
+                if (geomList != null)
+                {
+                    foreach (object itemObj in geomList)
+                    {
+                        Dictionary<string, object> item = itemObj as Dictionary<string, object>;
+                        if (item == null) continue;
+                        object jidObj;
+                        if (item.TryGetValue("journal_id", out jidObj))
+                        {
+                            string jid = jidObj as string;
+                            string mapped;
+                            if (!String.IsNullOrEmpty(jid) && afterToBeforeJids.TryGetValue(jid, out mapped))
+                                item["journal_id"] = mapped;
+                        }
+                    }
+                    geomList.Sort(delegate(object leftObj, object rightObj)
+                    {
+                        Dictionary<string, object> left = leftObj as Dictionary<string, object>;
+                        Dictionary<string, object> right = rightObj as Dictionary<string, object>;
+                        string leftId = left != null && left.ContainsKey("journal_id")
+                            ? Convert.ToString(left["journal_id"], CultureInfo.InvariantCulture) : String.Empty;
+                        string rightId = right != null && right.ContainsKey("journal_id")
+                            ? Convert.ToString(right["journal_id"], CultureInfo.InvariantCulture) : String.Empty;
+                        return String.CompareOrdinal(leftId, rightId);
+                    });
+                }
+            }
+
+            object constraintsObj;
+            if (sketch.TryGetValue("constraints", out constraintsObj))
+            {
+                List<object> constraintsList = constraintsObj as List<object>;
+                if (constraintsList != null)
+                {
+                    foreach (object conObj in constraintsList)
+                    {
+                        Dictionary<string, object> con = conObj as Dictionary<string, object>;
+                        if (con == null) continue;
+                        object refsObj;
+                        if (!con.TryGetValue("geometry_refs", out refsObj)) continue;
+                        List<object> refsList = refsObj as List<object>;
+                        if (refsList == null) continue;
+                        bool anyRemapped = false;
+                        List<string> remappedRefs = new List<string>(refsList.Count);
+                        for (int i = 0; i < refsList.Count; i++)
+                        {
+                            string rawRef = refsList[i] as string;
+                            if (rawRef == null)
+                            {
+                                remappedRefs.Add(Convert.ToString(refsList[i], CultureInfo.InvariantCulture));
+                                continue;
+                            }
+                            string mappedRef = F20RemapRef(rawRef, afterToBeforeJids);
+                            if (!String.Equals(mappedRef, rawRef, StringComparison.Ordinal))
+                                anyRemapped = true;
+                            remappedRefs.Add(mappedRef);
+                        }
+                        if (!anyRemapped) continue;
+                        remappedRefs.Sort(StringComparer.Ordinal);
+                        List<object> sortedRefs = ObjectStrings(remappedRefs);
+                        con["geometry_refs"] = sortedRefs;
+
+                        string conClass = con.ContainsKey("class") ? con["class"] as string : null;
+                        string conType = con.ContainsKey("constraint_type")
+                            ? Convert.ToString(con["constraint_type"], CultureInfo.InvariantCulture) : String.Empty;
+                        if (String.Equals(conClass, "DIMENSIONAL", StringComparison.Ordinal))
+                        {
+                            string exprName = con.ContainsKey("expression_name") ? con["expression_name"] as string : null;
+                            string dimVal = con.ContainsKey("value") ? con["value"] as string : null;
+                            con["semantic_key"] = conType + "|" + JoinStrings(sortedRefs) +
+                                "|" + (exprName ?? String.Empty) + "|" + (dimVal ?? String.Empty);
+                        }
+                        else if (String.Equals(conClass, "GEOMETRIC", StringComparison.Ordinal))
+                        {
+                            con["semantic_key"] = conType + "|" + JoinStrings(sortedRefs);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static string F20SemanticWithoutCurves(Dictionary<string,object> snapshot,
+        Dictionary<string,string> afterToBeforeJids = null)
     {
         Dictionary<string,object> copy=DeepCloneValue(snapshot) as Dictionary<string,object>;
-        copy.Remove("curve_ids");copy.Remove("spatial_curves");return CanonicalSemanticSnapshot(copy);
+        copy.Remove("curve_ids");copy.Remove("spatial_curves");
+        if (afterToBeforeJids != null && afterToBeforeJids.Count > 0)
+            F20RemapSnapshotSketches(copy, afterToBeforeJids);
+        return CanonicalSemanticSnapshot(copy);
     }
 
     public M3PlanSnapshot PrepareSpatialCurve(M2ModelBinding binding,M3SpatialCurveRequest request)
@@ -117,6 +382,7 @@ public sealed partial class M2OpenModelAdapter
         plan.F20Geometry=geometry;plan.F20InventoryBefore=inventory;
         plan.F20SemanticBefore=F20SemanticWithoutCurves(capture.Snapshot);
         plan.F20CurvesBefore=CaptureM3SketchProjectionCurveInventory(state.WorkPart);
+        plan.F20SketchGeometryJidsBefore=F20CaptureSketchGeometryJids(state.WorkPart);
         plan.F12CurveInventoryBefore=M3SketchProjectionCurveInventoryText(plan.F20CurvesBefore);
         plan.BodyFingerprintsBefore=CaptureF12BodyFingerprints(state.WorkPart,plan.BodiesBefore);
         if(state.WorkPart.IsModified!=dirty || F19Inventory(state.WorkPart)!=inventory)throw M3AnalysisStateUnknown("spatial curve preparation changed model state",null);
@@ -305,11 +571,12 @@ public sealed partial class M2OpenModelAdapter
         M3SketchProjectionCurveState created;bool unique=now.TryGetValue(plan.F20CurveTag,out created) && !plan.F20CurvesBefore.ContainsKey(plan.F20CurveTag) && created.Id==plan.F20CurveId;
         bool standalone=false;foreach(object obj in F20SpatialRecords(part,true)){Dictionary<string,object> row=(Dictionary<string,object>)obj;if(Object.Equals(row["tag"],plan.F20CurveTag) && Object.Equals(row["journal_id"],plan.F20CurveId))standalone=true;}
         old=old && uniqueIds;
-        bool semantic=plan.F20SemanticBefore==F20SemanticWithoutCurves(capture.Snapshot);
-        bool inventory=plan.F20InventoryBefore==F19Inventory(part,plan.F20CurveTag);
+        Dictionary<string,string> afterToBeforeJids=F20BuildAfterToBeforeSketchJids(part,plan.F20SketchGeometryJidsBefore);
+        bool semantic=plan.F20SemanticBefore==F20SemanticWithoutCurves(capture.Snapshot,afterToBeforeJids);
+        bool inventory=plan.F20InventoryBefore==F19Inventory(part,plan.F20CurveTag,afterToBeforeJids);
         List<M3BodyMeasure> bodies=CaptureM3BodyMeasures(part,M3LegacyMassPropertyAccuracy);Dictionary<string,object> measurements,prints;
         bool body=BodyMeasuresEqual(plan.BodiesBefore,bodies,out measurements) && F12BodyFingerprintsEqual(plan.BodyFingerprintsBefore,CaptureF12BodyFingerprints(part,bodies),out prints);
-        bool sketches=plan.GeometryBefore==CaptureFullGeometry(part);
+        bool sketches=plan.GeometryBefore==CaptureFullGeometry(part,afterToBeforeJids);
         evidence=new Dictionary<string,object>{{"prior_curves",old},{"unique_new_curve",unique},{"independent_of_sketch",standalone},
             {"prior_curve_differences",priorDifferences},{"prior_curve_identity_map",priorIdentityMap},{"current_curve_ids_unique",uniqueIds},
             {"identity_rule","JournalIdentifiers can be renumbered on insertion; re-inspect current IDs after the revision changes; Tags are session-local"},

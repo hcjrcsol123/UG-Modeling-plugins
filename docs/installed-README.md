@@ -1,8 +1,17 @@
-# UG-Modeling-plugins · Windows 安装与更新指南
+# UG-Modeling-plugins V2 · Windows 安装与更新指南
 
-本包用于已有获授权 NX 的 64 位 Windows。`release.json` 记录 UG11 和 NX2506 各自对应的 NXOpen 版本。安装器按本机实际发现的安装目录和 SDK 版本选择桥接；连接后用 `nx_get_capabilities` 确认所选版本和当前支持的建模操作。
+**UG-Modeling-plugins V2**（发布包 `UG-Modeling-plugins-2.0.0-v2.zip`，Runtime `2.0.0` / Plugin `2.0.0`）用于已有获授权 NX 的 64 位 Windows。`release.json` 记录双版本各自对应的 NXOpen 版本：**`NX2506`（`Full`，`2506.0.0.0`）** 与 **`UG11`（`UG11Direct`，`11.0.0.33`）**。安装器按本机实际发现的安装目录和 SDK 版本选择桥接；连接后用 `nx_get_capabilities` 确认所选版本与当前可用能力。
 
-`UG11Direct` 适用于已保存、独立且单独打开的毫米 `.prt` 文件，可从空白工作件或含受支持导入实体的工作件开始。支持平面查询（`nx_query_faces`）、创建基准面、五种草图放置方式（主平面、自由坐标系、显式指定的平面、选择器选取的平面、基准面）及多图元闭合组合轮廓。草图编辑支持圆角、倒角、偏置、阵列、镜像、投影和参考状态转换。可执行拉伸、旋转、实体布尔运算、倒斜角、边倒圆、特征镜像和特征阵列，支持简单孔、沉头孔、埋头孔、标准符号螺纹孔、单头 60° 实体外螺纹和螺旋齿槽，支持用 `nx_prepare_spatial_curve` 创建独立空间曲线（`line`、`arc`、`circle`）与用 `nx_prepare_sweep` 沿连续相切的路径创建实体或片体扫掠，并支持参考零件只读快照读取（`nx_inspect_reference`）、受控只读 V3 参考零件候选识别与边界诊断（`nx_analyze_v3_reference`）、纯本地 V3 设计方案对比（`nx_v3_compare_design_options`）、V3 组合建模（`nx_prepare_v3_composition`）以及块参数绑定（`nx_prepare_block_binding`）。可修改受支持的驱动尺寸，并另存新副本后重开。所有原生特征/草图/基准面/空间曲线创建工具及 `nx_prepare_v3_composition` 实体步骤均支持可选 UTF-8 `feature_name` 参数（<= 128 字符，优先中文，禁止 `\`、`:`、`*` 与控制字符），并在 `nx_inspect_part` / `nx_inspect_sketch` 中读回 `"name"` 字段。UG11 暂不支持装配或带外部依赖的零件。当前 `UG11Direct` 已放行全部 47/47 个工具（含均已验证的独立 Python Journal 派发 `nx_run_journal` 与持久化回读 `nx_get_journal`，用于在无交互式 NX/helper 进程时通过本机 `run_journal.exe` 执行受信任 Python 脚本并只读回读状态与观测记录；暂不支持 C# Journal）。UG11 和 NX2506 的具体支持范围见随包功能说明（`app/docs/installed-user-guide.md`）与 `nx_get_capabilities`。
+当前 `UG11Direct` 与 `NX2506` 双版本同步放开全部 **48/48 个 MCP 工具**，适用于已保存、独立打开或当前活动的毫米 `.prt` 工作件（支持从空白工作件或含手工特征/导入实体的真实工程零件开始；UG11 暂不支持装配或带外部依赖的零件，独立 Journal 暂不支持 C# 脚本）：
+
+- **全局放开与运行时底座**：移除全局扫掠拒写与 UG11 硬编码特征白名单；默认请求超时放宽至 `45s`（上限 `300s`），IPC 信封放宽至 `512 KiB`（`524288` 字符），桥接单次派发上限 `180s`。
+- **查询、基准面与草图**：`nx_query_faces` 新增 `all_cylindrical`、`all_conical`、`all_faces` 全曲面查询（保留 `all_planar` 与定向平面选择器）；`nx_prepare_datum_plane` 支持 `DATUM_CSYS` 内部平面、实体线性棱边与片体平面；`nx_prepare_sketch` 图元上限扩至 `256`，支持面外原点自动投影、移除贴边距离与长方体面限制，并允许参考线交叉。
+- **实体特征与曲线**：`nx_prepare_hole` 支持平底盲孔（`tip_angle_deg=0`，默认 `118°`）及悬挑/交叉/分裂孔；`nx_prepare_boolean` 移除严格体积单调回滚限制；`nx_prepare_thread` 与 `nx_prepare_helical_groove` 支持直壁矩形槽（`flank_angle_deg=0`）、自定义 `axis_direction` 并取消特定螺纹规格排斥；`nx_prepare_spatial_curve` 支持自动单位化/正交化坐标架并覆盖 `line`、`arc`、`circle`、3D `spline` 与 3D `helix`；`nx_prepare_chamfer` 与 `nx_prepare_edge_blend` 支持 `1..32` 条边与连续多次倒角/倒圆（含球角、孔口与内角）；`nx_prepare_feature_mirror` 与 `nx_prepare_feature_pattern` 支持母体上直接镜像/阵列孔、槽与凸台。
+- **扫掠、拉伸/旋转增强与草图编辑**：`nx_prepare_sweep` 支持圆/弧/样条截面、居中截面、草图路径与布尔扫掠（`create`/`unite`/`subtract`/`intersect`）；`nx_prepare_extrude` 新增拔模角（`draft_angle_deg`）、偏置/薄壁（`offset_start_mm`/`offset_end_mm`）与局部闭合环 `curve_ids`，`nx_prepare_revolve` 新增 `curve_ids`；5 对草图编辑工具（`corner`、`offset` 含 `copy_count`/`symmetric`、`pattern` 含 `mirror` 与自定义 `axis_origin_xy`/`axis_direction_xy`、`projection`、`reference_conversion`）双版本齐平放开。
+- **改参、存盘与 V3 增量重构**：`nx_prepare_operation` 支持全部草图 `Driving` 数值尺寸与 3D 特征/表达式通用改参（`feature_id`/`expression_name`）；`nx_save_copy` 支持 `reopen=false`、`allow_overwrite=true` 及显式授权 `in_place=true` 原位保存；`nx_inspect_reference`、`nx_analyze_v3_reference`（移除原硬编码 `1e-12` 平行度拒判，按调用方 `angular` 公差匹配，圆柱轴线偏角上限 `1e-6 rad`）、`nx_v3_compare_design_options` 与 `nx_prepare_v3_composition`（支持非空白零件增量运行、最多 `512` 步 / `256 KB` UTF-8 JSON、不强改全局公差与强制命名前缀）均已开放。
+- **工作流简化与恢复**：支持一步直执行（在 `nx_prepare_*` 中传入 `execute=true`，`nx_execute_plan` 的 `wait` 默认 `true` 同步等待终态；`execute` 默认 `false` 以保留两步预览模式）；`nx_takeover` 精简默认参数（`authorize=true`、`artifact_scope="current_work_part"`、`expected_part_path` 可选，省略 `expected_pid`/`expected_session_epoch` 时自动绑定当前会话，显式传入时严格校验）；读错误不再熔断写入或锁死 `nx_return`，提供 `nx_unfreeze` 受控解冻；`active.json` 僵尸 PID 自动清理，并提供 `nx_terminate_journal` 终止卡死 `run_journal.exe` / 监管子进程（绝不碰 `ugraf.exe`）。
+
+所有原生特征/草图/基准面/空间曲线创建工具及 `nx_prepare_v3_composition` 实体步骤均支持可选 UTF-8 `feature_name` 参数（<= 128 字符，优先中文，禁止 `\`、`:`、`*` 与控制字符），并在 `nx_inspect_part` / `nx_inspect_sketch` 中读回 `"name"` 字段。特征与参数修改 `DoUpdate` 成功后自动刷新视口（`RefreshViews`）。具体支持范围见随包功能说明（`app/docs/installed-user-guide.md`）与 `nx_get_capabilities`。
 
 ## 目标机准备
 
@@ -10,12 +19,12 @@
 | --- | --- |
 | 目标机预装 | 64 位 CPython 3.11+（`python.exe` 在 `PATH` 中，找不到合格版本时回退 `py.exe -3`，安装器与启动器会跳过未配置的 WindowsApps 占位别名并保留 `-I -B`；服务只用标准库）；PowerShell 7.x（`pwsh.exe` 在客户端 PATH 中，用于安装和 STDIO）；Windows PowerShell 5.1（用于启动 NX 和读取系统策略）。 |
 | 目标机预装 | .NET Framework 4.8 / 4.8.1；所选 UG11 或 NX2506 的 `NXBIN`、`managed` 运行库、有效许可及对应 Windows 运行组件。 |
-| 发布包 | 根目录的 `install.ps1`、`release.json`、本指南；`app` 下包含 Python 服务、启动与诊断脚本、功能文档和 Codex 本地插件。 |
+| 发布包 | `UG-Modeling-plugins-2.0.0-v2.zip` 根目录的 `install.ps1`、`release.json`、本指南；`app` 下包含 Python 服务、启动与诊断脚本、功能文档和 Codex 本地插件。 |
 | 发布包预编译 | 按 `NX2506` 与 `UG11` 双系列各自提供 `4 + 1` 共 5 项（合计 10 项二进制产物）：`app/native/<系列>/M2` 含 `M2Bridge.dll`、`M2Entry.dll`、`M2JsonlHelper.exe`、`ReferenceGeometryNative.dll` 4 项，`app/native/<系列>/nx-profile/startup/M2Startup.dll` 1 项。NXOpen 由目标机已安装的 NX 提供。 |
 
 ## 从 ZIP 首装或更新
 
-以下命令在 **PowerShell 7** 中运行。先将 ZIP 解压到独立于安装目录的文件夹，并进入含 `install.ps1` 的目录；若从网络下载，先执行 `Unblock-File -LiteralPath <ZIP路径>` 再解压。更新或重装前，先断开使用该安装的 MCP 客户端，正常保存并退出 NX、Journal 和桥接 helper。
+以下命令在 **PowerShell 7** 中运行。先将 `UG-Modeling-plugins-2.0.0-v2.zip` 解压到独立于安装目录的文件夹，并进入含 `install.ps1` 的目录；若从网络下载，先执行 `Unblock-File -LiteralPath <ZIP路径>` 再解压。更新或重装前，先断开使用该安装的 MCP 客户端，正常保存并退出 NX、Journal 和桥接 helper。
 
 ```powershell
 python.exe -I -B -c "import sys, struct; print(sys.version.split()[0], struct.calcsize('P') * 8)"
@@ -40,6 +49,14 @@ $iconPath = Read-Host '请输入平时能启动建模功能的那个 .lnk 的完
 首装请选择专用新目录。安装器会写入 `installation.json`、`mcp-config.json`、`app` 和 `sessions`，首次启动桥接时自动生成私有令牌。双版本共存时可为 UG11 和 NX2506 分别建立独立安装目录，切换版本前先归还并正常退出已连接的 NX 窗口。
 
 **更新或重装同一版本**时，直接运行 `./install.ps1 -NxRoot $nxRoot -InstallRoot $installRoot` 即可沿用原有启动入口、私有配置、令牌和会话目录；若显式传入启动参数，需与现有配置一致。
+
+安装或更新完成后，建议运行离线包校验确认 V2 版本、48 个工具与 STDIO 握手正常：
+
+```powershell
+python.exe -I -B "$installRoot/app/tools/verify-installed-package.py" "$installRoot/app"
+```
+
+期望输出 `version: "2.0.0"`、`tool_count: 48`、`installed_stdio: "PASS"`（并确认包含 `nx_unfreeze` 与 `nx_terminate_journal`）。
 
 ## 在 Codex 中安装本地插件
 
@@ -77,7 +94,7 @@ $server = @{ command = $shellExe; args = @('-NoProfile','-NonInteractive','-File
 可将以下引导清单直接交给当前客户端的 AI 助手执行（保留已有配置、不要未经确认自动启动或强关 NX）：
 
 ```text
-请根据我的 Windows 本机环境，为当前 AI 客户端自适配配置已解压/已安装的 UG-Modeling-plugins：
+请根据我的 Windows 本机环境，为当前 AI 客户端自适配配置已解压/已安装的 UG-Modeling-plugins V2（2.0.0）：
 
 1. 检查本机环境（只读）：
    - 运行 app/tools/diagnostics/find-nx-installations.ps1 识别 NX11 / NX2506 安装路径；多个候选时先向我确认目标版本。
@@ -88,8 +105,9 @@ $server = @{ command = $shellExe; args = @('-NoProfile','-NonInteractive','-File
 2. 安装/更新运行时并离线自检：
    - 用 PowerShell 7 在解压根目录运行 ./install.ps1（首装或更新均适用，按需传 -NxRoot、-InstallRoot 及启动入口参数）。
    - 对已有源码关联安装（installation.json 含匹配的 source_root），更新请改用仓库的 tools/install/install-local.ps1。
-   - 使用检出的 64 位 Python >= 3.11 运行离线冒烟检查：
+   - 使用检出的 64 位 Python >= 3.11 运行离线校验：
      <python> -I -B "<InstallRoot>\app\tools\verify-installed-package.py" "<InstallRoot>\app"
+   - 核对输出：version == "2.0.0"、tool_count == 48、installed_stdio == "PASS"。
 
 3. 探测当前客户端配置路径与 JSON Schema 并合入 MCP 条目（不要覆盖其他服务，同一客户端只保留一个提供者）：
    - 统一入口命令：<pwsh.exe 绝对路径>，参数：["-NoProfile", "-NonInteractive", "-File", "<InstallRoot>\\app\\tools\\start-mcp.ps1"]。
@@ -99,35 +117,41 @@ $server = @{ command = $shellExe; args = @('-NoProfile','-NonInteractive','-File
      * servers：VS Code / GitHub Copilot（用户 mcp.json 或工作区 .vscode/mcp.json）。
      * mcp.servers（或 mcp.<name>，以当前版本 schema 为准；"type": "local"，command 为字符串数组）：OpenCode（~/.config/opencode/opencode.json）。
 
-4. 接入 SKILL.md 与安全/接管规则：
+4. 接入 SKILL.md 与核心规则：
    - Skill 位于 <InstallRoot>\app\codex-marketplace\plugins\nx-sketch-mcp\skills\nx-modeling\SKILL.md（源码仓库位于 plugins/nx-sketch-mcp/skills/nx-modeling/SKILL.md）。
    - 边界与接管合同位于 <InstallRoot>\app\docs\installed-user-guide.md 与 <InstallRoot>\app\docs\session\session-epoch-takeover.md。
    - 按当前客户端原生机制引用或安装：SKILL.md / .agents/skills/、AGENTS.md、CLAUDE.md、.cursor/rules/、.github/copilot-instructions.md、GEMINI.md 等；Claude Desktop 不自动注入 SKILL.md，请提示我将核心规则放入 Project instructions。
-   - 保留关键约束：先获授权再 nx_takeover、串行执行、UNKNOWN/停写立即停止且不重放不强关、收尾调用 nx_return。
+   - 保留核心约束：先获授权再 nx_takeover（保留 PID/session_epoch 防改错窗口底线）、主线程串行执行、单特征失败自动 UndoToMark、工程师手工建模风格（默认纯数值常量尺寸与中文 feature_name）、遇 UNKNOWN/停写先排查再按需 nx_unfreeze、收尾调用 nx_return。
 
 5. 重载与确认：
-   - 提示我重载/信任该 MCP 服务并核对 tools/list。
+   - 提示我重载/信任该 MCP 服务并核对 tools/list（48 个工具）。
    - 仅在我授权后调用 nx_ensure_ready 与 nx_get_capabilities；汇报已修改文件、自检结果和待人工确认项。
 ```
 
 ## 从工具发现到最小建模
 
-1. 在客户端查看已发现的工具清单（参数以 `tools/list` 为准）。如需在启动 NX 前确认安装完整性，可运行 `python.exe -I -B "$installRoot/app/tools/verify-installed-package.py" "$installRoot/app"`（若 `PATH` 中无可用 64 位 Python 3.11+，改用 `py.exe -3 -I -B`）。
+1. 在客户端查看已发现的工具清单（48 个工具，参数以 `tools/list` 为准）。如需在启动 NX 前确认安装完整性，可运行 `python.exe -I -B "$installRoot/app/tools/verify-installed-package.py" "$installRoot/app"`（若 `PATH` 中无可用 64 位 Python 3.11+，改用 `py.exe -3 -I -B`），确认 `installed_stdio: "PASS"`。
 2. 检查启动所需的本机入站防火墙规则：`& "$installRoot/app/tools/verify-m2-local-network.ps1" -NxExe "$nxRoot/NXBIN/ugraf.exe"`。若缺少规则，由管理员按需运行 `& "$installRoot/app/tools/diagnostics/block-nx-inbound.ps1" -NxExe "$nxRoot/NXBIN/ugraf.exe"`，再切回客户端身份复查至 `confirmed`。
-3. 调用 `nx_ensure_ready`。返回 `STARTING` 时处理 NX 窗口中的许可或启动提示后重试；返回 `READY` 后，可用 `nx_get_capabilities` 和 `nx_bridge_status` 确认适配器与会话状态。在已连接的 NX 窗口打开独立的毫米 `.prt`（或导入 STEP 后另存为独立毫米 `.prt`）。
-4. 取得用户明确授权后调用 `nx_takeover`，传入当前 PID、`expected_session_epoch`、零件绝对路径、`artifact_scope=saved_independent_copy` 和 `authorize=true`，并用 `nx_inspect_part` 获取当前修订。每次操作使用独立的 `operation_id` 和当前会话凭据。
-5. 调用 `nx_prepare_sketch` 生成草图计划，经 `nx_execute_plan` 执行、`nx_get_operation` 确认完成，并用 `nx_verify_part` 回读草图 ID 和修订。
-6. 调用 `nx_prepare_extrude` 选择该草图并设置拉伸方向、方式与限值，执行后查询结果并回读实体与特征。
-7. 如需保存结果，调用 `nx_save_copy`（指定新路径并设 `reopen=true`），按操作结果更新 `new_ownership_id` 与 `new_binding_epoch`。收尾调用 `nx_return`，确认 `HUMAN_OWNED` 且 `safe_for_human=true`。若遇 `UNKNOWN` 或停写，立即停止写入并按原 `operation_id` 排查。
+3. 调用 `nx_ensure_ready`。返回 `STARTING` 时处理 NX 窗口中的许可或启动提示后重试；返回 `READY` 后，可用 `nx_get_capabilities` 和 `nx_bridge_status` 确认适配器与会话状态。在已连接的 NX 窗口打开独立的毫米 `.prt`（空白件或含已有特征的真实零件均可，或导入 STEP 后另存为独立毫米 `.prt`）。
+4. 取得用户授权后调用 `nx_takeover`：默认 `authorize=true`、`artifact_scope="current_work_part"`、`expected_part_path` 可选，省略 `expected_pid`/`expected_session_epoch` 时会自动绑定当前会话（若多窗口或需锁定指定窗口，显式传入 `expected_pid` 与 `expected_session_epoch` 严格校验）。`current_work_part` 与 `saved_independent_copy` 同等可写。随后用 `nx_inspect_part` 获取当前修订与特征列表。
+5. **一步直执行（推荐）**：调用 `nx_prepare_sketch(..., execute=true)` 直接创建草图并完成视口刷新；再调用 `nx_prepare_extrude(..., execute=true)` 拉伸成体。如需先预览计划再执行，可保持 `execute=false`（默认），随后调用 `nx_execute_plan(plan_id=..., wait=true)` 同步等待终态（`wait=false` 为异步派发后用 `nx_get_operation` 轮询）。可用 `nx_verify_part` 按需回读草图/实体与修订。
+6. 如需保存结果，调用 `nx_save_copy`：默认 `reopen=true`、`allow_overwrite=false`、`in_place=false`；按场景可设 `reopen=false`（仅保存副本不重开）、`allow_overwrite=true`（允许覆盖目标文件）或显式授权 `in_place=true`（原位保存当前零件）。若触发重开，按返回结果更新 `new_ownership_id` 与 `new_binding_epoch`。
+7. 收尾调用 `nx_return`，确认 `HUMAN_OWNED` 且 `safe_for_human=true`。读操作错误不会熔断写入或锁死 `nx_return`；若遇写入停滞，先按原 `operation_id` 排查，确认安全后可调用 `nx_unfreeze` 解冻；若独立 Journal 卡死，调用 `nx_terminate_journal`（不触碰 `ugraf.exe`）。
 
-## 建模规范
+## 建模规范与安全底线
 
-- **灵活遵循工程师手工建模风格并简化步骤**：按清晰、可追溯的结构与工艺顺序组织特征树（基准、主体成形、孔/槽/镜像/阵列以及倒斜角与边倒圆等修饰特征），在“手工风格清晰度”与“步骤简洁度”之间做好平衡，方便后续尺寸与特征局部修改、关联再生及另存重开。
-- **不局限于草图，按几何性质自由选用原生特征与高级建模方法**：需要后续调整的平面轮廓按需采用可编辑原生草图并补齐闭合、定位约束与驱动尺寸；基准面、孔与螺纹孔、外螺纹、螺旋齿槽、空间曲线、扫掠、拉伸、旋转、布尔、阵列/镜像、倒斜角、边倒圆、参数/块绑定，以及授权范围内的 `nx_run_journal` 复杂高级建模均可直接使用。
-- **特征树命名优先使用中文**：创建基准面、草图、空间曲线及各类建模特征时，优先通过可选 `feature_name` 参数（UTF-8、<= 128 字符，禁止 `\`、`:`、`*` 与控制字符；或在授权 `nx_run_journal` 脚本中调用 `SetName`）赋予直观中文语义名（如 `顶面基准面`、`底座轮廓草图`、`主体底座拉伸`、`主安装孔`、`外缘倒斜角`、`边倒圆`），并通过 `nx_inspect_part` / `nx_inspect_sketch` 读回 `"name"`；内部对象绑定仍使用 `journal_id` 等标识。
+- **工程师手工建模风格与简洁步骤**：按清晰、可追溯的工艺顺序组织特征树（基准、主体成形、孔/槽/扫掠/镜像/阵列以及倒斜角与边倒圆等修饰特征），兼顾结构清晰度与步骤简洁度，方便后续局部改参、关联再生与重开。
+- **默认“设为常量”纯数值常量尺寸**：草图驱动尺寸与 3D 特征参数默认创建为原生纯数值常量（`p#=<num>`），不自动重命名自定义表达式、不自动建立公式关联；仅在用户明确要求参数化公式关联时才建公式。
+- **特征树语义中文命名**：创建基准面、草图、空间曲线及各类建模特征时，优先通过可选 `feature_name` 参数（UTF-8、<= 128 字符，禁止 `\`、`:`、`*` 与控制字符；或在授权 `nx_run_journal` 脚本中调用 `SetName`）赋予直观中文名（如 `顶面基准面`、`底座轮廓草图`、`主体底座拉伸`、`主安装孔`、`外缘倒斜角`、`边倒圆`），并通过 `nx_inspect_part` / `nx_inspect_sketch` 读回 `"name"`。
+- **实时视口联动**：特征与参数修改 `DoUpdate` 成功后自动刷新当前零件视图（`RefreshViews`），打开的 UG 窗口实时可见每一步建模。
+- **保留的三条安全底线**：
+  1. **NX 主 STA 线程单飞队列**：桥接侧串行派发所有 NXOpen 调用，防止并发调用导致 UG 闪退。
+  2. **双 SDK 独立编译与 UG11 适配**：`NX2506` 与 `UG11` 各自隔离编译；`UG11` 独立 Journal 保持 Python 3.4 批处理模式，不强塞 `ugraf.exe` 主线程。
+  3. **基础会话绑定与事务回滚**：保留 PID/`session_epoch` 绑定校验防改错窗口，单特征失败自动 `UndoToMark` 避免遗留脏半成品。所有通信严格限制在本机回环（`127.0.0.1`）或私有 IPC，严禁暴露到公网。
 
 ## 恢复与排障
 
 - **安装或更新中断**：若安装器已自动回滚，解除占用等原因后重试即可。若安装根遗留 `.nx-install-stage-*` 目录，先关闭相关客户端和 NX，按目录内 `transaction.json` 核对并恢复已有受管文件或清理本次新建的半成品目录，再重新安装。
 - **启动或连接失败**：`STARTUP_LOAD_FAILED` 时查看配置中 `token_file` 同目录下的 `startup.last_error.txt`，检查版本匹配、DLL 解除阻止状态和 NX 运行库；`READY_TIMEOUT` 时检查 NX 窗口弹窗、许可提示和 `nx_bridge_status`；操作报许可错误时记录操作名、版本和原始返回码交许可管理员处理。
+- **写入冻结或 Journal 卡死**：读操作报错不会锁死 `nx_return` 或写入；遇到写入冻结时先通过 `nx_get_operation` 排查原操作状态，再调用 `nx_unfreeze` 恢复；独立 Journal 异常退出残留 `active.json` 会随 PID 检查自动清理，仍在卡死时调用 `nx_terminate_journal` 清理 `run_journal.exe` / 监管子进程（绝不影响 `ugraf.exe`）。
 - **老安装兼容**：仅配置了手动桥接、无 `launch` 字段的旧安装更新时可省略 `-LaunchShortcut`、`-DirectLaunch`、`-NxMode` 以保留原配置。自动启动与独立 Journal 依赖匹配的 `launch.nx_executable`（独立 Journal 使用同一 NX 的 `run_journal.exe`）。

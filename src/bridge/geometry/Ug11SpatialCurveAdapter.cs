@@ -16,6 +16,7 @@ public sealed partial class M2OpenModelAdapter : IM3SpatialCurveOperationAdapter
         internal F20SpatialGeometry Geometry;
         internal bool Consumed;
         internal Dictionary<string, SpatialCurveRecord> PriorCurvesBefore;
+        internal Dictionary<Tag, string> SketchGeometryJidsBefore;
         internal string SemanticWithoutCurvesBefore;
         internal string CurveTag, CurveId, GeometryAfter;
         internal string FeatureName;
@@ -27,13 +28,99 @@ public sealed partial class M2OpenModelAdapter : IM3SpatialCurveOperationAdapter
         internal string Id, Signature;
     }
 
-    private static string SemanticWithoutCurves(Map snapshot)
+    private static string SemanticWithoutCurves(Map snapshot, Dictionary<string, string> afterToBeforeEntityJids = null)
     {
         Map copy = new Map(snapshot);
         copy.Remove("curve_ids");
         copy.Remove("spatial_curves");
         Dictionary<string, double?> volumes;
-        return Ug11InventoryRevision.SemanticProjection(copy, out volumes);
+        return Ug11InventoryRevision.SemanticProjection(copy, out volumes, afterToBeforeEntityJids);
+    }
+
+    private static Dictionary<Tag, string> CaptureSketchGeometryJids(Part part)
+    {
+        var jids = new Dictionary<Tag, string>();
+        Sketch[] sketches = part.Sketches.ToArray();
+        if (sketches == null) throw new M2ModelException("MODEL_READ_FAILED", "Sketches.ToArray returned null during spatial curve preparation");
+        foreach (Sketch sketch in sketches)
+        {
+            if (sketch == null) throw new M2ModelException("MODEL_READ_FAILED", "null sketch in spatial curve inventory");
+            NXObject[] members = sketch.GetAllGeometry();
+            if (members == null) throw new M2ModelException("MODEL_READ_FAILED", "sketch membership unavailable");
+            foreach (NXObject member in members)
+            {
+                if (member == null || member.Tag == Tag.Null) continue;
+                string jid = Read.RequiredJournalId(member, "sketch geometry");
+                string existing;
+                if (jids.TryGetValue(member.Tag, out existing))
+                {
+                    if (!String.Equals(existing, jid, StringComparison.Ordinal))
+                        throw new M2ModelException("MODEL_READ_FAILED", "inconsistent sketch geometry JournalIdentifier for tag " + member.Tag.ToString());
+                }
+                else
+                {
+                    jids.Add(member.Tag, jid);
+                }
+            }
+        }
+        return jids;
+    }
+
+    private static Dictionary<string, string> BuildSketchGeometryJidRemap(Part part, Dictionary<Tag, string> beforeByTag)
+    {
+        if (part == null || beforeByTag == null || beforeByTag.Count == 0) return null;
+        var allBeforeJids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string beforeJid in beforeByTag.Values)
+            if (String.IsNullOrEmpty(beforeJid) || !allBeforeJids.Add(beforeJid)) return null;
+
+        Sketch[] sketches = part.Sketches.ToArray();
+        if (sketches == null) return null;
+        var currentByTag = new Dictionary<Tag, string>();
+        foreach (Sketch sketch in sketches)
+        {
+            if (sketch == null) return null;
+            NXObject[] members = sketch.GetAllGeometry();
+            if (members == null) return null;
+            foreach (NXObject member in members)
+            {
+                if (member == null || member.Tag == Tag.Null) return null;
+                string afterJid = member.JournalIdentifier;
+                if (String.IsNullOrEmpty(afterJid)) return null;
+                string existing;
+                if (currentByTag.TryGetValue(member.Tag, out existing))
+                {
+                    if (!String.Equals(existing, afterJid, StringComparison.Ordinal)) return null;
+                }
+                else
+                {
+                    currentByTag.Add(member.Tag, afterJid);
+                }
+            }
+        }
+        var seenAfterJids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string afterJid in currentByTag.Values)
+        {
+            if (!seenAfterJids.Add(afterJid)) return null;
+        }
+        var afterToBefore = new Dictionary<string, string>(StringComparer.Ordinal);
+        var seenRemappedJids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (KeyValuePair<Tag, string> entry in currentByTag)
+        {
+            string beforeJid;
+            if (beforeByTag.TryGetValue(entry.Key, out beforeJid) &&
+                !String.Equals(entry.Value, beforeJid, StringComparison.Ordinal))
+            {
+                if (String.IsNullOrEmpty(beforeJid)) return null;
+                if (afterToBefore.ContainsKey(entry.Value)) return null;
+                afterToBefore.Add(entry.Value, beforeJid);
+                if (!seenRemappedJids.Add(beforeJid)) return null;
+            }
+            else
+            {
+                if (!seenRemappedJids.Add(entry.Value)) return null;
+            }
+        }
+        return afterToBefore.Count == 0 ? null : afterToBefore;
     }
 
     // Include internal guides in preservation even though public spatial inventory omits them.
@@ -81,6 +168,7 @@ public sealed partial class M2OpenModelAdapter : IM3SpatialCurveOperationAdapter
                 Binding = binding, Geometry = geometry,
                 FeatureName = request.FeatureName,
                 PriorCurvesBefore = CaptureNonSketchCurves(state.Part),
+                SketchGeometryJidsBefore = CaptureSketchGeometryJids(state.Part),
                 SemanticWithoutCurvesBefore = SemanticWithoutCurves(captured)
             };
             if (!Read.SameTagSets(plan.ObjectTagsBefore, Read.SnapshotPartObjectTags(state.Part, UFSession.GetUFSession())))
@@ -496,10 +584,11 @@ public sealed partial class M2OpenModelAdapter : IM3SpatialCurveOperationAdapter
                     tags.Remove(arcData.matrix_tag);
             }
             inventory = inventory && Read.SameTagSets(plan.ObjectTagsBefore, tags);
-            bool semantic = spatial.SemanticWithoutCurvesBefore == SemanticWithoutCurves(current);
+            Dictionary<string, string> afterToBeforeJids = BuildSketchGeometryJidRemap(part, spatial.SketchGeometryJidsBefore);
+            bool semantic = spatial.SemanticWithoutCurvesBefore == SemanticWithoutCurves(current, afterToBeforeJids);
             bool bodies = Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, state.VolumeBaseline) &&
                 StringDictionariesEqual(plan.BodySignaturesBefore, Read.CaptureAllBodySignaturesByTag(part));
-            bool sketches = Ug11InventoryRevision.SketchesEqualIgnoringTransientPlaneIds(plan.SketchesBefore, current["sketches"]);
+            bool sketches = Ug11InventoryRevision.SketchesEqualIgnoringTransientPlaneIds(plan.SketchesBefore, current["sketches"], afterToBeforeJids);
             bool preserved = old && unique && standalone && semantic && inventory && bodies && sketches;
             Map preservation = new Map {
                 { "prior_curves", old }, { "unique_new_curve", unique }, { "independent_of_sketch", standalone },

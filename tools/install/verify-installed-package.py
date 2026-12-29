@@ -1,9 +1,14 @@
-"""Verify the installed MCP entry point offline, without starting NX."""
+"""Verify the installed UG-Modeling-plugins V2 MCP entry point offline (2.0.0, 48 tools, NX2506/UG11), without starting NX."""
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+
+
+EXPECTED_SERVER_NAME = 'nx-sketch-mcp'
+EXPECTED_VERSION = '2.0.0'
+EXPECTED_TOOL_COUNT = 48
 
 
 def main():
@@ -35,16 +40,26 @@ def main():
         init = by_id.get(1, {}).get('result', {})
         listing = by_id.get(2, {}).get('result', {}).get('tools', [])
         names = [item['name'] for item in listing]
+        server_info = init.get('serverInfo', {})
         required = {'nx_ensure_ready', 'nx_get_capabilities', 'nx_bridge_status', 'nx_bridge_ping',
+                    'nx_unfreeze', 'nx_terminate_journal',
                     'nx_inspect_reference', 'nx_analyze_v3_reference', 'nx_prepare_v3_composition',
                     'nx_v3_compare_design_options'}
         removed = {'nx_v3_review_disk_source', 'nx_v3_export_reviewed_ug11',
-                   'nx_v3_start_parametric_file_analysis', 'nx_v3_get_parametric_file_analysis'}
-        if (init.get('protocolVersion') != '2025-11-25' or not init.get('serverInfo', {}).get('version')
-                or not required.issubset(names) or removed.intersection(names)
-                or len(names) != len(set(names))):
-            raise RuntimeError('installed MCP initialization or tool listing is invalid')
-    print(json.dumps({'version': init['serverInfo']['version'], 'tool_count': len(names),
+                   'nx_v3_start_parametric_file_analysis', 'nx_v3_get_parametric_file_analysis',
+                   'nx_prepare_block_binding'}
+        if init.get('protocolVersion') != '2025-11-25' or server_info.get('name') != EXPECTED_SERVER_NAME:
+            raise RuntimeError('installed MCP initialization identity or protocol version is invalid')
+        if server_info.get('version') != EXPECTED_VERSION:
+            raise RuntimeError(f"installed MCP version mismatch: expected {EXPECTED_VERSION}, got {server_info.get('version')!r}")
+        if (len(names) != EXPECTED_TOOL_COUNT or len(names) != len(set(names))
+                or not required.issubset(names) or removed.intersection(names)):
+            raise RuntimeError(
+                f"installed MCP tool listing is invalid: count={len(names)}, "
+                f"missing={sorted(required.difference(names))}, "
+                f"removed={sorted(removed.intersection(names))}"
+            )
+    print(json.dumps({'version': server_info['version'], 'tool_count': len(names),
                       'installed_stdio': 'PASS', 'native_execution': 'NOT_RUN'}))
 
 

@@ -1,5 +1,5 @@
 #requires -Version 7.0
-# Install or update from an unpacked release. This does not register a client or start NX.
+# Install or update an unpacked UG-Modeling-plugins V2 release (2.0.0, NX2506 Full + UG11 UG11Direct). This does not register a client or start NX.
 param(
     [Parameter(Mandatory=$true)][string]$NxRoot,
     [string]$InstallRoot = '',
@@ -272,7 +272,7 @@ try {
             pipe_name = 'nx-sketch-mcp-' + $sessionId
             token_file = Join-Path $privateDir 'bridge.token'
             helper_path = Join-Path $app "native/$family/M2/M2JsonlHelper.exe"
-            timeout_seconds = 5
+            timeout_seconds = 45
             launch = [ordered]@{nx_executable=$selectedExe; startup_directory=(Join-Path $app "native/$family/nx-profile/startup"); ready_timeout_seconds=30; bridge_family=$family; nxopen_version=$sdkVersion}
         }
         if ($LaunchShortcut) { $config.launch.shortcut_path = $LaunchShortcut }
@@ -318,7 +318,7 @@ try {
     $stagedMetadata = Join-Path $stage 'installation.json'
     [IO.File]::WriteAllText($stagedMetadata,($metadata | ConvertTo-Json -Depth 30),[Text.UTF8Encoding]::new($false))
     Apply-File $stagedMetadata $metadataPath 'installation.json'
-    Write-Output ('Installed version ' + $release.version + '; offline MCP verification passed; native execution not run. Client registration is separate.')
+    Write-Output ('Installed UG-Modeling-plugins V2 version ' + $release.version + '; offline MCP verification passed; native execution not run. Client registration is separate.')
 } catch {
     $failure = $_
     $rollbackErrors = [Collections.Generic.List[string]]::new()

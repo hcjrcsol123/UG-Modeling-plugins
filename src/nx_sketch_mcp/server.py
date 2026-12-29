@@ -1,4 +1,4 @@
-"""Minimal MCP 2025-11-25 stdio server for local bridge diagnostics."""
+"""UG-Modeling-plugins V2 MCP 2025-11-25 stdio server for local NX modeling and bridge control."""
 
 from __future__ import annotations
 
@@ -90,9 +90,10 @@ _EXECUTE_SCHEMA = {
     "type": "boolean",
     "default": False,
     "description": (
-        "When true, immediately executes the prepared plan and waits for completion in a single "
-        "step (equivalent to calling nx_execute_plan with wait=true). When false (default), "
-        "returns only the prepared plan without modifying the model."
+        "When true, immediately executes the prepared plan, waits for terminal completion, and "
+        "refreshes the live NX viewport (RefreshViews) in a single step (equivalent to calling "
+        "nx_execute_plan with wait=true). When false (default), returns only the prepared plan "
+        "without modifying the model."
     ),
 }
 _FEATURE_NAME_SCHEMA = {
@@ -324,7 +325,11 @@ def _hole_schema() -> dict[str, Any]:
             required = list(properties)
             if depth_mode == "blind":
                 properties["tip_angle_deg"] = {
-                    "anyOf": [{"type": "number", "minimum": 0, "exclusiveMaximum": 180}, {"type": "null"}]
+                    "anyOf": [{"type": "number", "minimum": 0, "exclusiveMaximum": 180}, {"type": "null"}],
+                    "description": (
+                        "Optional blind-hole tip angle in [0, 180) degrees (0 = flat-bottom blind hole, "
+                        "default 118; null or omitted uses default). Forbidden on through holes."
+                    ),
                 }
             properties["feature_name"] = dict(_FEATURE_NAME_SCHEMA)
             variants.append({"type": "object", "properties": properties,
@@ -561,8 +566,18 @@ def _sketch_offset_schema() -> dict[str, Any]:
             "side": {"type": "string", "enum": ["left", "right"]},
             "retain_original": {"type": "boolean", "const": True},
             "join_mode": {"type": "string", "enum": ["extension", "arc"]},
-            "copy_count": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1},
-            "symmetric": {"type": "boolean", "default": False},
+            "copy_count": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 64,
+                "default": 1,
+                "description": "Optional number of offset copies (1 to 64, default 1).",
+            },
+            "symmetric": {
+                "type": "boolean",
+                "default": False,
+                "description": "When true, offsets symmetrically to both sides of the curve chain (default false).",
+            },
         },
         "required": [
             "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
@@ -606,9 +621,20 @@ def _sketch_pattern_schema() -> dict[str, Any]:
             "type": "number", "exclusiveMinimum": -360, "exclusiveMaximum": 360,
             "not": {"const": 0},
         },
-        "axis_curve_id": {"type": "string", "minLength": 1, "maxLength": 4096},
-        "axis_origin_xy": dict(_POINT_2_SCHEMA),
-        "axis_direction_xy": dict(_POINT_2_SCHEMA),
+        "axis_curve_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096,
+            "description": "Sketch curve ID used as mirror axis (mutually exclusive with axis_origin_xy/axis_direction_xy).",
+        },
+        "axis_origin_xy": {
+            **dict(_POINT_2_SCHEMA),
+            "description": "Custom mirror axis origin [x, y] in sketch-local mm (paired with axis_direction_xy; mutually exclusive with axis_curve_id).",
+        },
+        "axis_direction_xy": {
+            **dict(_POINT_2_SCHEMA),
+            "description": "Custom nonzero mirror axis direction [dx, dy] in sketch-local coordinates (norm > 1e-9; mutually exclusive with axis_curve_id).",
+        },
     }
     all_of: list[dict[str, Any]] = []
     for mode, fields in mode_fields.items():
@@ -735,21 +761,17 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_get_capabilities",
         "title": "NX bridge capabilities",
         "description": (
-            "Returns bridge capabilities, active-operation count, and write-halt state. Model "
-            "writes require model_write_enabled=true for an AI_OWNED session with "
-            "writes_halted=false; supported operations, geometry, units, and constraints are "
-            "listed in model_write_support and model_native_geometry_support. "
-            "model_helical_adapter_available and model_helical_write_enabled report whether the "
-            "loaded bridge supports and currently permits helical thread/groove preparation. "
-            "model_hole_adapter_available and model_hole_write_enabled report hole preparation status. "
-            "model_datum_plane_adapter_available and model_datum_plane_write_enabled report whether "
-                "the separate datum-plane adapter supports and currently permits datum-plane preparation. "
-                "model_sketch_pattern_adapter_available and model_sketch_pattern_write_enabled report whether "
-                "the optional sketch-pattern adapter supports and currently permits pattern operations. "
-                "model_sketch_projection_adapter_available and model_sketch_projection_write_enabled report whether "
-                "the sketch-projection adapter supports and currently permits projection operations. "
-                "model_native_geometry_support.sketch_corner describes explicit sketch fillet and chamfer support. "
-            "Ownership takeover requires explicit human confirmation."
+            "Returns UG-Modeling-plugins V2 bridge capabilities, active-operation count, and write-halt state. "
+            "Model writes require model_write_enabled=true for an AI_OWNED session with writes_halted=false; "
+            "supported operations, geometry, units, and constraints are listed in model_write_support, "
+            "model_native_geometry_support, model_v3_composition_write_support, and model_save_copy_support. "
+            "Per-family *_adapter_available and *_write_enabled flags report live support for datum planes, "
+            "sketches, sketch edits (corner, offset, pattern, projection, reference_conversion), extrude, "
+            "revolve, sweep, boolean, chamfer, edge_blend, feature_mirror, feature_pattern, hole, helical "
+            "thread/groove, spatial_curve, v3_composition, and save options. "
+            "Use nx_takeover (defaults to authorize=true and artifact_scope='current_work_part' with PID/"
+            "session_epoch guard) to take ownership, and nx_unfreeze to clear a write halt. Read-only calls "
+            "never freeze writes."
         ),
         "inputSchema": _empty_schema(),
         "annotations": {
@@ -763,9 +785,10 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_bridge_status",
         "title": "Local bridge status",
         "description": (
-            "Returns cached local bridge status only. It includes model_write_enabled, "
-            "writes_halted, write_halt_reason, and active_operations so write freezes and "
-            "unknown outcomes are visible. It does not read or change NX model data."
+            "Returns cached local bridge status only, including pid, session_epoch, model_write_enabled, "
+            "writes_halted, write_halt_reason, and active_operations so write freezes and unknown outcomes "
+            "are visible. Read-only errors do not freeze writes; call nx_unfreeze to clear any write halt. "
+            "It does not read or change NX model data."
         ),
         "inputSchema": _empty_schema(),
         "annotations": {
@@ -892,7 +915,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_get_session",
         "title": "Get NX session",
-        "description": "Reads session metadata for ownership_id and binding_epoch. Model reads are enabled only while the session is AI_OWNED.",
+        "description": "Reads session metadata (NX version, session_epoch, load instance, and active Work Part identity) for ownership_id and binding_epoch. Read-only; enabled while the session is AI_OWNED and never triggers a write halt.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -912,7 +935,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_inspect_part",
         "title": "Inspect NX part",
-        "description": "Reads the owned NX part identified by ownership_id and binding_epoch. This model read is enabled only while the session is AI_OWNED.",
+        "description": "Reads the owned NX part inventory (units, bodies, faces, edges, features, datum planes, sketches, curves, and expressions) for ownership_id and binding_epoch. Read-only; enabled while the session is AI_OWNED and never triggers a write halt.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -932,7 +955,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_inspect_reference",
         "title": "Inspect reference inventory",
-        "description": "Read the owned part and selected body with two native samples. The revision is cached and is not refreshed; equality covers only reported fields, not full geometry. Identifiers are session-local. Multiple bodies require explicit selection.",
+        "description": "Read the owned part and selected body with two native samples. The revision is cached and is not refreshed; equality covers only reported fields, not full geometry. Identifiers are session-local. Multiple bodies require explicit selection. Read-only errors return normal errors without freezing writes or locking nx_return.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -981,7 +1004,7 @@ TOOLS: list[dict[str, Any]] = [
             "and support_face_tag in the same session and revision; face_tag is not persistent across "
             "reopen. Other selectors are passed to the model query unchanged; ambiguous and unsupported "
             "selectors are reported by the backend for clarification. Optional body_id scopes the search "
-            "to one solid or sheet body. This is a read-only model query."
+            "to one solid or sheet body. This is a read-only model query and never triggers a write halt."
         ),
         "inputSchema": {
             "type": "object",
@@ -1014,7 +1037,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_inspect_sketch",
         "title": "Inspect NX sketch",
-        "description": "Reads sketch_id from the owned NX part identified by ownership_id and binding_epoch. This model read is enabled only while the session is AI_OWNED.",
+        "description": "Reads sketch_id (curves, constraints, dimensions, reference states, and solver status) from the owned NX part identified by ownership_id and binding_epoch. Read-only; enabled while the session is AI_OWNED and never triggers a write halt.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1089,8 +1112,11 @@ TOOLS: list[dict[str, Any]] = [
             "Nonparallel lines/edges must intersect as infinite lines; parallel ones are accepted only "
             "when distinct and coplanar. Repeated, coincident, degenerate, skew, or non-linear objects "
             "are rejected. Fixed, offset, angle, and two-line inputs cannot be mixed. "
-            "This returns a plan; it does not execute the plan or change the model. Use "
-            "nx_execute_plan only after reviewing the returned plan."
+            "Dimensions use plain numeric-constant native NX expressions (p#=<num>) by default, and "
+            "optional feature_name sets a semantic Chinese feature-tree name. "
+            "When execute=false (default), returns a preview plan without modifying the model (execute "
+            "with nx_execute_plan, where wait=true by default). Pass execute=true to prepare, execute, "
+            "wait for completion, and refresh the live NX viewport (RefreshViews) in one step."
         ),
         "inputSchema": {
             "type": "object",
@@ -1225,14 +1251,16 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_sketch",
         "title": "Prepare NX native sketch",
         "description": (
-            "Prepares a sketch in a free frame, on an explicitly identified support face, or on an "
-            "identified datum plane using local millimeter coordinates. A free frame uses origin_mm, "
+            "Prepares a sketch in a free frame, on an explicitly identified solid or sheet planar support "
+            "face, or on an identified datum plane (standalone DatumPlane or DATUM_CSYS internal plane) "
+            "using local millimeter coordinates. A free frame uses origin_mm, "
             "normal, and x_axis. Explicit face support (face_frame) uses support_face_id, origin_mm, and "
             "x_axis, with optional support_face_tag to disambiguate a repeated face JournalIdentifier in "
             "the current NX session; the tag is session-scoped and must not be reused after reopening the "
             "part. Its normal comes from the face, may be scoped by support_body_id, and origin_mm is "
             "automatically projected onto the face plane (origins outside the face boundary or at a hole "
-            "center are allowed). Datum support uses support_datum_plane_id and x_axis; its normal comes "
+            "center are allowed). Datum support uses support_datum_plane_id (DatumPlane or DATUM_CSYS "
+            "internal plane) and x_axis; its normal comes "
             "from the datum, and optional origin_mm defaults to the datum origin. Legacy XY/XZ/YZ plus "
             "origin_mm and selector-based support_face_selector modes remain available, including "
             "face_origin_offset_mm; selector_face supports general non-box planar faces with zero edge "
@@ -1250,10 +1278,13 @@ TOOLS: list[dict[str, Any]] = [
             "rectangles, and circles using native NX numeric-constant system expressions (p#=<num>, "
             "without renaming to custom expression names or formula links) so dimensions stay directly "
             "double-click editable in NX; named or formula expressions are opt-in only when parametric "
-            "linkage is explicitly requested. "
+            "linkage is explicitly requested. Optional feature_name sets a semantic Chinese feature-tree name. "
             "NX solver errors and OverConstrained sketches are always rejected. Multiple closed contours, "
             "holes, and open sketch geometry are checked against NX geometry and section behavior after "
-            "execution; adding curves alone does not claim a valid region. This does not execute the plan."
+            "execution; adding curves alone does not claim a valid region. "
+            "When execute=false (default), returns a preview plan without modifying the model (execute "
+            "with nx_execute_plan). Pass execute=true to prepare, execute, wait for completion, and "
+            "refresh the live NX viewport (RefreshViews) in one step."
         ),
         "inputSchema": {
             "type": "object",
@@ -1365,7 +1396,9 @@ TOOLS: list[dict[str, Any]] = [
             "(Line, Arc, Ellipse/EllipticalArc, Spline where supported by NX). "
             "The angle is measured at the first trim point between A→C and A→B, where C is the original "
             "corner and A and B are the two trim points. Linear values are millimeters and angles are degrees. "
-            "This returns a plan and does not execute it."
+            "When execute=false (default), returns a preview plan without modifying the model (execute with "
+            "nx_execute_plan or use nx_edit_sketch_corner). Pass execute=true to prepare, execute, wait for "
+            "completion, and refresh the live NX viewport (RefreshViews) in one step."
         ),
         "inputSchema": _sketch_corner_schema(),
         "annotations": {
@@ -1379,11 +1412,13 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_edit_sketch_corner",
         "title": "Edit and verify NX sketch fillet or chamfer",
         "description": (
-            "Runs prepare, execute, and S01 lightweight verification (NX update, sketch solver status, "
-            "and native geometry/body consistency) for the selected sketch corner under one operation_id. "
+            "Runs prepare, execute, S01 lightweight verification (NX update, sketch solver status, "
+            "and native geometry/body consistency), and live viewport refresh (RefreshViews) for the selected "
+            "sketch corner under one operation_id. "
             "The returned operation record is successful only when state is SUCCEEDED and verified is true. "
-            "If the outcome is UNKNOWN, query it with nx_get_operation before making another write; this tool "
-            "never replays an uncertain operation. Fillets use radius_mm. Chamfers use distance1_mm and "
+            "If the outcome is UNKNOWN, query it with nx_get_operation (and use nx_unfreeze if writes remain "
+            "halted after investigation) before making another write; this tool never replays an uncertain "
+            "operation. Fillets use radius_mm. Chamfers use distance1_mm and "
             "exactly one of distance2_mm or angle_deg, measured at the first trim point between A→C and A→B. "
             "Linear values are millimeters and angles are degrees."
         ),
@@ -1404,8 +1439,10 @@ TOOLS: list[dict[str, Any]] = [
             "traversal direction. distance_mm is positive; side is left or right in the sketch plane relative "
             "to that traversal. retain_original must be true. join_mode selects the native SketchOffsetBuilder "
             "extension or arc cap. Optional copy_count (1 to 64, default 1) creates multiple offset copies, "
-            "and optional symmetric (boolean, default false) offsets symmetrically to both sides. This tool "
-            "does not edit the model."
+            "and optional symmetric (boolean, default false) offsets symmetrically to both sides. "
+            "When execute=false (default), returns a preview without editing the model (execute with "
+            "nx_execute_plan or use nx_edit_sketch_offset). Pass execute=true to prepare, execute, wait "
+            "for completion, and refresh the live NX viewport (RefreshViews) in one step."
         ),
         "inputSchema": _sketch_offset_schema(),
         "annotations": {
@@ -1419,11 +1456,13 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_edit_sketch_offset",
         "title": "Offset and verify NX sketch curves",
         "description": (
-            "Runs native prepare, offset execution, and S01 lightweight verification under one operation_id "
+            "Runs native prepare, offset execution, S01 lightweight verification, and live viewport refresh "
+            "(RefreshViews) under one operation_id "
             "for an ordered chain of 1 to 256 sketch curves. The result retains the source curves and supports "
             "optional copy_count (1 to 64, default 1) and symmetric (boolean, default false). "
             "Success requires state=SUCCEEDED and verified=true. If the outcome is UNKNOWN, query nx_get_operation "
-            "before another write; this tool never replays an uncertain operation. distance_mm is positive and "
+            "(and use nx_unfreeze if writes remain halted after investigation) before another write; this tool "
+            "never replays an uncertain operation. distance_mm is positive and "
             "side is relative to the ordered curve traversal in the sketch plane. join_mode is extension or arc."
         ),
         "inputSchema": _sketch_offset_schema(),
@@ -1446,7 +1485,10 @@ TOOLS: list[dict[str, Any]] = [
             "signed degrees, and mirror accepts either axis_curve_id or a custom axis (axis_origin_xy and "
             "nonzero axis_direction_xy, mutually exclusive with axis_curve_id). The preview reports expected "
             "instances and transforms. Linear, rectangular, and circular edits create independent geometry-only "
-            "curves; mirror uses NX's sketch mirror builder or geometric reflection. This tool does not edit the model."
+            "curves; mirror uses NX's sketch mirror builder or geometric reflection. "
+            "When execute=false (default), returns a preview without editing the model (execute with "
+            "nx_execute_plan or use nx_edit_sketch_pattern). Pass execute=true to prepare, execute, wait "
+            "for completion, and refresh the live NX viewport (RefreshViews) in one step."
         ),
         "inputSchema": _sketch_pattern_schema(),
         "annotations": {
@@ -1460,9 +1502,11 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_edit_sketch_pattern",
         "title": "Pattern and verify NX sketch curves",
         "description": (
-            "Runs pattern preparation, execution, and S01 lightweight verification under one operation_id. "
+            "Runs pattern preparation, execution, S01 lightweight verification, and live viewport refresh "
+            "(RefreshViews) under one operation_id. "
             "Success requires state=SUCCEEDED and verified=true. If the outcome is UNKNOWN, query "
-            "nx_get_operation before another write; this tool never replays an uncertain operation. "
+            "nx_get_operation (and use nx_unfreeze if writes remain halted after investigation) before another "
+            "write; this tool never replays an uncertain operation. "
             "Counts include the source position; rectangular mode accepts non-collinear directions and "
             "count_x >= 1, count_y >= 1 with 2 <= count_x * count_y <= 256; mirror accepts either "
             "axis_curve_id or custom axis_origin_xy + axis_direction_xy. Linear, rectangular, and circular "
@@ -1484,7 +1528,9 @@ TOOLS: list[dict[str, Any]] = [
             "edges (general model curves, sketch curves, and solid or sheet body edges) into the target sketch. "
             "direction_xyz is a nonzero world XYZ vector normalized by the server and validated by the NX adapter. "
             "associative selects whether the projected geometry maintains an associative relationship to its "
-            "source. This tool does not edit the model."
+            "source. When execute=false (default), returns a preview without editing the model (execute with "
+            "nx_execute_plan or use nx_edit_sketch_projection). Pass execute=true to prepare, execute, wait "
+            "for completion, and refresh the live NX viewport (RefreshViews) in one step."
         ),
         "inputSchema": _sketch_projection_schema(),
         "annotations": {
@@ -1498,10 +1544,12 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_edit_sketch_projection",
         "title": "Project and verify NX sketch curves",
         "description": (
-            "Runs sketch projection preparation, execution, and S01 lightweight verification under one "
+            "Runs sketch projection preparation, execution, S01 lightweight verification, and live viewport "
+            "refresh (RefreshViews) under one "
             "operation_id for 1 to 256 source curves or solid/sheet edges. "
             "Success requires state=SUCCEEDED and verified=true. If the outcome is UNKNOWN, query "
-            "nx_get_operation before another write; this tool never replays an uncertain operation. "
+            "nx_get_operation (and use nx_unfreeze if writes remain halted after investigation) before another "
+            "write; this tool never replays an uncertain operation. "
             "direction_xyz is a nonzero world XYZ vector normalized by the server and validated by the NX "
             "adapter. associative selects whether the projected geometry maintains an associative relationship "
             "to its source."
@@ -1524,7 +1572,10 @@ TOOLS: list[dict[str, Any]] = [
             "target_state='reference' makes curves reference geometry and dimensions reference dimensions; "
             "target_state='active' maps to active curves and Driving dimensions (the NX 'Convert from Reference' behavior). "
             "Reference curves may still participate in geometric constraints on other sketch geometry. "
-            "Use current object IDs from nx_inspect_sketch; this does not execute the conversion."
+            "Use current object IDs from nx_inspect_sketch. When execute=false (default), returns a preview "
+            "without executing the conversion (execute with nx_execute_plan or use "
+            "nx_edit_sketch_reference_conversion). Pass execute=true to prepare, execute, wait for completion, "
+            "and refresh the live NX viewport (RefreshViews) in one step."
         ),
         "inputSchema": _sketch_reference_conversion_schema(),
         "annotations": {
@@ -1548,8 +1599,10 @@ TOOLS: list[dict[str, Any]] = [
             "selected-object work-region UI preference is not guaranteed to be restored. The edit also temporarily "
             "enables NX's FindMovableObjects sketch preference for CalculateStatus, then restores and verifies its "
             "original session value; it does not save user preferences. "
-            "Existing source associations and unselected constraints are preserved. If the outcome is UNKNOWN, "
-            "query nx_get_operation before another write; this tool never replays an uncertain operation."
+            "Existing source associations and unselected constraints are preserved, and the live NX viewport "
+            "is refreshed (RefreshViews) on commit. If the outcome is UNKNOWN, "
+            "query nx_get_operation (and use nx_unfreeze if writes remain halted after investigation) before "
+            "another write; this tool never replays an uncertain operation."
         ),
         "inputSchema": _sketch_reference_conversion_schema(),
         "annotations": {
@@ -1570,10 +1623,17 @@ TOOLS: list[dict[str, Any]] = [
             "signed start_offset_mm/end_offset_mm axial pair. Optional draft_angle_deg in (-90, 90) "
             "degrees adds taper draft; optional offset_start_mm and offset_end_mm apply thin-wall/profile "
             "offsets (when both are set, |offset_end_mm - offset_start_mm| must exceed 1e-6 mm). "
-            "Open geometry is never treated as a solid; sheet output must be requested "
-            "explicitly with profile_output='sheet', and the NX native builder must validate it. "
+            "Open curves can produce a solid (profile_output='solid') only when a nonzero thin-wall offset "
+            "(offset_start_mm and/or offset_end_mm) is supplied so NX thickens the open chain into a "
+            "thin-wall solid (subject to NX native non-degenerate wall validation); without thin-wall offset, "
+            "open geometry cannot be extruded as a solid and must request profile_output='sheet' (mode='create', "
+            "extent='finite'). "
             "Through-all is limited to solid Boolean operations with an explicit target body. "
-            "This tool prepares a plan and does not execute it."
+            "Feature parameters are created as plain numeric-constant native NX expressions (p#=<num>), "
+            "optional feature_name sets a semantic Chinese feature-tree name, and commits use S01 lightweight "
+            "verification with live viewport refresh (RefreshViews). "
+            "When execute=false (default), returns a preview plan without modifying the model (execute with "
+            "nx_execute_plan). Pass execute=true to prepare, execute, and wait in one step."
         ),
         "inputSchema": {
             "type": "object",
@@ -1590,15 +1650,27 @@ TOOLS: list[dict[str, Any]] = [
                 "depth_mm": {"type": "number", "exclusiveMinimum": 0},
                 "start_offset_mm": {"type": "number"},
                 "end_offset_mm": {"type": "number"},
-                "draft_angle_deg": {"type": "number", "exclusiveMinimum": -90, "exclusiveMaximum": 90},
-                "offset_start_mm": {"type": "number"},
-                "offset_end_mm": {"type": "number"},
+                "draft_angle_deg": {
+                    "type": "number",
+                    "exclusiveMinimum": -90,
+                    "exclusiveMaximum": 90,
+                    "description": "Optional finite taper draft angle strictly in (-90, 90) degrees.",
+                },
+                "offset_start_mm": {
+                    "type": "number",
+                    "description": "Optional thin-wall/profile start offset in mm (enables thin-wall solid extrusion on open curves when nonzero).",
+                },
+                "offset_end_mm": {
+                    "type": "number",
+                    "description": "Optional thin-wall/profile end offset in mm (when paired with offset_start_mm, |offset_end_mm - offset_start_mm| must exceed 1e-6 mm).",
+                },
                 "curve_ids": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": 256,
                     "uniqueItems": True,
                     "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "description": "Optional 1 to 256 unique active sketch curve IDs to extrude a selected subset/local loop.",
                 },
                 "target_body_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "feature_name": dict(_FEATURE_NAME_SCHEMA),
@@ -1663,13 +1735,18 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_sweep",
         "title": "Prepare NX sweep",
         "description": (
-            "Prepare a solid or sheet sweep from an explicit Sketch and ordered path curve IDs (1 to 64). "
+            "Prepares a solid or sheet sweep from an explicit Sketch section (supporting Line, Arc, Circle, "
+            "Ellipse, and Spline profiles as well as centered sections) along ordered path_curve_ids (1 to 64 "
+            "unique spatial curves or sketch curves). "
             "mode defaults to 'create' and also supports solid Boolean 'unite', 'subtract', and 'intersect' "
             "with an explicit target_body_id (target_body_id is forbidden for create; sheet profile_output "
             "supports create only). transport uses native Fixed orientation and requires twist_angle_deg=0. "
             "linear_twist uses native ByAngularLaw Linear for the requested right-hand end angle in "
-            "[-3600, 3600] degrees. Verified via S01 lightweight verification (NX update status, body "
-            "consistency, and native sweep readback). Execute with nx_execute_plan and verify with nx_verify_part."
+            "[-3600, 3600] degrees. Optional feature_name sets a semantic Chinese feature-tree name. "
+            "Verified via S01 lightweight verification (NX update status, body consistency, live viewport "
+            "refresh via RefreshViews, and native sweep readback); sweeps do not block subsequent modeling "
+            "writes on the part. Pass execute=true to prepare, execute, and wait in one step, or execute "
+            "the returned plan with nx_execute_plan."
         ),
         "inputSchema": {
             "type": "object",
@@ -1726,8 +1803,12 @@ TOOLS: list[dict[str, Any]] = [
             "about axis_direction; each is in [-360, 360], the signed span satisfies 1e-9 < |end_angle_deg - start_angle_deg| <= 360 degrees, "
             "and negative spans are preserved by reversing the native axis direction. Solid output requires "
             "valid closed regions; sheet output is explicit, create-only, and must pass NX native "
-            "builder validation. Unite and subtract require one explicit solid target body. This prepares a plan "
-            "only; execute it with nx_execute_plan, then call nx_verify_part for a fresh native readback."
+            "builder validation. Unite and subtract require one explicit solid target body. "
+            "Feature parameters are created as plain numeric-constant native NX expressions (p#=<num>), "
+            "optional feature_name sets a semantic Chinese feature-tree name, and commits use S01 lightweight "
+            "verification with live viewport refresh (RefreshViews). "
+            "When execute=false (default), prepares a plan only (execute with nx_execute_plan). Pass "
+            "execute=true to prepare, execute, and wait in one step."
         ),
         "inputSchema": {
             "type": "object",
@@ -1749,6 +1830,7 @@ TOOLS: list[dict[str, Any]] = [
                     "maxItems": 256,
                     "uniqueItems": True,
                     "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "description": "Optional 1 to 256 unique active sketch curve IDs to revolve a selected subset/local loop.",
                 },
                 "target_body_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "feature_name": dict(_FEATURE_NAME_SCHEMA),
@@ -1783,7 +1865,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_v3_compare_design_options",
         "title": "Compare profile design relationships",
-        "description": "Evaluate client-supplied construction and profile steps using V3 advisory guidance. Equal geometry with different driver identities is classified as keep_independent. Results are advisory and do not establish source evidence or authorize execution.",
+        "description": "Evaluate client-supplied construction and profile steps using V3 advisory guidance (supporting both plain numeric-constant edges and named-driver edges). Equal geometry with different driver or profile identities is classified as keep_independent. Read-only and advisory; does not authorize execution or freeze writes.",
         "inputSchema": {"type": "object", "properties": {"plan": {"type": "object"}, "groups": {"type": "array"}},
                         "required": ["plan", "groups"], "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
@@ -1791,7 +1873,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_analyze_v3_reference",
         "title": "Analyze the current reference for V3 planning",
-        "description": "Read the currently owned clean, fully loaded reference through the normal consistency gate and recognize snapshot-scoped candidates. Matching thresholds are exploratory (length in reference units, angle in radians). The report is advisory, does not prove full trimmed geometry, and does not authorize model creation. Logical face IDs are local to this read.",
+        "description": "Read the currently owned reference through the consistency gate and recognize snapshot-scoped candidates using the caller's linear (reference units) and angular (radians) tolerances (without hard 1e-12 parallelism rejection). The report is advisory, does not prove full trimmed geometry, and does not authorize model creation. Logical face IDs are local to this read. Read-only errors never freeze writes or lock nx_return.",
         "inputSchema": {
             "type": "object", "properties": {
                 "ownership_id": dict(_NONEMPTY_STRING_SCHEMA),
@@ -1813,11 +1895,14 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Prepare a bounded native composition (expression, extrude, revolve, prism, and boolean steps; "
             "up to 512 steps and 262144 bytes / 256 KB UTF-8 JSON payload) on the currently owned work part, "
-            "including non-blank incremental work parts. Named 'expression' steps accept standard NX identifiers "
-            "(no v3_ prefix lock). Default modeling uses plain numeric-constant native NX expressions (p#=<num>) "
-            "for direct double-click editing in NX; include named 'expression' steps or formula links only when "
-            "parametric linkage is explicitly requested. Pass execute=true to prepare, execute, and wait in one "
-            "step, or use nx_execute_plan and nx_verify_part."
+            "including non-blank incremental work parts while preserving the active work part's modeling "
+            "tolerance. Named 'expression' steps accept standard NX identifiers (no v3_ prefix lock; avoid "
+            "auto-generated names matching ^p[0-9]+$ on non-blank parts to prevent collisions). Default "
+            "modeling uses plain numeric-constant native NX expressions (p#=<num>) for direct double-click "
+            "editing in NX; include named 'expression' steps or formula links only when parametric linkage "
+            "is explicitly requested. Optional per-step feature_name sets semantic Chinese feature-tree names, "
+            "and commits refresh the live NX viewport (RefreshViews). Pass execute=true to prepare, execute, "
+            "and wait in one step, or execute the returned plan with nx_execute_plan."
         ),
         "inputSchema": {
             "type": "object", "properties": {
@@ -1833,7 +1918,14 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nx_prepare_boolean",
         "title": "Prepare solid Boolean",
-        "description": "Prepare a native Boolean on one explicit target and 1 to 32 distinct tool solid bodies. Intersect computes the target intersected with the union of all tools. retain_tools is mandatory; empty results are rejected, while equal-volume or zero-net-volume results are accepted when NX update succeeds and bodies are consistent. Execute with nx_execute_plan and verify with nx_verify_part.",
+        "description": (
+            "Prepare a native Boolean on one explicit target and 1 to 32 distinct tool solid bodies. "
+            "Intersect computes the target intersected with the union of all tools. retain_tools is mandatory; "
+            "empty results are rejected, while equal-volume or zero-net-volume results are accepted when NX "
+            "update succeeds and bodies are consistent (S01 lightweight verification with RefreshViews). "
+            "Optional feature_name sets a semantic Chinese feature-tree name. Pass execute=true to prepare, "
+            "execute, and wait in one step, or execute the returned plan with nx_execute_plan."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1861,7 +1953,9 @@ TOOLS: list[dict[str, Any]] = [
             "optional on circle and helix. Spline interpolates 2 to 256 3D points (optional degree 1 to 5, "
             "clamped by point count minus one). Helix takes center_mm, normal, radius_mm, pitch_mm, turns "
             "(0 < turns <= 200), and optional x_axis and handedness ('right' default or 'left'). "
-            "Execute using nx_execute_plan."
+            "Optional feature_name sets a semantic Chinese feature-tree name, and commits refresh the live "
+            "NX viewport (RefreshViews). Pass execute=true to prepare, execute, and wait in one step, or "
+            "execute the returned plan with nx_execute_plan."
         ),
         "inputSchema": {
             "type": "object",
@@ -1903,8 +1997,10 @@ TOOLS: list[dict[str, Any]] = [
             "a mathematical plane (origin in mm and normal of unit length within 1e-9; not "
             "normalized automatically) or datum_plane_id accepting datum planes, DATUM_CSYS "
             "internal planes, or planar faces (face_id). Verified via S01 lightweight verification "
-            "(NX update status, body consistency, and native MirrorFeature readback). Prepare does "
-            "not modify the part; execute the returned plan with nx_execute_plan."
+            "(NX update status, body consistency, live viewport refresh via RefreshViews, and native "
+            "MirrorFeature readback). Optional feature_name sets a semantic Chinese feature-tree name. "
+            "When execute=false (default), prepare does not modify the part (execute with nx_execute_plan). "
+            "Pass execute=true to prepare, execute, and wait in one step."
         ),
         "inputSchema": {
             "type": "object",
@@ -1937,8 +2033,10 @@ TOOLS: list[dict[str, Any]] = [
             "vectors within 1e-9 and rectangular directions orthogonal within 1e-9. Each count is "
             "2 to 32 and the rectangular count product is at most 32. Circular angle_deg is the signed step; "
             "its magnitude times count1 minus one must be less than 360 degrees. Verified via S01 "
-            "lightweight verification (NX update status, body consistency, and native PatternFeature "
-            "readback). Prepare does not modify the part; execute the returned plan with nx_execute_plan."
+            "lightweight verification (NX update status, body consistency, live viewport refresh via "
+            "RefreshViews, and native PatternFeature readback). Optional feature_name sets a semantic "
+            "Chinese feature-tree name. When execute=false (default), prepare does not modify the part "
+            "(execute with nx_execute_plan). Pass execute=true to prepare, execute, and wait in one step."
         ),
         "inputSchema": {
             "type": "object",
@@ -1981,9 +2079,11 @@ TOOLS: list[dict[str, Any]] = [
             "including sequential/chained chamfers. reference_axis (x, y or z) is optional and "
             "retained for backwards compatibility. equal_distance uses equal offsets; "
             "two_distances requires second_distance_mm; distance_angle requires angle_deg strictly "
-            "between 0 and 90 degrees. Verified via S01 lightweight verification (NX update status, "
-            "body consistency, and native ChamferBuilder readback). Prepare does not modify the part; "
-            "execute the returned plan with nx_execute_plan."
+            "between 0 and 90 degrees. Dimensions use plain numeric-constant native NX expressions (p#=<num>), "
+            "optional feature_name sets a semantic Chinese feature-tree name, and commits use S01 lightweight "
+            "verification (NX update status, body consistency, live viewport refresh via RefreshViews, and "
+            "native ChamferBuilder readback). When execute=false (default), prepare does not modify the part "
+            "(execute with nx_execute_plan). Pass execute=true to prepare, execute, and wait in one step."
         ),
         "inputSchema": {
             "type": "object",
@@ -2021,9 +2121,12 @@ TOOLS: list[dict[str, Any]] = [
             "distinct edge IDs from the current revision, including intersecting or spherical "
             "corners, circular hole rims, L-shape inner edges, and sequential/chained blends. "
             "Availability and write enablement are reported by model_edge_blend_adapter_available "
-            "and model_edge_blend_write_enabled. Verified via S01 lightweight verification (NX "
-            "update status, body consistency, and native EdgeBlendBuilder readback). This only "
-            "prepares a plan; execute it with nx_execute_plan."
+            "and model_edge_blend_write_enabled. Radius uses a plain numeric-constant native NX expression "
+            "(p#=<num>), optional feature_name sets a semantic Chinese feature-tree name, and commits use "
+            "S01 lightweight verification (NX update status, body consistency, live viewport refresh via "
+            "RefreshViews, and native EdgeBlendBuilder readback). When execute=false (default), prepares a "
+            "plan only (execute with nx_execute_plan). Pass execute=true to prepare, execute, and wait in "
+            "one step."
         ),
         "inputSchema": {
             "type": "object",
@@ -2064,7 +2167,11 @@ TOOLS: list[dict[str, Any]] = [
             "in degrees, strictly between 0 and 180. Threaded holes specify thread metadata, "
             "including the required radial_engage string, and "
             "thread_depth_mm, which must not exceed blind hole depth; no physical thread geometry "
-            "is created or promised. All numbers must be finite and all linear dimensions positive."
+            "is created or promised. All numbers must be finite and all linear dimensions positive. "
+            "Hole parameters use plain numeric-constant native NX expressions (p#=<num>), optional "
+            "feature_name sets a semantic Chinese feature-tree name, and commits refresh the live NX "
+            "viewport (RefreshViews). When execute=false (default), prepares a plan only (execute with "
+            "nx_execute_plan). Pass execute=true to prepare, execute, and wait in one step."
         ),
         "inputSchema": _hole_schema(),
         "annotations": {"readOnlyHint": True, "destructiveHint": False,
@@ -2076,14 +2183,17 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Prepares a single-start, external solid thread with a fixed 60-degree profile on an "
             "existing target body when model_helical_adapter_available and "
-            "model_helical_write_enabled are true; it does not execute the plan. The caller must provide the "
+            "model_helical_write_enabled are true. The caller must provide the "
             "major diameter, minor diameter, and pitch explicitly because no drawing or model "
             "assumptions are made. Provide either axis ('X', 'Y', or 'Z') OR custom nonzero 3D "
             "axis_direction (normalized to a unit vector; mutually exclusive with axis); axis_origin_mm "
             "is a world XYZ point and start_mm is the signed axial offset from it. direction selects "
             "the positive or negative axis, and handedness selects the helix sense. Linear inputs are "
             "limited to an absolute value of 1,000,000 mm. length_mm / pitch_mm must not exceed 500. "
-            "NX2506 M4 exclusion and UG11 upstream parameter-edit lockout have been removed."
+            "NX2506 M4 exclusion and UG11 upstream parameter-edit lockout have been removed. "
+            "Optional feature_name sets a semantic Chinese feature-tree name, and commits refresh the live "
+            "NX viewport (RefreshViews). Pass execute=true to prepare, execute, and wait in one step, or "
+            "execute the returned plan with nx_execute_plan."
         ),
         "inputSchema": {
             "type": "object",
@@ -2140,7 +2250,9 @@ TOOLS: list[dict[str, Any]] = [
             "turn interpolated spline and 0.001 mm distance tolerance; linear inputs are limited to "
             "an absolute value of 1,000,000 mm. The profile must remain positive at the root and avoid "
             "overlap between adjacent turns. NX2506 M4 exclusion and UG11 upstream parameter-edit "
-            "lockout have been removed. This only prepares a plan and does not execute it."
+            "lockout have been removed. Optional feature_name sets a semantic Chinese feature-tree name, "
+            "and commits refresh the live NX viewport (RefreshViews). Pass execute=true to prepare, "
+            "execute, and wait in one step, or execute the returned plan with nx_execute_plan."
         ),
         "inputSchema": {
             "type": "object",
@@ -2193,7 +2305,8 @@ TOOLS: list[dict[str, Any]] = [
             "non-empty unit such as 'mm', 'deg', or 'rad'), or (2) a 3D feature or standalone expression "
             "(feature_id and/or expression_name, with optional unit; empty or omitted unit adopts the expression's "
             "native unit or allows unitless). The two target modes are mutually exclusive. Default modeling uses "
-            "plain numeric-constant native NX expressions (p#=<num>) for direct double-click editing in NX. "
+            "plain numeric-constant native NX expressions (p#=<num>) for direct double-click editing in NX, "
+            "and commits refresh the live NX viewport (RefreshViews). "
             "Pass execute=true to prepare, execute, and wait in one step, or execute the returned plan with "
             "nx_execute_plan."
         ),
@@ -2206,10 +2319,29 @@ TOOLS: list[dict[str, Any]] = [
                 "revision_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "sketch_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "constraint_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "feature_id": {"type": "string", "minLength": 1, "maxLength": 4096},
-                "expression_name": {"type": "string", "minLength": 1, "maxLength": 256},
-                "value": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": _DECIMAL_PATTERN},
-                "unit": {"type": "string"},
+                "feature_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 4096,
+                    "description": "Target 3D feature JournalIdentifier for 3D feature parameter edit mode (mutually exclusive with sketch_id/constraint_id).",
+                },
+                "expression_name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "Target expression name (e.g. 'p12') for 3D feature or standalone expression edit mode (mutually exclusive with sketch_id/constraint_id).",
+                },
+                "value": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "pattern": _DECIMAL_PATTERN,
+                    "description": "Finite numeric decimal literal string (plain constant, no formula).",
+                },
+                "unit": {
+                    "type": "string",
+                    "description": "Expression unit (required non-empty such as 'mm', 'deg', 'rad' in sketch mode; optional or '' in feature/expression mode to adopt the expression's native unit).",
+                },
             },
             "required": ["operation_id", "ownership_id", "binding_epoch", "revision_id", "value"],
             "oneOf": [
@@ -2236,11 +2368,13 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_execute_plan",
         "title": "Execute NX plan",
         "description": (
-            "Enqueues a previously prepared sketch, extrusion, feature, or parameter-edit plan when "
-            "model_write_enabled is true and writes are not halted. When wait=true (default), "
+            "Enqueues a previously prepared datum, sketch, 3D feature, composition, or parameter-edit plan "
+            "when model_write_enabled is true and writes are not halted. When wait=true (default), "
             "synchronously polls operation.get until the operation reaches a terminal state "
             "(SUCCEEDED, FAILED, CANCELLED, UNKNOWN, UNKNOWN_FROZEN) or times out, returning the "
-            "final result directly. Pass wait=false to return immediately after enqueueing."
+            "final result directly. Pass wait=false to return immediately after enqueueing. "
+            "Successful model commits refresh the live NX viewport (RefreshViews); failed single-feature "
+            "commits roll back automatically via UndoToMark."
         ),
         "inputSchema": {
             "type": "object",
@@ -2270,11 +2404,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "nx_verify_part",
-        "title": "Verify NX parameter edit",
+        "title": "Verify NX executed operation",
         "description": (
-            "Reads the live NX expression, measured sketch geometry, sketch feature history, and "
-            "dimension associations for a succeeded execute operation. The verification itself is "
-            "queryable and deduplicated by operation_id."
+            "Performs a fresh native NX readback for a succeeded nx_execute_plan operation (datums, "
+            "sketches, 3D features, sweeps, holes, threads, compositions, or parameter edits), checking "
+            "live expressions, geometry/body consistency, feature history, and associations. "
+            "The verification itself is queryable and deduplicated by operation_id."
         ),
         "inputSchema": {
             "type": "object",
@@ -2304,8 +2439,11 @@ TOOLS: list[dict[str, Any]] = [
             "When in_place=true, target_path is optional/empty (defaults to the active work part path). "
             "When reopen=true (default), performs a save-and-reopen verification round trip and rotates "
             "ownership_id and binding_epoch (use the returned credentials for later calls). When "
-            "reopen=false, skips reopening; if in_place=true and the active part tag/path are unchanged, "
-            "existing ownership_id and binding_epoch remain valid (plans_invalidated=false)."
+            "reopen=false, skips reopening, but in_place=false, reopen=false still changes the active Work "
+            "Part path via NX SaveAs and therefore rotates ownership_id and binding_epoch "
+            "(plans_invalidated=true). Only in_place=true, reopen=false (when the active part tag/path are "
+            "unchanged) preserves ownership_id and binding_epoch with plans_invalidated=false (though "
+            "callers must still use the current revision_id for subsequent writes)."
         ),
         "inputSchema": {
             "type": "object",
@@ -2313,10 +2451,26 @@ TOOLS: list[dict[str, Any]] = [
                 "operation_id": dict(_OPERATION_ID_SCHEMA),
                 "ownership_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "binding_epoch": dict(_POSITIVE_INTEGER_SCHEMA),
-                "target_path": {"type": "string", "maxLength": 4096},
-                "reopen": {"type": "boolean", "default": True},
-                "allow_overwrite": {"type": "boolean", "default": False},
-                "in_place": {"type": "boolean", "default": False},
+                "target_path": {
+                    "type": "string",
+                    "maxLength": 4096,
+                    "description": "Absolute .prt output path (required non-empty when in_place=false; optional/empty when in_place=true).",
+                },
+                "reopen": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When true (default), performs save-and-reopen verification and rotates credentials; pass false to skip reopening.",
+                },
+                "allow_overwrite": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, permits atomically overwriting an existing unopened non-source .prt target (default false).",
+                },
+                "in_place": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true, saves the active work part in place instead of saving a copy (default false).",
+                },
             },
             "required": ["operation_id", "ownership_id", "binding_epoch"],
             "allOf": [
@@ -2344,12 +2498,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "nx_run_journal",
+        "title": "Run standalone NX Python journal",
         "description": (
             "Start an explicitly supplied local Python Journal in a separate NX batch session. A running NX or bridge helper blocks it; "
             "this does not attach to the bridge work part. It executes arbitrary user code with external side effects that NX Undo cannot guarantee. "
             "For default modeling, use plain numeric-constant native NX expressions (p#=<num>) without creating unnecessary named expressions, "
-            "formula links, or calling Expressions.Rename so dimensions remain directly double-click editable in NX; use named or formula expressions "
-            "only when parametric linkage is explicitly requested. Poll nx_get_journal; UNKNOWN is never replayed or automatically cleared."
+            "formula links, or calling Expressions.Rename so dimensions remain directly double-click editable in NX (use named or formula expressions "
+            "only when parametric linkage is explicitly requested), assign semantic Chinese names via SetName where appropriate, and call Views.Refresh() "
+            "when running interactive display updates. Poll nx_get_journal; dead-PID stale active.json locks are cleaned automatically, and "
+            "nx_terminate_journal stops stuck run_journal.exe/supervisor subprocesses without touching ugraf.exe (UNKNOWN runs are never auto-replayed)."
         ),
         "inputSchema": {
             "type": "object",
@@ -2370,6 +2527,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "nx_get_journal",
+        "title": "Get NX journal status",
         "description": "Read the last durable Journal state, real stdout/stderr and bounded model and file observations. Stale active.json locks are cleaned automatically; use nx_terminate_journal to stop a stuck run_journal.exe/supervisor subprocess without touching ugraf.exe.",
         "inputSchema": {"type": "object", "properties": {"operation_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}}, "required": ["operation_id"], "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
@@ -2527,30 +2685,37 @@ class McpServer:
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": __version__},
                 "instructions": (
+                    "UG-Modeling-plugins V2 (NX2506 & UG11 direct bridges). "
                     "Call nx_ensure_ready to prepare or reuse the NX connection (allow_launch defaults to true); "
                     "STARTING means retry after NX startup or resolving a license dialog. This does not take ownership. "
                     "Bridge status and diagnostic ping use local bridge data without launching NX. Model reads require "
-                    "AI_OWNED session state. Call nx_takeover (all parameters optional; defaults to authorize=true, "
-                    "artifact_scope='current_work_part', auto-binding live PID and session_epoch unless explicitly passed). "
-                    "Both current_work_part and saved_independent_copy support full modeling writes when writable. "
-                    "Prepare reusable datum planes with nx_prepare_datum_plane and native sketches with nx_prepare_sketch, "
-                    "or pass execute=true on any nx_prepare_* tool to prepare, execute, and wait in one step. "
-                    "Sketch frames can use origin_mm, normal, and x_axis directly, or an explicit "
-                    "face_journal_id from nx_query_faces(selector='all_planar'), or a datum plane. "
-                    "Legacy principal-plane and selector-based face modes remain supported. Prepare "
-                    "extrusions with nx_prepare_extrude, solid or sheet revolves with nx_prepare_revolve, external "
-                    "single-start 60-degree solid threads with nx_prepare_thread, and helical grooves "
-                    "with nx_prepare_helical_groove, or supported parameter changes with "
-                    "nx_prepare_operation; execute a returned plan with nx_execute_plan (wait=true by default). "
-                    "Writes require an AI_OWNED session and an unhalted write gate; if writes are frozen, "
-                    "use nx_unfreeze to recover cleanly. nx_return always returns ownership even if writes were halted. "
-                    "Supported parameter-edit targets include Driving sketch dimensions (any valid expression unit, "
-                    "not restricted to mm) via sketch_id+constraint_id, or 3D feature/expression numeric edits via "
-                    "feature_id and/or expression_name (mutually exclusive modes; plain numeric constants p#=<num> "
-                    "by default). Use the "
-                    "operation_id to query or cancel queued work. After a successful execute, call "
-                    "nx_verify_part with its execute_operation_id when independent readback is desired. "
-                    "Use nx_terminate_journal if a standalone run_journal.exe batch is stuck (never touches ugraf.exe)."
+                    "AI_OWNED session state and read-only errors never freeze writes. Call nx_takeover (all parameters "
+                    "optional; defaults to authorize=true, artifact_scope='current_work_part', auto-binding live PID "
+                    "and session_epoch while strictly validating explicit values to guard against targeting the wrong "
+                    "NX window). Both current_work_part and saved_independent_copy support full modeling writes when writable. "
+                    "One-step workflow: pass execute=true on any nx_prepare_* tool to prepare, execute, wait for "
+                    "completion, and refresh the live NX viewport (RefreshViews) in one call, or call nx_execute_plan "
+                    "(wait=true by default) on a prepared plan. "
+                    "Use nx_query_faces ('all_planar', 'all_cylindrical', 'all_conical', 'all_faces', or directional "
+                    "planar selectors across solid and sheet bodies), nx_prepare_datum_plane (fixed/offset/angle/two-line "
+                    "with DATUM_CSYS planes, solid/sheet faces, and linear edges), nx_prepare_sketch (up to 256 primitives, "
+                    "reference lines, auto-projected face_frame, non-box selector_face), and the 5 sketch edit pairs "
+                    "(corner, offset with copy_count/symmetric, pattern with custom mirror axis, projection, "
+                    "reference_conversion). Create 3D features with nx_prepare_extrude (draft, thin-wall offset including "
+                    "open-curve thin-wall solids, curve_ids), nx_prepare_revolve (curve_ids), nx_prepare_sweep (circle/arc/"
+                    "spline/centered sections, sketch/spatial paths, booleans), nx_prepare_hole (blind flat-bottom "
+                    "tip_angle_deg=0, intersecting/overhanging holes), nx_prepare_boolean, nx_prepare_chamfer and "
+                    "nx_prepare_edge_blend (1..32 edges, sequential), nx_prepare_feature_mirror and "
+                    "nx_prepare_feature_pattern (direct parent-body features), nx_prepare_spatial_curve (line, arc, "
+                    "circle, 3D spline, helix), nx_prepare_thread and nx_prepare_helical_groove (custom axis_direction, "
+                    "rectangular groove flank_angle_deg=0), and nx_prepare_v3_composition (non-blank incremental, 256 KB). "
+                    "Edit sketch Driving dimensions (sketch_id+constraint_id+unit) or 3D feature/standalone numeric "
+                    "expressions (feature_id and/or expression_name, optional unit) with nx_prepare_operation (plain "
+                    "numeric constants p#=<num> by default). Save with nx_save_copy (reopen, allow_overwrite, in_place). "
+                    "Writes require an AI_OWNED session and an unhalted write gate; if writes are frozen, use nx_unfreeze "
+                    "to recover cleanly. nx_return always returns ownership even if writes were halted. Use operation_id "
+                    "to query or cancel queued work, nx_verify_part for independent fresh native readback, and "
+                    "nx_terminate_journal if a standalone run_journal.exe batch is stuck (never touches ugraf.exe)."
                     " " + SKETCH_PREFERENCE + " " + NAMING_PREFERENCE +
                     " During V3 planning, consider sharing a profile only when source identity, frame, "
                     "curves and drivers match and the consumers are intended to change together. "
@@ -3821,6 +3986,8 @@ class McpServer:
                     "prepare_operation": "operation.prepare_sweep",
                     "adapter_available": sweep_adapter_available,
                     "write_enabled": sweep_write_enabled,
+                    "sections": "closed or open sketch profiles (Line, Arc, Circle, Ellipse, EllipticalArc, Spline) including centered sections",
+                    "path_sources": "spatial curves and sketch curves (1 to 64 unique curve IDs)",
                     "modes": ["create", "unite", "subtract", "intersect"],
                     "boolean_target": "explicit target_body_id required for unite, subtract, and intersect; forbidden for create; sheet output requires mode='create'",
                     "path_curve_count": "1 to 64 unique curve IDs",
@@ -3829,7 +3996,7 @@ class McpServer:
                         "linear_twist": "native ByAngularLaw Linear for the requested right-hand end angle",
                     },
                     "twist_angle_deg": "explicit finite angle in [-3600, 3600]; transport requires zero",
-                    "verification": "S01 lightweight verification (NX update status, body consistency, and native sweep readback)",
+                    "verification": "S01 lightweight verification (NX update status, body consistency, RefreshViews, and native sweep readback); sweeps do not block subsequent writes",
                 },
                 "boolean": {
                     "prepare_operation": "operation.prepare_boolean",
@@ -3911,12 +4078,12 @@ class McpServer:
                     },
                     "verification": "S01 lightweight verification (NX update status, sketch solver status, and native geometry/body consistency)",
                     "execution": {
-                        "prepare": "preview plan; use nx_execute_plan and nx_verify_part",
-                        "edit": "prepare, execute, and verify under one operation_id",
+                        "prepare": "preview plan (or pass execute=true for one-step prepare+execute+wait); otherwise execute with nx_execute_plan (wait=true default)",
+                        "edit": "prepare, execute, S01 verify, and RefreshViews under one operation_id",
                         "success_requires": "state=SUCCEEDED and verified=true",
-                        "unknown_outcome": "query with nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query with nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
-                    "whole_profile_validity": "NOT_CLAIMED; F07 verifies only local corner geometry and its sketch relationships",
+                    "whole_profile_validity": "NOT_CLAIMED; sketch corner verification checks local corner geometry and its sketch relationships",
                 },
                 "sketch_offset": {
                     "availability_requires": [
@@ -3938,10 +4105,10 @@ class McpServer:
                     "native_builder": "SketchOffsetBuilder; ConvertToReference, CreateConstraint, and CreateDimension are false",
                     "verification": "S01 lightweight verification (NX update status, sketch solver status, and native offset/body consistency)",
                     "execution": {
-                        "prepare": "read-only chain preview; use nx_execute_plan and nx_verify_part",
-                        "edit": "prepare, execute, and verify under one operation_id",
+                        "prepare": "read-only chain preview (or pass execute=true for one-step prepare+execute+wait); otherwise execute with nx_execute_plan (wait=true default)",
+                        "edit": "prepare, execute, S01 verify, and RefreshViews under one operation_id",
                         "success_requires": "state=SUCCEEDED and verified=true",
-                        "unknown_outcome": "query with nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query with nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 },
                 "sketch_pattern": {
@@ -3972,10 +4139,10 @@ class McpServer:
                     "preview": ["expected_pattern_instance_count", "expected_output_curve_count", "expected_instances with transforms"],
                     "verification": "S01 lightweight verification (NX update status, sketch solver status, and native geometry/body consistency)",
                     "execution": {
-                        "prepare": "read-only preview; use nx_execute_plan and nx_verify_part",
-                        "edit": "prepare, execute, and verify under one operation_id",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait); otherwise execute with nx_execute_plan (wait=true default)",
+                        "edit": "prepare, execute, S01 verify, and RefreshViews under one operation_id",
                         "success_requires": "state=SUCCEEDED and verified=true",
-                        "unknown_outcome": "query with nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query with nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 },
                 "sketch_projection": {
@@ -3997,10 +4164,10 @@ class McpServer:
                     "associative": "boolean request selecting whether projected geometry maintains an associative relationship to its source",
                     "verification": "S01 lightweight verification (NX update status, sketch solver status, and native projection/body consistency)",
                     "execution": {
-                        "prepare": "read-only preview plan",
-                        "edit": "prepare, execute, and verify under one operation_id",
+                        "prepare": "read-only preview plan (or pass execute=true for one-step prepare+execute+wait)",
+                        "edit": "prepare, execute, S01 verify, and RefreshViews under one operation_id",
                         "success_requires": "state=SUCCEEDED and verified=true",
-                        "unknown_outcome": "query with nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query with nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 },
                 "sketch_reference_conversion": {
@@ -4036,10 +4203,10 @@ class McpServer:
                     "solver_state": "Prepare records cached GetStatus (which may be NotEvaluated and is not a solve result). Edit evaluates sketch status and rolls back on overconstrained, inconsistent, or failed solver state.",
                     "verification": "S01 lightweight verification (NX update status, sketch solver status, and native reference-state readback)",
                     "execution": {
-                        "prepare": "read-only state and transaction plan",
-                        "edit": "prepare, native conversion, S01 verification, and real-Undo recovery under one operation_id",
+                        "prepare": "read-only state and transaction plan (or pass execute=true for one-step prepare+execute+wait)",
+                        "edit": "prepare, native conversion, S01 verification, RefreshViews, and real-Undo recovery under one operation_id",
                         "success_requires": "state=SUCCEEDED and verified=true",
-                        "unknown_outcome": "query with nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query with nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 },
                 "datum_plane": {
@@ -4097,7 +4264,7 @@ class McpServer:
                             ],
                         },
                     },
-                    "execution": "prepare only; execute the reviewed returned plan with nx_execute_plan",
+                    "execution": "preview plan by default; pass execute=true for one-step prepare+execute+wait+RefreshViews, or execute with nx_execute_plan (wait=true default)",
                 },
                 "sketch": {
                     "constraint_modes": {
@@ -4164,7 +4331,7 @@ class McpServer:
                                 "HorizontalDim for the endpoint horizontal projection",
                                 "VerticalDim for the endpoint vertical projection",
                             ],
-                            "parameter_edit_limit": "M2 edits one projected component per operation; it does not set Euclidean line length directly",
+                            "parameter_edit_limit": "edits one projected component per operation; it does not set Euclidean line length directly",
                         },
                         {"type": "rectangle", "constraints": ["driving width", "driving height"]},
                         {"type": "circle", "constraint": "driving diameter"},
@@ -4177,19 +4344,23 @@ class McpServer:
                     "driving_constraint_units": "mm",
                 },
                 "extrude": {
-                    "supported_profiles": ["valid closed whole-sketch or curve_ids-selected domains from non-reference Line, Arc, Ellipse, and Spline curves", "valid open or closed curve domains with explicit finite create sheet output"],
-                    "profiles_per_sketch": "all valid closed regions and nested loops for solid output; all valid active open/closed curve domains for explicit sheet output; optional curve_ids selects a subset of 1 to 256 curves",
+                    "supported_profiles": [
+                        "valid closed whole-sketch or curve_ids-selected domains from non-reference Line, Arc, Ellipse, and Spline curves",
+                        "valid open curve domains with nonzero thin-wall offset (offset_start_mm and/or offset_end_mm) for solid output",
+                        "valid open or closed curve domains with explicit finite create sheet output",
+                    ],
+                    "profiles_per_sketch": "all valid closed regions and nested loops for solid output; open curves with nonzero thin-wall offset for thin-wall solid output; all valid active open/closed curve domains for explicit sheet output; optional curve_ids selects a subset of 1 to 256 curves",
                     "unsupported_profile_error": "UNSUPPORTED_PROFILE",
-                    "native_acceptance_status": "NX2506 documented F12 profile, limit, Boolean and output cases verified; unproven native outcomes are rejected",
+                    "native_acceptance_status": "V2 S01 lightweight verification (NX update status, body consistency, RefreshViews, and native ExtrudeBuilder readback)",
                     "section_selection": "whole-sketch native curve feature rule with reference curves excluded by default, or explicit curve_ids (1 to 256 unique sketch curve IDs)",
                     "draft_angle_deg": "optional finite draft angle strictly in (-90, 90) degrees",
-                    "profile_offset": "optional finite thin-wall/profile offset_start_mm and offset_end_mm (when both are set, |offset_end_mm - offset_start_mm| > 1e-6 mm)",
+                    "profile_offset": "optional finite thin-wall/profile offset_start_mm and offset_end_mm (enables thin-wall solid extrusion on open curves when nonzero; when both are set, |offset_end_mm - offset_start_mm| > 1e-6 mm)",
                     "curve_ids": "optional 1 to 256 unique sketch curve IDs for sub-curve section selection",
                     "profile_output": {
                         "values": ["solid", "sheet"],
                         "default": "solid",
                         "sheet_requires": "mode='create' and extent='finite' for both open and closed profiles",
-                        "sheet_native_verification": "finite create returns native sheet bodies and verifies surface area and geometry; all sheet output (open or closed) requires mode='create' and extent='finite'; open profiles require explicit sheet output",
+                        "sheet_native_verification": "finite create returns native sheet bodies and verifies surface area and geometry; all sheet output (open or closed) requires mode='create' and extent='finite'; open profiles without nonzero thin-wall offset require explicit sheet output",
                     },
                     "modes": ["create", "unite", "subtract"],
                     "directions": ["positive", "negative"],
@@ -4215,9 +4386,9 @@ class McpServer:
                     "modes": ["create", "unite", "subtract"],
                     "boolean_target": "one explicit solid target_body_id required for unite and subtract; create forbids a target; intersection is unsupported",
                     "execution": {
-                        "prepare": "read-only preview; execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part for a fresh native RevolveBuilder/Axis/limits readback, output body geometry, feature history and non-target preservation",
-                        "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 },
                 "thread": {
@@ -4238,10 +4409,10 @@ class McpServer:
                 "helical_groove": _helical_groove_support(),
                 "limitations": [
                     "a line segment must have distinct endpoints",
-                    "open profiles cannot be extruded as solid profiles; sheet output must be explicitly requested and accepted by NX native validation",
-                    "closed profiles must form valid whole-sketch regions; branches, self-intersections, degenerate or ambiguous Section geometry return UNSUPPORTED_PROFILE",
+                    "open profiles without a nonzero thin-wall offset (offset_start_mm/offset_end_mm) cannot be extruded as solid profiles; either supply a nonzero thin-wall offset for a thickened solid (subject to NX native validation) or request profile_output='sheet' with mode='create' and extent='finite'",
+                    "closed profiles must form valid whole-sketch or curve_ids-selected regions; branches, self-intersections, degenerate or ambiguous Section geometry return UNSUPPORTED_PROFILE",
                     "reference curves are excluded from extrusion Section input",
-                    "face mode requires a unique planar support Face and a provable supported profile domain",
+                    "face mode requires a unique planar support Face (general non-box solid/sheet faces supported; face_frame auto-projects origin_mm onto the face plane)",
                     "with M4 support markers present, Driving edits to any source Sketch of an existing Subtract targeting the same M4 support body return M4_SUBTRACT_CONTOUR_EDIT_UNSUPPORTED",
                 ],
             },
@@ -4275,12 +4446,12 @@ class McpServer:
                     "support_datum_plane_id or support_face_id, axis_line_id (native Line or solid/sheet linear Edge JID / 'tag:<edge_tag>'), angle_deg",
                     "line1_id, line2_id (native Lines or solid/sheet linear Edges via JID or 'tag:<edge_tag>')",
                 ],
-                "execution": "prepare only; execute the reviewed returned plan with nx_execute_plan",
+                "execution": "preview plan by default; pass execute=true for one-step prepare+execute+wait+RefreshViews, or execute with nx_execute_plan (wait=true default)",
             },
             "model_verify_support": {
-                "operation": "verify_successful_parameter_edit",
+                "operation": "verify_executed_operation",
                 "checks": ["expression_rhs_and_value", "measured_geometry", "feature_history", "dimension_associations"],
-                "operation_id_requires": "a SUCCEEDED execute_parameter_edit operation in this bridge load",
+                "operation_id_requires": "any SUCCEEDED nx_execute_plan operation in this bridge load",
             },
             "model_save_copy_support": {
                 "operation": "nxopen_save_copy_or_in_place",
@@ -4331,7 +4502,7 @@ class McpServer:
                 "default_expression_style": "plain numeric constants (p#=<num>); named expression steps/formulas only when requested",
                 "artifact_scope": "current_work_part",
                 "supported_artifact_scopes": ["current_work_part", "saved_independent_copy"],
-                "execution": "prepare only; execute the reviewed returned plan with nx_execute_plan (or pass execute=true) and verify with nx_verify_part",
+                "execution": "preview plan by default; pass execute=true for one-step prepare+execute+wait+RefreshViews, or execute with nx_execute_plan (wait=true default)",
             }
         if "unknown_operation_ids" in status:
             capabilities["unknown_operation_ids"] = status["unknown_operation_ids"]
@@ -4591,7 +4762,7 @@ class McpServer:
                     "solid and sheet body planar Faces",
                     "native NX Lines and solid/sheet linear Edges (edge JID or 'tag:<edge_tag>')",
                 ],
-                "execution": "prepare only; execute the reviewed returned plan with nx_execute_plan and verify with nx_verify_part",
+                "execution": "preview plan by default; pass execute=true for one-step prepare+execute+wait+RefreshViews, or execute with nx_execute_plan (wait=true default)",
             }
         if v3_composition:
             capabilities["model_v3_composition_write_support"] = {
@@ -4604,7 +4775,7 @@ class McpServer:
                 "default_expression_style": "plain numeric constants (p#=<num>); named expression steps/formulas only when requested",
                 "artifact_scope": "current_work_part",
                 "supported_artifact_scopes": ["current_work_part", "saved_independent_copy"],
-                "execution": "prepare only; execute the reviewed returned plan with nx_execute_plan (or pass execute=true) and verify with nx_verify_part",
+                "execution": "preview plan by default; pass execute=true for one-step prepare+execute+wait+RefreshViews, or execute with nx_execute_plan (wait=true default)",
             }
         if feature_plans or revolve or boolean or chamfer or edge_blend or feature_mirror or feature_pattern or hole or helical or spatial_curve or sweep or v3_composition:
             prepare_ops: list[str] = []
@@ -4665,19 +4836,20 @@ class McpServer:
                     "operation": "operation.prepare_extrude",
                     "supported_profiles": [
                         "valid closed whole-sketch or curve_ids-selected domains from non-reference Line, Arc, Ellipse, and Spline curves",
+                        "valid open curve domains with nonzero thin-wall offset (offset_start_mm and/or offset_end_mm) for solid output",
                         "valid open or closed curve domains with explicit finite create sheet output",
                     ],
-                    "profiles_per_sketch": "all valid closed regions and nested loops for solid output; all valid active open/closed curve domains for explicit sheet output; optional curve_ids selects a subset of 1 to 256 curves",
+                    "profiles_per_sketch": "all valid closed regions and nested loops for solid output; open curves with nonzero thin-wall offset for thin-wall solid output; all valid active open/closed curve domains for explicit sheet output; optional curve_ids selects a subset of 1 to 256 curves",
                     "unsupported_profile_error": "UNSUPPORTED_PROFILE",
                     "section_selection": "whole-sketch native curve feature rule with reference curves excluded by default, or explicit curve_ids (1 to 256 unique sketch curve IDs)",
                     "draft_angle_deg": "optional finite draft angle strictly in (-90, 90) degrees",
-                    "profile_offset": "optional finite thin-wall/profile offset_start_mm and offset_end_mm (when both are set, |offset_end_mm - offset_start_mm| > 1e-6 mm)",
+                    "profile_offset": "optional finite thin-wall/profile offset_start_mm and offset_end_mm (enables thin-wall solid extrusion on open curves when nonzero; when both are set, |offset_end_mm - offset_start_mm| > 1e-6 mm)",
                     "curve_ids": "optional 1 to 256 unique sketch curve IDs for sub-curve section selection",
                     "profile_output": {
                         "values": ["solid", "sheet"],
                         "default": "solid",
                         "sheet_requires": "mode='create' and extent='finite' for both open and closed profiles",
-                        "sheet_native_verification": "finite create returns native sheet bodies and verifies surface area and geometry; all sheet output (open or closed) requires mode='create' and extent='finite'; open profiles require explicit sheet output",
+                        "sheet_native_verification": "finite create returns native sheet bodies and verifies surface area and geometry; all sheet output (open or closed) requires mode='create' and extent='finite'; open profiles without nonzero thin-wall offset require explicit sheet output",
                     },
                     "modes": ["create", "unite", "subtract"],
                     "directions": ["positive", "negative"],
@@ -4690,10 +4862,10 @@ class McpServer:
                 }
                 native_support["limitations"] = [
                     "a line segment must have distinct endpoints",
-                    "open profiles cannot be extruded as solid profiles; sheet output requires mode='create' and extent='finite' (for both open and closed profiles) and must be accepted by NX native validation",
-                    "closed profiles must form valid whole-sketch regions; branches, self-intersections, degenerate or ambiguous Section geometry return UNSUPPORTED_PROFILE",
+                    "open profiles without a nonzero thin-wall offset (offset_start_mm/offset_end_mm) cannot be extruded as solid profiles; either supply a nonzero thin-wall offset for a thickened solid (subject to NX native validation) or request profile_output='sheet' with mode='create' and extent='finite'",
+                    "closed profiles must form valid whole-sketch or curve_ids-selected regions; branches, self-intersections, degenerate or ambiguous Section geometry return UNSUPPORTED_PROFILE",
                     "reference curves are excluded from extrusion Section input",
-                    "face mode requires a unique planar support Face and a provable supported profile domain",
+                    "face mode requires a unique planar support Face (general non-box solid/sheet faces supported; face_frame auto-projects origin_mm onto the face plane)",
                     "with M4 support markers present, Driving parameter edits to any source Sketch that drives an existing subtract Extrude, subtract Revolve, or Boolean subtract/intersect tool body acting on an M4 FACE_SELECTOR support body return M4_SUBTRACT_CONTOUR_EDIT_UNSUPPORTED",
                 ]
             if revolve:
@@ -4712,9 +4884,9 @@ class McpServer:
                     "modes": ["create", "unite", "subtract"],
                     "boolean_target": "one explicit solid target_body_id required for unite and subtract; create forbids a target; intersection is unsupported",
                     "execution": {
-                        "prepare": "read-only preview; execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part for a fresh native RevolveBuilder/Axis/limits readback, output body geometry, feature history and non-target preservation",
-                        "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if boolean:
@@ -4727,9 +4899,9 @@ class McpServer:
                     "tool_count": "1 to 32 distinct solid bodies; explicit retain_tools boolean",
                     "unchanged_or_empty_result": "empty results are rejected and rolled back; equal-volume or zero-net-volume results are accepted when NX update succeeds and bodies are consistent",
                     "execution": {
-                        "prepare": "read-only preview; execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part for a fresh native BooleanBuilder definition, output body geometry, retained/consumed tool and non-participating body preservation, feature history, and M4 support associations",
-                        "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if chamfer:
@@ -4742,9 +4914,9 @@ class McpServer:
                     "reference_axis": "optional (x, y or z) for backwards compatibility",
                     "angle": "strictly between 0 and 90 degrees in distance_angle mode (atan2(second offset, first offset))",
                     "execution": {
-                        "prepare": "read-only preview; execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part for S01 lightweight verification (NX update status, body consistency, and fresh native ChamferBuilder readback)",
-                        "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if edge_blend:
@@ -4756,9 +4928,9 @@ class McpServer:
                     "radius": "positive finite number in mm",
                     "geometry_scope": "arbitrary solid body; supports intersecting/spherical corners, circular hole rims, L-shape inner edges, and sequential/chained blends",
                     "execution": {
-                        "prepare": "read-only preview; execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part for S01 lightweight verification (NX update status, body consistency, and fresh native EdgeBlendBuilder readback)",
-                        "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if feature_mirror:
@@ -4769,9 +4941,9 @@ class McpServer:
                     "seed_scope": "arbitrary work-part seed features (holes, bosses/cuts, revolves, chamfers, blends, etc.), including flush/parent-body mirrors",
                     "plane_inputs": ["plane_origin_mm and plane_normal (unit length within 1e-9)", "datum_plane_id (datum plane, DATUM_CSYS internal plane, or planar face_id)"],
                     "execution": {
-                        "prepare": "read-only preview; execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part for S01 lightweight verification (NX update status, body consistency, and fresh native MirrorFeature readback)",
-                        "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if feature_pattern:
@@ -4785,9 +4957,9 @@ class McpServer:
                     "directions": "unit vectors within 1e-9; rectangular directions orthogonal within 1e-9",
                     "circular_angle": "signed nonzero step; absolute step times count1 minus one strictly less than 360 degrees",
                     "execution": {
-                        "prepare": "read-only preview; execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part for S01 lightweight verification (NX update status, body consistency, and fresh native PatternFeature readback)",
-                        "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if hole:
@@ -4800,9 +4972,9 @@ class McpServer:
                     "coverage_scope": "verified via NX update and body consistency; exit-plane overhang, split-wall, and intersecting-hole restrictions removed",
                     "thread_geometry": "thread metadata only; no physical thread geometry",
                     "execution": {
-                        "prepare": "read-only preview; execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part for a fresh native HolePackage and symbolic thread readback, body consistency, non-target body preservation, and feature history",
-                        "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if helical:
@@ -4826,9 +4998,9 @@ class McpServer:
                     "ug11_native_construction": "three-guide helical spline sweep and explicit target subtraction (UG11 lacks ThreadBuilder)",
                     "helical_groove_status": "nx_prepare_helical_groove is supported",
                     "execution": {
-                        "prepare": "read-only preview; execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part for a fresh native helical feature readback, thread geometry, non-target body preservation, and feature history",
-                        "unknown_outcome": "query nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
                 native_support["helical_groove_status"] = native_support["thread"]["helical_groove_status"]
@@ -4839,10 +5011,10 @@ class McpServer:
                     "write_enabled": helical_write_enabled,
                     "ug11_native_construction": "three-guide helical spline sweep at 96 points per turn and explicit target subtraction",
                     "execution": {
-                        "prepare": "read-only preview, execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part to read back the groove geometry and feature history",
                         "save_copy": "use nx_save_copy (reopen=true by default for round-trip verification; reopen=false, allow_overwrite, and in_place supported when available)",
-                        "unknown_outcome": "query nx_get_operation without replaying the operation, writes remain halted",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if spatial_curve:
@@ -4853,9 +5025,9 @@ class McpServer:
                     "types": ["line", "arc", "circle", "spline", "helix"],
                     "frame": "world XYZ; mm; arc angles in degrees; auto-normalized normal and Gram-Schmidt auto-orthogonalized x_axis (optional on circle and helix); spline interpolates 2..256 points (optional degree 1..5); helix supports pitch_mm, turns <= 200, and optional handedness",
                     "execution": {
-                        "prepare": "read-only preview, execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part to read back the new curve and confirm prior curves are preserved",
-                        "unknown_outcome": "query nx_get_operation without replaying the operation, writes remain halted",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if sweep:
@@ -4863,6 +5035,8 @@ class McpServer:
                     "prepare_operation": "operation.prepare_sweep",
                     "adapter_available": sweep,
                     "write_enabled": sweep_write_enabled,
+                    "sections": "closed or open sketch profiles (Line, Arc, Circle, Ellipse, EllipticalArc, Spline) including centered sections",
+                    "path_sources": "spatial curves and sketch curves (1 to 64 unique curve IDs)",
                     "modes": ["create", "unite", "subtract", "intersect"],
                     "boolean_target": "explicit target_body_id required for unite, subtract, and intersect; forbidden for create; sheet output requires mode='create'",
                     "path_curve_count": "1 to 64 unique curve IDs",
@@ -4871,11 +5045,11 @@ class McpServer:
                         "linear_twist": "native ByAngularLaw Linear for the requested right-hand end angle",
                     },
                     "twist_angle_deg": "explicit finite angle in [-3600, 3600]; transport requires zero",
-                    "verification": "S01 lightweight verification (NX update status, body consistency, and native sweep readback)",
+                    "verification": "S01 lightweight verification (NX update status, body consistency, RefreshViews, and native sweep readback); sweeps do not block subsequent writes",
                     "execution": {
-                        "prepare": "read-only preview, execute with nx_execute_plan",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait+RefreshViews); otherwise execute with nx_execute_plan (wait=true default)",
                         "verify": "call nx_verify_part to read back the new sweep",
-                        "unknown_outcome": "query nx_get_operation without replaying the operation, writes remain halted",
+                        "unknown_outcome": "query nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if feature_plans and sketch_corner:
@@ -4892,8 +5066,8 @@ class McpServer:
                     },
                     "verification": "S01 lightweight verification (NX update status, sketch solver status, and native geometry/body consistency)",
                     "execution": {
-                        "prepare": "preview plan; use nx_execute_plan and nx_verify_part",
-                        "edit": "prepare, execute, and verify under one operation_id",
+                        "prepare": "preview plan (or pass execute=true for one-step prepare+execute+wait); otherwise execute with nx_execute_plan (wait=true default)",
+                        "edit": "prepare, execute, S01 verify, and RefreshViews under one operation_id",
                         "success_requires": "state=SUCCEEDED and verified=true",
                     },
                 }
@@ -4916,8 +5090,8 @@ class McpServer:
                     },
                     "verification": "S01 lightweight verification (NX update status, sketch solver status, and native offset/body consistency)",
                     "execution": {
-                        "prepare": "read-only chain preview; use nx_execute_plan and nx_verify_part",
-                        "edit": "prepare, execute, and verify under one operation_id",
+                        "prepare": "read-only chain preview (or pass execute=true for one-step prepare+execute+wait); otherwise execute with nx_execute_plan (wait=true default)",
+                        "edit": "prepare, execute, S01 verify, and RefreshViews under one operation_id",
                         "success_requires": "state=SUCCEEDED and verified=true",
                     },
                 }
@@ -4945,10 +5119,10 @@ class McpServer:
                     "preview": ["expected_pattern_instance_count", "expected_output_curve_count", "expected_instances with transforms"],
                     "verification": "S01 lightweight verification (NX update status, sketch solver status, and native geometry/body consistency)",
                     "execution": {
-                        "prepare": "read-only preview; use nx_execute_plan and nx_verify_part",
-                        "edit": "prepare, execute, and verify under one operation_id",
+                        "prepare": "read-only preview (or pass execute=true for one-step prepare+execute+wait); otherwise execute with nx_execute_plan (wait=true default)",
+                        "edit": "prepare, execute, S01 verify, and RefreshViews under one operation_id",
                         "success_requires": "state=SUCCEEDED and verified=true",
-                        "unknown_outcome": "query with nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query with nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if feature_plans and sketch_projection:
@@ -4970,10 +5144,10 @@ class McpServer:
                     "associative": "boolean; true creates an embedded associative ProjectCurve (CPROJ) with persistent source Section, false creates independent native sketch curves",
                     "verification": "S01 lightweight verification (NX update status, sketch solver status, and native projection/body consistency)",
                     "execution": {
-                        "prepare": "read-only preview plan; use nx_execute_plan and nx_verify_part",
-                        "edit": "prepare, execute, and verify under one operation_id",
+                        "prepare": "read-only preview plan (or pass execute=true for one-step prepare+execute+wait); otherwise execute with nx_execute_plan (wait=true default)",
+                        "edit": "prepare, execute, S01 verify, and RefreshViews under one operation_id",
                         "success_requires": "state=SUCCEEDED and verified=true",
-                        "unknown_outcome": "query with nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query with nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             if feature_plans and sketch_reference_conversion:
@@ -5012,10 +5186,10 @@ class McpServer:
                     ),
                     "verification": "S01 lightweight verification (NX update status, sketch solver status, and native reference-state readback)",
                     "execution": {
-                        "prepare": "read-only preview plan; use nx_execute_plan and nx_verify_part",
-                        "edit": "prepare, execute, and verify under one operation_id",
+                        "prepare": "read-only preview plan (or pass execute=true for one-step prepare+execute+wait); otherwise execute with nx_execute_plan (wait=true default)",
+                        "edit": "prepare, execute, S01 verify, and RefreshViews under one operation_id",
                         "success_requires": "state=SUCCEEDED and verified=true",
-                        "unknown_outcome": "query with nx_get_operation; do not replay; writes remain halted until resolved",
+                        "unknown_outcome": "query with nx_get_operation (and use nx_unfreeze after investigation if halted); do not replay",
                     },
                 }
             capabilities["model_native_geometry_support"] = native_support
@@ -7090,7 +7264,7 @@ def _serve(config: BridgeConfig) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="UG-Modeling-plugins local stdio host")
+    parser = argparse.ArgumentParser(description="UG-Modeling-plugins V2 local stdio host")
     parser.add_argument("--config", required=True, help="absolute or working-directory-relative local JSON config")
     args = parser.parse_args(argv)
     try:
