@@ -106,6 +106,8 @@ namespace NxSketchMcp.M2
         public string RevisionId;
         public string SketchId;
         public string[] PathCurveIds;
+        public string Mode;
+        public string TargetBodyId;
         public string ProfileOutput;
         public string OrientationMode;
         public double TwistAngleDeg;
@@ -300,6 +302,8 @@ namespace NxSketchMcp.M2
         public string Side;
         public bool RetainOriginal;
         public string JoinMode;
+        public int CopyCount;
+        public bool Symmetric;
     }
 
     public sealed class M3SketchPatternRequest
@@ -320,6 +324,8 @@ namespace NxSketchMcp.M2
         public double[] CenterXY;
         public double AngleStepDeg;
         public string AxisCurveId;
+        public double[] AxisOriginXY;
+        public double[] AxisDirectionXY;
     }
 
     public sealed class M3SketchProjectionRequest
@@ -355,6 +361,10 @@ namespace NxSketchMcp.M2
         public double DepthMm;
         public double StartOffsetMm;
         public double EndOffsetMm;
+        public double? DraftAngleDeg;
+        public double? OffsetStartMm;
+        public double? OffsetEndMm;
+        public string[] CurveIds;
         public string TargetBodyId;
         public string FeatureName { get; set; }
     }
@@ -371,6 +381,7 @@ namespace NxSketchMcp.M2
         public double[] AxisDirection;
         public double StartAngleDeg;
         public double EndAngleDeg;
+        public string[] CurveIds;
         public string TargetBodyId;
         public string FeatureName { get; set; }
     }

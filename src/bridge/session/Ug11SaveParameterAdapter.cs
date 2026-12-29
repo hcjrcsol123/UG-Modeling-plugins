@@ -39,6 +39,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
     {
         internal bool IsSketchTarget;
         internal bool RequiresPositiveValue;
+        internal bool RequiresNonNegativeValue;
         internal Sketch Sketch;
         internal SketchDimensionalConstraint Dimension;
         internal Feature TargetFeature;
@@ -61,6 +62,25 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         internal Dictionary<string, object> GeometryReadback;
     }
 
+    private sealed class Ug11ParameterPreservationSnapshot
+    {
+        internal Dictionary<string, object> BooleanDefinitions;
+        internal bool BooleanAuditSkipped;
+        internal Dictionary<string, object> ChamferDefinitions;
+        internal bool ChamferAuditSkipped;
+        internal Dictionary<string, object> EdgeBlendDefinitions;
+        internal bool EdgeBlendAuditSkipped;
+        internal List<string> AuditSkippedReasons = new List<string>();
+#if UG11_NATIVE_TRIAL || UG11_DIRECT
+        internal Ug11MirrorBaseline Mirrors;
+        internal bool MirrorAuditSkipped;
+        internal M2NxBridge.Ug11PatternBaseline Patterns;
+        internal bool PatternAuditSkipped;
+        internal M2NxBridge.Ug11HoleBaseline Holes;
+        internal bool HoleAuditSkipped;
+#endif
+    }
+
     private sealed class Ug11ParameterPlan
     {
         internal State Owner;
@@ -74,7 +94,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         internal Dictionary<string, string> BodySignaturesBefore;
         internal string CurvesSignatureBefore;
         internal Dictionary<string, object> SpatialCurvesByTagBefore;
-        internal List<string> SpatialAuditSkippedReasons;
+        internal List<string> AuditSkippedReasons;
 
         internal Ug11ParameterTarget TargetBefore;
         internal double RequestedValue;
@@ -96,17 +116,8 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         internal Dictionary<string, string> NonTargetExpressionsBefore;
         internal List<object> AssociationGraphByTagBefore;
         internal Dictionary<string, object> EditedSketchFrameBefore;
-        internal Dictionary<string, object> BooleanDefinitionsBefore;
-        internal Dictionary<string, object> ChamferDefinitionsBefore;
-        internal Dictionary<string, object> EdgeBlendDefinitionsBefore;
-#if UG11_NATIVE_TRIAL || UG11_DIRECT
-        internal Ug11MirrorBaseline MirrorsBefore;
-        internal Ug11MirrorBaseline MirrorsAfter;
-        internal M2NxBridge.Ug11PatternBaseline PatternsBefore;
-        internal M2NxBridge.Ug11PatternBaseline PatternsAfter;
-        internal M2NxBridge.Ug11HoleBaseline HolesBefore;
-        internal M2NxBridge.Ug11HoleBaseline HolesAfter;
-#endif
+        internal Ug11ParameterPreservationSnapshot PreservationBefore;
+        internal Ug11ParameterPreservationSnapshot PreservationAfter;
 
         internal bool Applied;
         internal string CanonicalAfter;
@@ -227,6 +238,8 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
 
             if (target.RequiresPositiveValue && requestedValue <= 0.0)
                 throw new M2ModelException("INVALID_REQUEST", "value must be a finite positive number for " + target.DimensionType);
+            if (target.RequiresNonNegativeValue && requestedValue < 0.0)
+                throw new M2ModelException("INVALID_REQUEST", "value must be a finite non-negative number for " + target.GeometryKind);
 
             string targetUnit = target.UnitSymbol ?? "";
             string effectiveUnit = targetUnit;
@@ -234,7 +247,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             {
                 if (!String.Equals(targetUnit, requestedUnit, StringComparison.Ordinal))
                     throw new M2ModelException("UNIT_MISMATCH", "requested unit must match associated expression unit");
-                if (!Ug11P2ReadSupport.NearlyEqual(target.ExpressionValue, target.GeometryValue))
+                if (!ParameterValueMatches(target.ExpressionValue, target.GeometryValue, targetUnit))
                     throw new M2ModelException("UNSUPPORTED_PARAMETER", "associated expression value does not match measured geometry");
             }
             else
@@ -287,18 +300,21 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             }
 
             Dictionary<string, string> bodySignaturesBefore = Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part);
+            Ug11ParameterPreservationSnapshot preservationBefore =
+                CaptureParameterPreservationSnapshot(state.Session, uf, state.Part);
 #if UG11_NATIVE_TRIAL || UG11_DIRECT
-            Ug11MirrorBaseline mirrorsBefore = Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11PatternBaseline patternsBefore = M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11HoleBaseline holesBefore = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, uf, state.Part);
             bodySignaturesBefore = M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(
                 bodySignaturesBefore,
-                M2NxBridge.Ug11FeaturePatternSupport.CombineTags(mirrorsBefore.OutputBodyTags, patternsBefore.OutputBodyTags));
+                M2NxBridge.Ug11FeaturePatternSupport.CombineTags(
+                    preservationBefore.MirrorAuditSkipped || preservationBefore.Mirrors == null ? null : preservationBefore.Mirrors.OutputBodyTags,
+                    preservationBefore.PatternAuditSkipped || preservationBefore.Patterns == null ? null : preservationBefore.Patterns.OutputBodyTags));
 #endif
 
             List<string> spatialSkippedReasons = new List<string>();
             Dictionary<string, object> spatialCurvesByTagBefore = SpatialCurvesByTag(
                 (List<object>)captured["spatial_curves"], spatialSkippedReasons);
+            List<string> auditSkippedReasons = MergeAuditSkippedReasons(
+                spatialSkippedReasons, preservationBefore.AuditSkippedReasons);
 
             Ug11ParameterPlan plan = new Ug11ParameterPlan
             {
@@ -313,7 +329,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                 BodySignaturesBefore = bodySignaturesBefore,
                 CurvesSignatureBefore = Ug11P2ReadSupport.CapturePartCurvesSignature(state.Part, null),
                 SpatialCurvesByTagBefore = spatialCurvesByTagBefore,
-                SpatialAuditSkippedReasons = spatialSkippedReasons,
+                AuditSkippedReasons = auditSkippedReasons,
                 TargetBefore = target,
                 RequestedValue = requestedValue,
                 RequestedValueText = request.ValueText.Trim(),
@@ -333,14 +349,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                 NonTargetExpressionsBefore = ProjectNonTargetExpressions((List<object>)captured["expressions"], target.ExpressionName, dependentExprNames),
                 AssociationGraphByTagBefore = CaptureSketchAssociationGraphByTag(state.Part, (List<object>)captured["sketches"], downstreamSketchIds),
                 EditedSketchFrameBefore = target.Sketch != null ? ExtractSketchFrameRecord((List<object>)captured["sketches"], target.SketchId) : null,
-                BooleanDefinitionsBefore = Ug11BooleanSupport.CaptureTagIndependentBooleanDefinitions(state.Part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN"),
-                ChamferDefinitionsBefore = Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(state.Part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN"),
-                EdgeBlendDefinitionsBefore = Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(state.Part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN")
-#if UG11_NATIVE_TRIAL || UG11_DIRECT
-                , MirrorsBefore = mirrorsBefore
-                , PatternsBefore = patternsBefore
-                , HolesBefore = holesBefore
-#endif
+                PreservationBefore = preservationBefore
             };
 
             return new M2ParameterPlanSnapshot
@@ -434,8 +443,9 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         evidence["before_unit"] = plan.TargetBefore.UnitSymbol;
         evidence["expression_before"] = BuildExpressionEvidence(plan.TargetBefore);
         evidence["geometry_before"] = plan.TargetBefore.GeometryReadback;
-        if (plan.SpatialAuditSkippedReasons != null && plan.SpatialAuditSkippedReasons.Count > 0)
-            evidence["audit_skipped_reasons"] = Ug11P2ReadSupport.ObjectStrings(plan.SpatialAuditSkippedReasons);
+        List<string> execSkippedReasons = MergeAuditSkippedReasons(plan.AuditSkippedReasons, null);
+        if (execSkippedReasons.Count > 0)
+            evidence["audit_skipped_reasons"] = Ug11P2ReadSupport.ObjectStrings(execSkippedReasons);
 
         State state;
         try { state = Require(binding); }
@@ -485,6 +495,8 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                 double parsedRequested = ParseFiniteNumber(requestedValue, "requested_value");
                 if (plan.TargetBefore.RequiresPositiveValue && parsedRequested <= 0.0)
                     throw new M2ModelException("INVALID_REQUEST", "requested_value must be a finite positive number");
+                if (plan.TargetBefore.RequiresNonNegativeValue && parsedRequested < 0.0)
+                    throw new M2ModelException("INVALID_REQUEST", "requested_value must be a finite non-negative number");
                 string reqUnitNorm = requestedUnit == null ? "" : requestedUnit.Trim();
                 bool unitMatches = String.Equals(reqUnitNorm, plan.RequestedUnit ?? "", StringComparison.Ordinal) ||
                     String.Equals(reqUnitNorm, plan.EffectiveUnit ?? "", StringComparison.Ordinal);
@@ -509,44 +521,69 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                         Dictionary<string, double?> currentVolumes;
                         string currentCanonical = Ug11InventoryRevision.SemanticProjection(currentCapture, out currentVolumes);
                         Dictionary<string, string> preflightSigsNow = Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part);
+                        Ug11ParameterPreservationSnapshot presPreflight =
+                            CaptureParameterPreservationSnapshot(state.Session, uf, state.Part);
+                        execSkippedReasons = MergeAuditSkippedReasons(execSkippedReasons, presPreflight.AuditSkippedReasons);
+                        if (execSkippedReasons.Count > 0)
+                            evidence["audit_skipped_reasons"] = Ug11P2ReadSupport.ObjectStrings(execSkippedReasons);
                         bool mirrorsPreflightOk = true;
                         bool patternsPreflightOk = true;
                         bool holesPreflightOk = true;
 #if UG11_NATIVE_TRIAL || UG11_DIRECT
-                        Ug11MirrorBaseline mirrorsNow = Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
-                        M2NxBridge.Ug11PatternBaseline patternsNow = M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
-                        M2NxBridge.Ug11HoleBaseline holesNow = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, uf, state.Part);
                         HashSet<string> excludedPreflightTags = M2NxBridge.Ug11FeaturePatternSupport.CombineTags(
-                            plan.MirrorsBefore == null ? null : plan.MirrorsBefore.OutputBodyTags,
-                            plan.PatternsBefore == null ? null : plan.PatternsBefore.OutputBodyTags);
+                            plan.PreservationBefore == null || plan.PreservationBefore.MirrorAuditSkipped || plan.PreservationBefore.Mirrors == null
+                                ? null : plan.PreservationBefore.Mirrors.OutputBodyTags,
+                            plan.PreservationBefore == null || plan.PreservationBefore.PatternAuditSkipped || plan.PreservationBefore.Patterns == null
+                                ? null : plan.PreservationBefore.Patterns.OutputBodyTags);
                         preflightSigsNow = M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(
                             preflightSigsNow, excludedPreflightTags);
-                        Dictionary<string, object> ignoredMirrorPreflightEv;
-                        mirrorsPreflightOk = Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.MirrorsBefore, mirrorsNow) &&
-                            Ug11BoxEdgeSupport.CompareSelectedMirrorPrints(
-                                plan.MirrorsBefore, mirrorsNow,
-                                plan.MirrorsBefore == null ? null : plan.MirrorsBefore.OutputBodyTags,
-                                out ignoredMirrorPreflightEv);
-                        Dictionary<string, object> ignoredPatternPreflightEv;
-                        patternsPreflightOk = M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.PatternsBefore, patternsNow) &&
-                            M2NxBridge.Ug11FeaturePatternSupport.CompareSelectedPatternPrints(
-                                plan.PatternsBefore, patternsNow,
-                                plan.PatternsBefore == null ? null : plan.PatternsBefore.OutputBodyTags,
-                                out ignoredPatternPreflightEv);
-                        string ignoredHolePreflightReason;
-                        holesPreflightOk = M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(
-                            plan.HolesBefore, holesNow, null, out ignoredHolePreflightReason);
+                        if (plan.PreservationBefore != null && !plan.PreservationBefore.MirrorAuditSkipped)
+                        {
+                            Dictionary<string, object> ignoredMirrorPreflightEv;
+                            mirrorsPreflightOk = !presPreflight.MirrorAuditSkipped &&
+                                Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.PreservationBefore.Mirrors, presPreflight.Mirrors) &&
+                                Ug11BoxEdgeSupport.CompareSelectedMirrorPrints(
+                                    plan.PreservationBefore.Mirrors, presPreflight.Mirrors,
+                                    plan.PreservationBefore.Mirrors == null ? null : plan.PreservationBefore.Mirrors.OutputBodyTags,
+                                    out ignoredMirrorPreflightEv);
+                        }
+                        if (plan.PreservationBefore != null && !plan.PreservationBefore.PatternAuditSkipped)
+                        {
+                            Dictionary<string, object> ignoredPatternPreflightEv;
+                            patternsPreflightOk = !presPreflight.PatternAuditSkipped &&
+                                M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.PreservationBefore.Patterns, presPreflight.Patterns) &&
+                                M2NxBridge.Ug11FeaturePatternSupport.CompareSelectedPatternPrints(
+                                    plan.PreservationBefore.Patterns, presPreflight.Patterns,
+                                    plan.PreservationBefore.Patterns == null ? null : plan.PreservationBefore.Patterns.OutputBodyTags,
+                                    out ignoredPatternPreflightEv);
+                        }
+                        if (plan.PreservationBefore != null && !plan.PreservationBefore.HoleAuditSkipped)
+                        {
+                            string ignoredHolePreflightReason;
+                            holesPreflightOk = !presPreflight.HoleAuditSkipped &&
+                                M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(
+                                    plan.PreservationBefore.Holes, presPreflight.Holes, null, out ignoredHolePreflightReason);
+                        }
 #endif
+                        bool booleansPreflightOk = plan.PreservationBefore == null || plan.PreservationBefore.BooleanAuditSkipped
+                            ? true
+                            : (!presPreflight.BooleanAuditSkipped &&
+                               Ug11BooleanSupport.BooleanDefinitionsEqual(plan.PreservationBefore.BooleanDefinitions, presPreflight.BooleanDefinitions));
+                        bool chamfersPreflightOk = plan.PreservationBefore == null || plan.PreservationBefore.ChamferAuditSkipped
+                            ? true
+                            : (!presPreflight.ChamferAuditSkipped &&
+                               Ug11ChamferSupport.ChamferDefinitionsEqual(plan.PreservationBefore.ChamferDefinitions, presPreflight.ChamferDefinitions, false));
+                        bool edgeBlendsPreflightOk = plan.PreservationBefore == null || plan.PreservationBefore.EdgeBlendAuditSkipped
+                            ? true
+                            : (!presPreflight.EdgeBlendAuditSkipped &&
+                               Ug11EdgeBlendSupport.EdgeBlendDefinitionsEqual(plan.PreservationBefore.EdgeBlendDefinitions, presPreflight.EdgeBlendDefinitions, false));
                         if (!String.Equals(currentCanonical, plan.CanonicalBefore, StringComparison.Ordinal) ||
                             !Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, currentVolumes) ||
                             !StringDictionariesEqual(plan.BodySignaturesBefore, preflightSigsNow) ||
                             !String.Equals(plan.CurvesSignatureBefore, Ug11P2ReadSupport.CapturePartCurvesSignature(state.Part, null), StringComparison.Ordinal) ||
-                            !Ug11BooleanSupport.BooleanDefinitionsEqual(plan.BooleanDefinitionsBefore,
-                                Ug11BooleanSupport.CaptureTagIndependentBooleanDefinitions(state.Part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN")) ||
-                            !Ug11ChamferSupport.ChamferDefinitionsEqual(plan.ChamferDefinitionsBefore,
-                                Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(state.Part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN"), false) ||
-                            !Ug11EdgeBlendSupport.EdgeBlendDefinitionsEqual(plan.EdgeBlendDefinitionsBefore,
-                                Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(state.Part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN"), false) ||
+                            !booleansPreflightOk ||
+                            !chamfersPreflightOk ||
+                            !edgeBlendsPreflightOk ||
                             !mirrorsPreflightOk ||
                             !patternsPreflightOk ||
                             !holesPreflightOk)
@@ -560,12 +597,12 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                             RequireSameParameterTarget(plan.TargetBefore, current);
                             if (!String.Equals(current.ExpressionRightHandSide, plan.TargetBefore.ExpressionRightHandSide, StringComparison.Ordinal) ||
                                 !Ug11P2ReadSupport.NearlyEqual(current.ExpressionValue, plan.TargetBefore.ExpressionValue) ||
-                                !Ug11P2ReadSupport.NearlyEqual(current.GeometryValue, plan.TargetBefore.GeometryValue))
+                                !ParameterValueMatches(current.GeometryValue, plan.TargetBefore.GeometryValue, plan.TargetBefore.UnitSymbol))
                             {
                                 preflightResult = ParameterResult("UNCHANGED", binding.RevisionId, evidence, "STALE_PARAMETER",
                                     "selected expression or geometry changed after preparation");
                             }
-                            else if (Ug11P2ReadSupport.NearlyEqual(parsedRequested, current.GeometryValue) &&
+                            else if (ParameterValueMatches(parsedRequested, current.GeometryValue, plan.TargetBefore.UnitSymbol) &&
                                 Ug11P2ReadSupport.NearlyEqual(parsedRequested, current.ExpressionValue))
                             {
                                 evidence["after_rhs"] = current.ExpressionRightHandSide;
@@ -694,17 +731,19 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
 
             afterCapture = Capture(binding, state);
             Dictionary<string, string> bodySigsAfter = Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part);
+            Ug11ParameterPreservationSnapshot presAfter =
+                CaptureParameterPreservationSnapshot(state.Session, uf, state.Part);
+            execSkippedReasons = MergeAuditSkippedReasons(execSkippedReasons, presAfter.AuditSkippedReasons);
+            if (execSkippedReasons.Count > 0)
+                evidence["audit_skipped_reasons"] = Ug11P2ReadSupport.ObjectStrings(execSkippedReasons);
 #if UG11_NATIVE_TRIAL || UG11_DIRECT
-            Ug11MirrorBaseline mirrorsAfter = Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11PatternBaseline patternsAfter = M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11HoleBaseline holesAfter = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, uf, state.Part);
             bodySigsAfter = M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(
                 bodySigsAfter,
-                M2NxBridge.Ug11FeaturePatternSupport.CombineTags(mirrorsAfter.OutputBodyTags, patternsAfter.OutputBodyTags));
-            appliedVerified = VerifyEditedParameterModel(state.Part, plan, afterTarget, afterCapture, bodySigsAfter, mirrorsAfter, patternsAfter, holesAfter, out failureReason);
-#else
-            appliedVerified = VerifyEditedParameterModel(state.Part, plan, afterTarget, afterCapture, bodySigsAfter, out failureReason);
+                M2NxBridge.Ug11FeaturePatternSupport.CombineTags(
+                    plan.PreservationBefore == null || plan.PreservationBefore.MirrorAuditSkipped || presAfter.Mirrors == null ? null : presAfter.Mirrors.OutputBodyTags,
+                    plan.PreservationBefore == null || plan.PreservationBefore.PatternAuditSkipped || presAfter.Patterns == null ? null : presAfter.Patterns.OutputBodyTags));
 #endif
+            appliedVerified = VerifyEditedParameterModel(state.Part, plan, afterTarget, afterCapture, bodySigsAfter, presAfter, out failureReason);
             if (appliedVerified)
             {
                 Dictionary<string, double?> volumesAfter;
@@ -713,11 +752,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                 plan.BodySignaturesAfter = bodySigsAfter;
                 plan.CurvesSignatureAfter = Ug11P2ReadSupport.CapturePartCurvesSignature(state.Part, null);
                 plan.TargetAfter = afterTarget;
-#if UG11_NATIVE_TRIAL || UG11_DIRECT
-                plan.MirrorsAfter = mirrorsAfter;
-                plan.PatternsAfter = patternsAfter;
-                plan.HolesAfter = holesAfter;
-#endif
+                plan.PreservationAfter = presAfter;
                 plan.Applied = true;
             }
         }
@@ -780,41 +815,63 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             string restoredCanonical = Ug11InventoryRevision.SemanticProjection(restoredCapture, out restoredVolumes);
             Ug11ParameterTarget restoredTarget = ResolveTargetForPlan(state.Part, plan.TargetBefore);
             Dictionary<string, string> restoredSigs = Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part);
+            Ug11ParameterPreservationSnapshot presRestored =
+                CaptureParameterPreservationSnapshot(state.Session, uf, state.Part);
+            execSkippedReasons = MergeAuditSkippedReasons(execSkippedReasons, presRestored.AuditSkippedReasons);
+            if (execSkippedReasons.Count > 0)
+                evidence["audit_skipped_reasons"] = Ug11P2ReadSupport.ObjectStrings(execSkippedReasons);
             bool mirrorsRestored = true;
             bool patternsRestored = true;
             bool holesRestored = true;
 #if UG11_NATIVE_TRIAL || UG11_DIRECT
-            Ug11MirrorBaseline restoredMirrors = Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11PatternBaseline restoredPatterns = M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11HoleBaseline restoredHoles = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, uf, state.Part);
             HashSet<string> excludedRollbackTags = M2NxBridge.Ug11FeaturePatternSupport.CombineTags(
-                plan.MirrorsBefore == null ? null : plan.MirrorsBefore.OutputBodyTags,
-                plan.PatternsBefore == null ? null : plan.PatternsBefore.OutputBodyTags);
+                plan.PreservationBefore == null || plan.PreservationBefore.MirrorAuditSkipped || plan.PreservationBefore.Mirrors == null
+                    ? null : plan.PreservationBefore.Mirrors.OutputBodyTags,
+                plan.PreservationBefore == null || plan.PreservationBefore.PatternAuditSkipped || plan.PreservationBefore.Patterns == null
+                    ? null : plan.PreservationBefore.Patterns.OutputBodyTags);
             restoredSigs = M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(restoredSigs, excludedRollbackTags);
-            Dictionary<string, object> ignoredMirrorRbEv;
-            mirrorsRestored = Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.MirrorsBefore, restoredMirrors) &&
-                Ug11BoxEdgeSupport.CompareSelectedMirrorPrints(
-                    plan.MirrorsBefore, restoredMirrors,
-                    plan.MirrorsBefore == null ? null : plan.MirrorsBefore.OutputBodyTags,
-                    out ignoredMirrorRbEv);
-            Dictionary<string, object> ignoredPatternRbEv;
-            patternsRestored = M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.PatternsBefore, restoredPatterns) &&
-                M2NxBridge.Ug11FeaturePatternSupport.CompareSelectedPatternPrints(
-                    plan.PatternsBefore, restoredPatterns,
-                    plan.PatternsBefore == null ? null : plan.PatternsBefore.OutputBodyTags,
-                    out ignoredPatternRbEv);
-            string ignoredHoleRbReason;
-            holesRestored = M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(
-                plan.HolesBefore, restoredHoles, null, out ignoredHoleRbReason);
+            if (plan.PreservationBefore != null && !plan.PreservationBefore.MirrorAuditSkipped)
+            {
+                Dictionary<string, object> ignoredMirrorRbEv;
+                mirrorsRestored = !presRestored.MirrorAuditSkipped &&
+                    Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.PreservationBefore.Mirrors, presRestored.Mirrors) &&
+                    Ug11BoxEdgeSupport.CompareSelectedMirrorPrints(
+                        plan.PreservationBefore.Mirrors, presRestored.Mirrors,
+                        plan.PreservationBefore.Mirrors == null ? null : plan.PreservationBefore.Mirrors.OutputBodyTags,
+                        out ignoredMirrorRbEv);
+            }
+            if (plan.PreservationBefore != null && !plan.PreservationBefore.PatternAuditSkipped)
+            {
+                Dictionary<string, object> ignoredPatternRbEv;
+                patternsRestored = !presRestored.PatternAuditSkipped &&
+                    M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.PreservationBefore.Patterns, presRestored.Patterns) &&
+                    M2NxBridge.Ug11FeaturePatternSupport.CompareSelectedPatternPrints(
+                        plan.PreservationBefore.Patterns, presRestored.Patterns,
+                        plan.PreservationBefore.Patterns == null ? null : plan.PreservationBefore.Patterns.OutputBodyTags,
+                        out ignoredPatternRbEv);
+            }
+            if (plan.PreservationBefore != null && !plan.PreservationBefore.HoleAuditSkipped)
+            {
+                string ignoredHoleRbReason;
+                holesRestored = !presRestored.HoleAuditSkipped &&
+                    M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(
+                        plan.PreservationBefore.Holes, presRestored.Holes, null, out ignoredHoleRbReason);
+            }
 #endif
             bool bodySigsRestored = StringDictionariesEqual(plan.BodySignaturesBefore, restoredSigs);
             bool curvesRestored = String.Equals(plan.CurvesSignatureBefore, Ug11P2ReadSupport.CapturePartCurvesSignature(state.Part, null), StringComparison.Ordinal);
-            bool booleansRestored = Ug11BooleanSupport.BooleanDefinitionsEqual(plan.BooleanDefinitionsBefore,
-                Ug11BooleanSupport.CaptureTagIndependentBooleanDefinitions(state.Part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN"));
-            bool chamfersRestored = Ug11ChamferSupport.ChamferDefinitionsEqual(plan.ChamferDefinitionsBefore,
-                Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(state.Part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN"), false);
-            bool edgeBlendsRestored = Ug11EdgeBlendSupport.EdgeBlendDefinitionsEqual(plan.EdgeBlendDefinitionsBefore,
-                Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(state.Part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN"), false);
+            bool booleansRestored = plan.PreservationBefore == null || plan.PreservationBefore.BooleanAuditSkipped
+                ? true
+                : (!presRestored.BooleanAuditSkipped &&
+                   Ug11BooleanSupport.BooleanDefinitionsEqual(plan.PreservationBefore.BooleanDefinitions, presRestored.BooleanDefinitions));
+            bool chamfersRestored = plan.PreservationBefore == null || plan.PreservationBefore.ChamferAuditSkipped
+                ? true
+                : (!presRestored.ChamferAuditSkipped &&
+                   Ug11ChamferSupport.ChamferDefinitionsEqual(plan.PreservationBefore.ChamferDefinitions, presRestored.ChamferDefinitions, false));
+            bool edgeBlendsRestored = plan.PreservationBefore == null || plan.PreservationBefore.EdgeBlendAuditSkipped
+                ? true
+                : (!presRestored.EdgeBlendAuditSkipped &&
+                   Ug11EdgeBlendSupport.EdgeBlendDefinitionsEqual(plan.PreservationBefore.EdgeBlendDefinitions, presRestored.EdgeBlendDefinitions, false));
             bool dirtyRestored = uf.Part.IsModified(state.Part.Tag) == plan.DirtyBefore;
             bool restored = !analysisUnknown && rbErrors == 0 && dirtyRestored && tagsRestored &&
                 String.Equals(restoredCanonical, plan.CanonicalBefore, StringComparison.Ordinal) &&
@@ -822,7 +879,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                 bodySigsRestored && curvesRestored && booleansRestored && chamfersRestored && edgeBlendsRestored &&
                 mirrorsRestored && patternsRestored && holesRestored &&
                 Ug11P2ReadSupport.NearlyEqual(restoredTarget.ExpressionValue, plan.TargetBefore.ExpressionValue) &&
-                Ug11P2ReadSupport.NearlyEqual(restoredTarget.GeometryValue, plan.TargetBefore.GeometryValue);
+                ParameterValueMatches(restoredTarget.GeometryValue, plan.TargetBefore.GeometryValue, plan.TargetBefore.UnitSymbol);
             evidence["rollback_readback_verified"] = restored;
             if (analysisUnknown)
             {
@@ -923,13 +980,14 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             Dictionary<string, double?> volumesNow;
             string canonicalNow = Ug11InventoryRevision.SemanticProjection(captured, out volumesNow);
             Dictionary<string, string> bodySigsNow = Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part);
+            Ug11ParameterPreservationSnapshot presNow =
+                CaptureParameterPreservationSnapshot(state.Session, uf, state.Part);
 #if UG11_NATIVE_TRIAL || UG11_DIRECT
-            Ug11MirrorBaseline mirrorsNow = Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11PatternBaseline patternsNow = M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, state.Part);
-            M2NxBridge.Ug11HoleBaseline holesNow = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(state.Session, uf, state.Part);
             bodySigsNow = M2NxBridge.Ug11FeaturePatternSupport.ExcludePatternTags(
                 bodySigsNow,
-                M2NxBridge.Ug11FeaturePatternSupport.CombineTags(mirrorsNow.OutputBodyTags, patternsNow.OutputBodyTags));
+                M2NxBridge.Ug11FeaturePatternSupport.CombineTags(
+                    plan.PreservationBefore == null || plan.PreservationBefore.MirrorAuditSkipped || presNow.Mirrors == null ? null : presNow.Mirrors.OutputBodyTags,
+                    plan.PreservationBefore == null || plan.PreservationBefore.PatternAuditSkipped || presNow.Patterns == null ? null : presNow.Patterns.OutputBodyTags));
 #endif
             string curvesNow = Ug11P2ReadSupport.CapturePartCurvesSignature(state.Part, null);
 
@@ -963,23 +1021,43 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                 DependentExpressionRhsUnchanged(capturedExpressions, plan.DependentExpressionRhsBefore);
 
             string editVerifyFailure;
+            bool modelOk = VerifyEditedParameterModel(state.Part, plan, actual, captured, bodySigsNow, presNow, out editVerifyFailure);
 #if UG11_NATIVE_TRIAL || UG11_DIRECT
-            bool modelOk = VerifyEditedParameterModel(state.Part, plan, actual, captured, bodySigsNow, mirrorsNow, patternsNow, holesNow, out editVerifyFailure);
-            Dictionary<string, object> ignoredMirrorVerifyEv;
-            bool mirrorsSameAsExecute = plan.MirrorsAfter != null &&
-                Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.MirrorsAfter, mirrorsNow) &&
-                Ug11BoxEdgeSupport.CompareSelectedMirrorPrints(
-                    plan.MirrorsAfter, mirrorsNow, plan.MirrorsAfter.OutputBodyTags, out ignoredMirrorVerifyEv);
-            Dictionary<string, object> ignoredPatternVerifyEv;
-            bool patternsSameAsExecute = plan.PatternsAfter != null &&
-                M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.PatternsAfter, patternsNow) &&
-                M2NxBridge.Ug11FeaturePatternSupport.CompareSelectedPatternPrints(
-                    plan.PatternsAfter, patternsNow, plan.PatternsAfter.OutputBodyTags, out ignoredPatternVerifyEv);
-            string ignoredHoleVerifyReason;
-            bool holesSameAsExecute = plan.HolesAfter != null &&
-                M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(plan.HolesAfter, holesNow, null, out ignoredHoleVerifyReason);
+            bool mirrorsSameAsExecute;
+            if (plan.PreservationBefore == null || plan.PreservationBefore.MirrorAuditSkipped)
+                mirrorsSameAsExecute = true;
+            else if (presNow.MirrorAuditSkipped || plan.PreservationAfter == null || plan.PreservationAfter.Mirrors == null || presNow.Mirrors == null)
+                mirrorsSameAsExecute = false;
+            else
+            {
+                Dictionary<string, object> ignoredMirrorVerifyEv;
+                mirrorsSameAsExecute = Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.PreservationAfter.Mirrors, presNow.Mirrors) &&
+                    Ug11BoxEdgeSupport.CompareSelectedMirrorPrints(
+                        plan.PreservationAfter.Mirrors, presNow.Mirrors, plan.PreservationAfter.Mirrors.OutputBodyTags, out ignoredMirrorVerifyEv);
+            }
+            bool patternsSameAsExecute;
+            if (plan.PreservationBefore == null || plan.PreservationBefore.PatternAuditSkipped)
+                patternsSameAsExecute = true;
+            else if (presNow.PatternAuditSkipped || plan.PreservationAfter == null || plan.PreservationAfter.Patterns == null || presNow.Patterns == null)
+                patternsSameAsExecute = false;
+            else
+            {
+                Dictionary<string, object> ignoredPatternVerifyEv;
+                patternsSameAsExecute = M2NxBridge.Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.PreservationAfter.Patterns, presNow.Patterns) &&
+                    M2NxBridge.Ug11FeaturePatternSupport.CompareSelectedPatternPrints(
+                        plan.PreservationAfter.Patterns, presNow.Patterns, plan.PreservationAfter.Patterns.OutputBodyTags, out ignoredPatternVerifyEv);
+            }
+            bool holesSameAsExecute;
+            if (plan.PreservationBefore == null || plan.PreservationBefore.HoleAuditSkipped)
+                holesSameAsExecute = true;
+            else if (presNow.HoleAuditSkipped || plan.PreservationAfter == null || plan.PreservationAfter.Holes == null || presNow.Holes == null)
+                holesSameAsExecute = false;
+            else
+            {
+                string ignoredHoleVerifyReason;
+                holesSameAsExecute = M2NxBridge.Ug11HoleSupport.HoleBaselinesEqual(plan.PreservationAfter.Holes, presNow.Holes, null, out ignoredHoleVerifyReason);
+            }
 #else
-            bool modelOk = VerifyEditedParameterModel(state.Part, plan, actual, captured, bodySigsNow, out editVerifyFailure);
             bool mirrorsSameAsExecute = true;
             bool patternsSameAsExecute = true;
             bool holesSameAsExecute = true;
@@ -994,7 +1072,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
 
             bool geomOk = modelOk && snapshotSameAsExecute &&
                 Ug11P2ReadSupport.StringListsEqual(actual.GeometryRefs, plan.TargetBefore.GeometryRefs) &&
-                Ug11P2ReadSupport.NearlyEqual(actual.GeometryValue, plan.RequestedValue);
+                ParameterValueMatches(actual.GeometryValue, plan.RequestedValue, plan.TargetBefore.UnitSymbol);
 
             bool historyOk = snapshotSameAsExecute &&
                 String.Equals(M2Json.CanonicalText(plan.StructuralHistoryBefore),
@@ -1123,12 +1201,27 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         {
             if (String.IsNullOrWhiteSpace(effectiveTargetPath))
                 effectiveTargetPath = state.Path;
-            else if (!SamePath(effectiveTargetPath, state.Path))
+            else if (!Ug11SaveReload.SamePath(effectiveTargetPath, state.Path))
                 return Ug11SaveFailure("UNCHANGED", "INVALID_TARGET_PATH",
                     "in_place save requires target_path to be omitted or match the active work part path", null);
             if (state.Part.IsReadOnly)
-                return Ug11SaveFailure("UNCHANGED", "PART_READ_ONLY",
+                return Ug11SaveFailure("UNCHANGED", "READ_ONLY_PART",
                     "cannot save a read-only work part in place", null);
+            if (SafeIsPathRooted(effectiveTargetPath))
+            {
+                try
+                {
+                    string normInPlace = Path.GetFullPath(effectiveTargetPath);
+                    if (File.Exists(normInPlace) && (File.GetAttributes(normInPlace) & FileAttributes.ReadOnly) != 0)
+                        return Ug11SaveFailure("UNCHANGED", "READ_ONLY_PART",
+                            "active work part file is read-only on disk", null);
+                }
+                catch (Exception ex)
+                {
+                    return Ug11SaveFailure("UNCHANGED", "INVALID_TARGET_PATH",
+                        "active work part path or attributes could not be inspected (" + ex.GetType().Name + ")", null);
+                }
+            }
         }
 
         UFSession uf = UFSession.GetUFSession();
@@ -1149,42 +1242,74 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             {
                 preSaveFailure = Ug11SaveFailure("UNCHANGED", "NX_BUSY", "a sketch is active", null);
             }
-            else if (!inPlace && !String.IsNullOrWhiteSpace(effectiveTargetPath) && Path.IsPathRooted(effectiveTargetPath))
+            else if (!inPlace && SafeIsPathRooted(effectiveTargetPath))
             {
-                string normTarget = Path.GetFullPath(effectiveTargetPath);
-                if (!String.IsNullOrEmpty(state.Path) && Path.IsPathRooted(state.Path) && SamePath(normTarget, state.Path))
-                    preSaveFailure = Ug11SaveFailure("UNCHANGED", "TARGET_IS_SOURCE_PART",
-                        "target_path must differ from the active work part when in_place is false", null);
-                else if (Directory.Exists(normTarget))
-                    preSaveFailure = Ug11SaveFailure("UNCHANGED", "TARGET_ALREADY_EXISTS",
-                        "target_path points to an existing directory", null);
-                else
+                string normTarget = null;
+                try { normTarget = Path.GetFullPath(effectiveTargetPath); }
+                catch (Exception ex)
                 {
-                    BasePart[] openParts = state.Session.Parts.ToArray();
-                    string targetLeaf = SafePartLeafName(normTarget);
-                    if (openParts != null)
+                    preSaveFailure = Ug11SaveFailure("UNCHANGED", "INVALID_TARGET_PATH",
+                        "target_path cannot be canonicalized (" + ex.GetType().Name + ")", null);
+                }
+                if (preSaveFailure == null)
+                {
+                    if (SafeIsPathRooted(state.Path) && Ug11SaveReload.SamePath(normTarget, state.Path))
+                        preSaveFailure = Ug11SaveFailure("UNCHANGED", "TARGET_IS_SOURCE_PART",
+                            "target_path must differ from the active work part when in_place is false", null);
+                    else if (Directory.Exists(normTarget))
+                        preSaveFailure = Ug11SaveFailure("UNCHANGED",
+                            allowOverwrite ? "TARGET_IS_DIRECTORY" : "TARGET_ALREADY_EXISTS",
+                            "target_path points to an existing directory", null);
+                    else
                     {
-                        foreach (BasePart openPart in openParts)
+                        BasePart[] openParts = state.Session.Parts.ToArray();
+                        string targetLeaf = SafePartLeafName(normTarget);
+                        if (openParts != null)
                         {
-                            if (openPart == null || openPart.Tag == state.Part.Tag) continue;
-                            if (SamePath(openPart.FullPath, normTarget))
+                            foreach (BasePart openPart in openParts)
                             {
-                                preSaveFailure = Ug11SaveFailure("UNCHANGED", "TARGET_PART_OPEN",
-                                    "target_path is currently open in the NX session", null);
-                                break;
+                                if (openPart == null || openPart.Tag == state.Part.Tag) continue;
+                                if (Ug11SaveReload.SamePath(openPart.FullPath, normTarget))
+                                {
+                                    preSaveFailure = Ug11SaveFailure("UNCHANGED", "TARGET_PART_OPEN",
+                                        "target_path is currently open in the NX session", null);
+                                    break;
+                                }
+                                string openLeaf = SafePartLeafName(openPart.FullPath);
+                                if (String.IsNullOrEmpty(openLeaf))
+                                {
+                                    try { openLeaf = SafePartLeafName(openPart.Leaf); }
+                                    catch { openLeaf = ""; }
+                                }
+                                if (!String.IsNullOrEmpty(targetLeaf) && !String.IsNullOrEmpty(openLeaf) &&
+                                    String.Equals(openLeaf, targetLeaf, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    preSaveFailure = Ug11SaveFailure("UNCHANGED", "TARGET_PART_NAME_CONFLICT",
+                                        "another open NX part already uses the target filename", null);
+                                    break;
+                                }
                             }
-                            string openLeaf = SafePartLeafName(openPart.FullPath);
-                            if (String.IsNullOrEmpty(openLeaf))
+                        }
+                        if (preSaveFailure == null && File.Exists(normTarget))
+                        {
+                            if (!allowOverwrite)
                             {
-                                try { openLeaf = SafePartLeafName(openPart.Leaf); }
-                                catch { openLeaf = ""; }
+                                preSaveFailure = Ug11SaveFailure("UNCHANGED", "TARGET_ALREADY_EXISTS",
+                                    "target_path already exists", null);
                             }
-                            if (!String.IsNullOrEmpty(targetLeaf) && !String.IsNullOrEmpty(openLeaf) &&
-                                String.Equals(openLeaf, targetLeaf, StringComparison.OrdinalIgnoreCase))
+                            else
                             {
-                                preSaveFailure = Ug11SaveFailure("UNCHANGED", "TARGET_PART_NAME_CONFLICT",
-                                    "another open NX part already uses the target filename", null);
-                                break;
+                                try
+                                {
+                                    if ((File.GetAttributes(normTarget) & FileAttributes.ReadOnly) != 0)
+                                        preSaveFailure = Ug11SaveFailure("UNCHANGED", "TARGET_READ_ONLY",
+                                            "target_path is read-only and cannot be overwritten", null);
+                                }
+                                catch (Exception ex)
+                                {
+                                    preSaveFailure = Ug11SaveFailure("UNCHANGED", "INVALID_TARGET_PATH",
+                                        "target_path file attributes could not be inspected (" + ex.GetType().Name + ")", null);
+                                }
                             }
                         }
                     }
@@ -1270,7 +1395,8 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                     return Ug11SaveFailure("UNKNOWN", "SAVE_RESULT_UNKNOWN", "active work part missing after save", native.Evidence);
                 bool modifiedAfterSave = uf.Part.IsModified(activePart.Tag);
                 native.Evidence["is_modified_after_save"] = modifiedAfterSave;
-                bool identityChanged = !SamePath(activePart.FullPath, prevPath) ||
+                bool identityChanged = !SafeIsPathRooted(prevPath) ||
+                    !Ug11SaveReload.SamePath(activePart.FullPath, prevPath) ||
                     !String.Equals(activePart.Tag.ToString(), prevTag, StringComparison.Ordinal);
 
                 state.Part = activePart;
@@ -1532,9 +1658,41 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             Ug11P2ReadSupport.NearlyEqual(parsed, expected);
     }
 
+    private static bool SafeIsPathRooted(string path)
+    {
+        if (String.IsNullOrWhiteSpace(path)) return false;
+        try { return Path.IsPathRooted(path); }
+        catch (Exception) { return false; }
+    }
+
+    private static bool IsDegreeUnitSymbol(string symbol)
+    {
+        return String.Equals(symbol, "deg", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(symbol, "degrees", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(symbol, "\u00B0", StringComparison.Ordinal);
+    }
+
+    private static bool IsRadianUnitSymbol(string symbol)
+    {
+        return String.Equals(symbol, "rad", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(symbol, "radians", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool ParameterValueMatches(double left, double right, string unitSymbol)
+    {
+        if (IsDegreeUnitSymbol(unitSymbol))
+            return Ug11P2ReadSupport.NearlyEqualTol(left, right, Math.Max(1e-4, Math.Max(Math.Abs(left), Math.Abs(right)) * 1e-6));
+        if (IsRadianUnitSymbol(unitSymbol))
+            return Ug11P2ReadSupport.NearlyEqualTol(left, right, Math.Max(1e-6, Math.Max(Math.Abs(left), Math.Abs(right)) * 1e-6));
+        return Ug11P2ReadSupport.NearlyEqual(left, right);
+    }
+
     private static bool IsFiniteNumericConstantExpression(Expression expr)
     {
-        if (expr == null || expr.IsInterpartExpression) return false;
+        if (expr == null || expr.IsInterpartExpression ||
+            expr.IsMeasurementExpression || expr.IsGeometricExpression ||
+            expr.IsNoEdit || expr.IsNoUpdate || expr.IsUserLocked)
+            return false;
         if (!String.Equals(expr.Type, "Number", StringComparison.OrdinalIgnoreCase)) return false;
         if (String.IsNullOrWhiteSpace(expr.RightHandSide)) return false;
         double numericRhs;
@@ -1646,19 +1804,32 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
 
         string dimTypeText = selectedDimension.ConstraintType.ToString();
         bool requiresPositive = String.Equals(dimTypeText, "DiameterDim", StringComparison.Ordinal) ||
-            String.Equals(dimTypeText, "RadiusDim", StringComparison.Ordinal);
+            String.Equals(dimTypeText, "RadiusDim", StringComparison.Ordinal) ||
+            String.Equals(geometryKind, "HORIZONTAL_LINE_ENDPOINTS", StringComparison.Ordinal) ||
+            String.Equals(geometryKind, "VERTICAL_LINE_ENDPOINTS", StringComparison.Ordinal);
+        bool requiresNonNegative = String.Equals(geometryKind, "HORIZONTAL_ARC_CENTER_TO_POINT", StringComparison.Ordinal);
         string readbackSource = null;
         object rawReadbackSource;
         if (geometryReadback != null && geometryReadback.TryGetValue("readback_source", out rawReadbackSource))
             readbackSource = rawReadbackSource as string;
         string geomSig = String.Join(";", signatureParts.ToArray());
         if (!String.IsNullOrEmpty(readbackSource))
-            geomSig = geomSig + ";readback=" + readbackSource;
+        {
+            string sigReadback = readbackSource.StartsWith("computed_size", StringComparison.Ordinal)
+                ? "computed_size"
+                : readbackSource;
+            geomSig = geomSig + ";readback=" + sigReadback;
+        }
+
+        string normalizedPartExprName = partExpression.Name == null
+            ? null
+            : partExpression.Name.Normalize(NormalizationForm.FormC);
 
         return new Ug11ParameterTarget
         {
             IsSketchTarget = true,
             RequiresPositiveValue = requiresPositive,
+            RequiresNonNegativeValue = requiresNonNegative,
             Sketch = selectedSketch,
             Dimension = selectedDimension,
             TargetFeature = selectedSketch.Feature,
@@ -1668,7 +1839,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             SketchFeatureId = Ug11P2ReadSupport.RequiredJournalId(selectedSketch.Feature, "sketch feature"),
             ConstraintId = constraintId,
             FeatureId = null,
-            ExpressionName = partExpression.Name,
+            ExpressionName = normalizedPartExprName,
             ExpressionRightHandSide = partExpression.RightHandSide,
             UnitSymbol = unitSymbol,
             DimensionType = dimTypeText,
@@ -1876,11 +2047,14 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         double exprValue = partExpression.Value;
         Ug11P2ReadSupport.EnsureFinite(exprValue, "expression value");
 
+        string normalizedPartExprName = partExpression.Name == null
+            ? null
+            : partExpression.Name.Normalize(NormalizationForm.FormC);
         string geometryKind = targetFeature != null ? "FEATURE_EXPRESSION" : "PART_EXPRESSION";
         Dictionary<string, object> readback = new Dictionary<string, object>(StringComparer.Ordinal)
         {
             { "kind", geometryKind },
-            { "expression_name", partExpression.Name },
+            { "expression_name", normalizedPartExprName },
             { "expression_rhs", partExpression.RightHandSide },
             { "unit", unitSymbol },
             { "measured_value", Ug11P2ReadSupport.NumberText(exprValue) }
@@ -1895,12 +2069,13 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             readback["affected_bodies"] = affectedBodies;
 
         string signature = (targetFeature != null ? targetFeature.Tag.ToString() : "EXPRESSION") + "|" +
-            partExpression.Tag.ToString() + "|" + partExpression.Name + "|" + unitSymbol;
+            partExpression.Tag.ToString() + "|" + (normalizedPartExprName ?? "") + "|" + unitSymbol;
 
         return new Ug11ParameterTarget
         {
             IsSketchTarget = false,
             RequiresPositiveValue = false,
+            RequiresNonNegativeValue = false,
             Sketch = null,
             Dimension = null,
             TargetFeature = targetFeature,
@@ -1910,7 +2085,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             SketchFeatureId = null,
             ConstraintId = null,
             FeatureId = targetFeature != null ? targetFeature.JournalIdentifier : null,
-            ExpressionName = partExpression.Name,
+            ExpressionName = normalizedPartExprName,
             ExpressionRightHandSide = partExpression.RightHandSide,
             UnitSymbol = unitSymbol,
             DimensionType = targetFeature != null ? (targetFeature.FeatureType ?? "FEATURE_EXPRESSION") : "EXPRESSION",
@@ -2119,32 +2294,49 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         }
         catch { hasComputedSize = false; }
 
-        bool isAngular = constraintType.IndexOf("Angular", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            String.Equals(unitSymbol, "deg", StringComparison.OrdinalIgnoreCase) ||
-            String.Equals(unitSymbol, "rad", StringComparison.OrdinalIgnoreCase);
+        bool isDeg = IsDegreeUnitSymbol(unitSymbol);
+        bool isRad = IsRadianUnitSymbol(unitSymbol);
+        bool isAngular = constraintType.IndexOf("Angular", StringComparison.OrdinalIgnoreCase) >= 0 || isDeg || isRad;
+        double degTol = Math.Max(1e-4, Math.Abs(exprValue) * 1e-6);
+        double radTol = Math.Max(1e-6, Math.Abs(exprValue) * 1e-6);
 
         string readbackSource = "expression_value";
         value = exprValue;
         if (hasComputedSize)
         {
-            if (Ug11P2ReadSupport.NearlyEqual(computedSize, exprValue))
+            double directTol = isDeg ? degTol : (isRad ? radTol : Ug11P2ReadSupport.ValueTolerance(computedSize, exprValue));
+            if (Ug11P2ReadSupport.NearlyEqualTol(computedSize, exprValue, directTol))
             {
                 value = computedSize;
                 readbackSource = "computed_size";
             }
-            else if (isAngular && String.Equals(unitSymbol, "deg", StringComparison.OrdinalIgnoreCase) &&
-                Ug11P2ReadSupport.NearlyEqual(computedSize * (180.0 / Math.PI), exprValue))
+            else if (isAngular && isDeg &&
+                Ug11P2ReadSupport.NearlyEqualTol(computedSize * (180.0 / Math.PI), exprValue, degTol))
             {
                 value = computedSize * (180.0 / Math.PI);
                 readbackSource = "computed_size_rad_to_deg";
             }
-            else if (isAngular && String.Equals(unitSymbol, "rad", StringComparison.OrdinalIgnoreCase) &&
-                Ug11P2ReadSupport.NearlyEqual(computedSize * (Math.PI / 180.0), exprValue))
+            else if (isAngular && isDeg &&
+                Ug11P2ReadSupport.NearlyEqualTol(Math.Abs(computedSize * (180.0 / Math.PI)), Math.Abs(exprValue), degTol))
+            {
+                double magDeg = Math.Abs(computedSize * (180.0 / Math.PI));
+                value = exprValue < 0.0 ? -magDeg : magDeg;
+                readbackSource = "computed_size_rad_to_deg_signed";
+            }
+            else if (isAngular && isRad &&
+                Ug11P2ReadSupport.NearlyEqualTol(computedSize * (Math.PI / 180.0), exprValue, radTol))
             {
                 value = computedSize * (Math.PI / 180.0);
                 readbackSource = "computed_size_deg_to_rad";
             }
-            else if (Ug11P2ReadSupport.NearlyEqual(Math.Abs(computedSize), Math.Abs(exprValue)))
+            else if (isAngular && isRad &&
+                Ug11P2ReadSupport.NearlyEqualTol(Math.Abs(computedSize * (Math.PI / 180.0)), Math.Abs(exprValue), radTol))
+            {
+                double magRad = Math.Abs(computedSize * (Math.PI / 180.0));
+                value = exprValue < 0.0 ? -magRad : magRad;
+                readbackSource = "computed_size_deg_to_rad_signed";
+            }
+            else if (Ug11P2ReadSupport.NearlyEqualTol(Math.Abs(computedSize), Math.Abs(exprValue), directTol))
             {
                 value = exprValue < 0.0 ? -Math.Abs(computedSize) : Math.Abs(computedSize);
                 readbackSource = "computed_size_signed";
@@ -2371,15 +2563,22 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                 if (feat == null) continue;
                 string fid = Ug11P2ReadSupport.RequiredJournalId(feat, "feature");
                 if (!downstreamFeatures.Add(fid)) continue;
+                bool addedBodyFromBodyFeature = false;
                 BodyFeature bf = feat as BodyFeature;
                 if (bf != null)
                 {
                     Body[] bodies = bf.GetBodies();
-                    if (bodies != null)
+                    if (bodies != null && bodies.Length > 0)
                     {
                         foreach (Body b in bodies)
-                            if (b != null) downstreamBodyTags.Add(b.Tag.ToString());
-                        if (Ug11P2ReadSupport.IsMirrorFeature(feat) && bodies.Length > 0 && allFeatures != null)
+                        {
+                            if (b != null)
+                            {
+                                downstreamBodyTags.Add(b.Tag.ToString());
+                                addedBodyFromBodyFeature = true;
+                            }
+                        }
+                        if (Ug11P2ReadSupport.IsMirrorFeature(feat) && addedBodyFromBodyFeature && allFeatures != null)
                         {
                             HashSet<Tag> mirrorBodyTags = new HashSet<Tag>();
                             foreach (Body mb in bodies)
@@ -2410,7 +2609,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
                         }
                     }
                 }
-                else
+                if (!addedBodyFromBodyFeature)
                 {
                     try
                     {
@@ -3425,19 +3624,72 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
     }
 #endif
 
+    private static Ug11ParameterPreservationSnapshot CaptureParameterPreservationSnapshot(
+        Session session, UFSession uf, Part part)
+    {
+        Ug11ParameterPreservationSnapshot snap = new Ug11ParameterPreservationSnapshot();
+
+        try { snap.BooleanDefinitions = Ug11BooleanSupport.CaptureTagIndependentBooleanDefinitions(part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN"); }
+        catch (Exception ex)
+        {
+            if (IsUnknownSaveAuditException(ex)) throw;
+            snap.BooleanAuditSkipped = true;
+            AddUniqueReason(snap.AuditSkippedReasons, FormatAuditSkipReason("boolean_audit_skipped", ex));
+        }
+
+        try { snap.ChamferDefinitions = Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN"); }
+        catch (Exception ex)
+        {
+            if (IsUnknownSaveAuditException(ex)) throw;
+            snap.ChamferAuditSkipped = true;
+            AddUniqueReason(snap.AuditSkippedReasons, FormatAuditSkipReason("chamfer_audit_skipped", ex));
+        }
+
+        try { snap.EdgeBlendDefinitions = Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN"); }
+        catch (Exception ex)
+        {
+            if (IsUnknownSaveAuditException(ex)) throw;
+            snap.EdgeBlendAuditSkipped = true;
+            AddUniqueReason(snap.AuditSkippedReasons, FormatAuditSkipReason("edge_blend_audit_skipped", ex));
+        }
+
+#if UG11_NATIVE_TRIAL || UG11_DIRECT
+        try { snap.Mirrors = Ug11BoxEdgeSupport.CaptureMirrorBaseline(session, part); }
+        catch (Exception ex)
+        {
+            if (IsUnknownSaveAuditException(ex)) throw;
+            snap.MirrorAuditSkipped = true;
+            AddUniqueReason(snap.AuditSkippedReasons, FormatAuditSkipReason("mirror_audit_skipped", ex));
+        }
+
+        try { snap.Patterns = M2NxBridge.Ug11FeaturePatternSupport.CapturePatternBaseline(session, part); }
+        catch (Exception ex)
+        {
+            if (IsUnknownSaveAuditException(ex)) throw;
+            snap.PatternAuditSkipped = true;
+            AddUniqueReason(snap.AuditSkippedReasons, FormatAuditSkipReason("pattern_audit_skipped", ex));
+        }
+
+        try { snap.Holes = M2NxBridge.Ug11HoleSupport.CaptureHoleBaseline(session, uf, part); }
+        catch (Exception ex)
+        {
+            if (IsUnknownSaveAuditException(ex)) throw;
+            snap.HoleAuditSkipped = true;
+            AddUniqueReason(snap.AuditSkippedReasons, FormatAuditSkipReason("hole_audit_skipped", ex));
+        }
+#endif
+        return snap;
+    }
+
     private static bool VerifyEditedParameterModel(Part part, Ug11ParameterPlan plan,
         Ug11ParameterTarget afterTarget, Dictionary<string, object> afterCapture,
         Dictionary<string, string> bodySigsAfter,
-#if UG11_NATIVE_TRIAL || UG11_DIRECT
-        Ug11MirrorBaseline mirrorsNow,
-        M2NxBridge.Ug11PatternBaseline patternsNow,
-        M2NxBridge.Ug11HoleBaseline holesNow,
-#endif
+        Ug11ParameterPreservationSnapshot presAfter,
         out string failure)
     {
         failure = null;
         if (afterTarget == null) { failure = "target missing after edit"; return false; }
-        if (Ug11P2ReadSupport.NearlyEqual(afterTarget.GeometryValue, plan.TargetBefore.GeometryValue) ||
+        if (ParameterValueMatches(afterTarget.GeometryValue, plan.TargetBefore.GeometryValue, plan.TargetBefore.UnitSymbol) ||
             String.Equals(M2Json.CanonicalText(plan.TargetBefore.GeometryReadback),
                 M2Json.CanonicalText(afterTarget.GeometryReadback), StringComparison.Ordinal))
         {
@@ -3445,7 +3697,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             return false;
         }
         if (!Ug11P2ReadSupport.NearlyEqual(afterTarget.ExpressionValue, plan.RequestedValue) ||
-            !Ug11P2ReadSupport.NearlyEqual(afterTarget.GeometryValue, plan.RequestedValue) ||
+            !ParameterValueMatches(afterTarget.GeometryValue, plan.RequestedValue, plan.TargetBefore.UnitSymbol) ||
             !String.Equals(afterTarget.UnitSymbol ?? "", plan.TargetBefore.UnitSymbol ?? "", StringComparison.Ordinal) ||
             !IsNumericRhsEqual(afterTarget.ExpressionRightHandSide, plan.RequestedValue))
         {
@@ -3483,100 +3735,143 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             failure = "structural feature history changed";
             return false;
         }
-        if (!BooleanDefinitionsEqualExcluding(plan.BooleanDefinitionsBefore,
-            Ug11BooleanSupport.CaptureTagIndependentBooleanDefinitions(part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN"),
-            plan.DownstreamFeatureIds))
+        if (plan.PreservationBefore != null && !plan.PreservationBefore.BooleanAuditSkipped)
         {
-            failure = "Boolean feature definitions changed";
-            return false;
+            if (presAfter == null || presAfter.BooleanAuditSkipped)
+            {
+                failure = "Boolean preservation audit capture failed after parameter edit";
+                return false;
+            }
+            if (!BooleanDefinitionsEqualExcluding(plan.PreservationBefore.BooleanDefinitions,
+                presAfter.BooleanDefinitions, plan.DownstreamFeatureIds))
+            {
+                failure = "Boolean feature definitions changed";
+                return false;
+            }
         }
         HashSet<string> directExclusions = plan.TargetBefore.IsSketchTarget ? null : plan.DirectlyDrivenFeatureIds;
-        Dictionary<string, object> chamfersAfter =
-            Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN");
-        string chamferFailure;
-        if (!Ug11ChamferSupport.PreExistingChamferDefinitionsPreservedForParameterEdit(
-            FilterDictionaryExcludingKeys(plan.ChamferDefinitionsBefore, directExclusions),
-            FilterDictionaryExcludingKeys(chamfersAfter, directExclusions),
-            plan.DownstreamFeatureIds, out chamferFailure))
+        if (plan.PreservationBefore != null && !plan.PreservationBefore.ChamferAuditSkipped)
         {
-            failure = chamferFailure;
-            return false;
+            if (presAfter == null || presAfter.ChamferAuditSkipped)
+            {
+                failure = "chamfer preservation audit capture failed after parameter edit";
+                return false;
+            }
+            string chamferFailure;
+            if (!Ug11ChamferSupport.PreExistingChamferDefinitionsPreservedForParameterEdit(
+                FilterDictionaryExcludingKeys(plan.PreservationBefore.ChamferDefinitions, directExclusions),
+                FilterDictionaryExcludingKeys(presAfter.ChamferDefinitions, directExclusions),
+                plan.DownstreamFeatureIds, out chamferFailure))
+            {
+                failure = chamferFailure;
+                return false;
+            }
         }
-        Dictionary<string, object> edgeBlendsAfter =
-            Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(part, null, "PARAMETER_ANALYSIS_STATE_UNKNOWN");
-        string edgeBlendFailure;
-        if (!Ug11EdgeBlendSupport.PreExistingEdgeBlendDefinitionsPreservedForParameterEdit(
-            FilterDictionaryExcludingKeys(plan.EdgeBlendDefinitionsBefore, directExclusions),
-            FilterDictionaryExcludingKeys(edgeBlendsAfter, directExclusions),
-            plan.DownstreamFeatureIds, out edgeBlendFailure))
+        if (plan.PreservationBefore != null && !plan.PreservationBefore.EdgeBlendAuditSkipped)
         {
-            failure = edgeBlendFailure;
-            return false;
+            if (presAfter == null || presAfter.EdgeBlendAuditSkipped)
+            {
+                failure = "edge blend preservation audit capture failed after parameter edit";
+                return false;
+            }
+            string edgeBlendFailure;
+            if (!Ug11EdgeBlendSupport.PreExistingEdgeBlendDefinitionsPreservedForParameterEdit(
+                FilterDictionaryExcludingKeys(plan.PreservationBefore.EdgeBlendDefinitions, directExclusions),
+                FilterDictionaryExcludingKeys(presAfter.EdgeBlendDefinitions, directExclusions),
+                plan.DownstreamFeatureIds, out edgeBlendFailure))
+            {
+                failure = edgeBlendFailure;
+                return false;
+            }
         }
 #if UG11_NATIVE_TRIAL || UG11_DIRECT
-        if (plan.MirrorsBefore == null || mirrorsNow == null ||
-            plan.MirrorsBefore.OutputBodyTags == null || mirrorsNow.OutputBodyTags == null ||
-            !plan.MirrorsBefore.OutputBodyTags.SetEquals(mirrorsNow.OutputBodyTags))
+        if (plan.PreservationBefore != null && !plan.PreservationBefore.MirrorAuditSkipped)
         {
-            failure = "mirror output body set changed during parameter edit";
-            return false;
+            if (presAfter == null || presAfter.MirrorAuditSkipped)
+            {
+                failure = "mirror preservation audit capture failed after parameter edit";
+                return false;
+            }
+            if (plan.PreservationBefore.Mirrors == null || presAfter.Mirrors == null ||
+                plan.PreservationBefore.Mirrors.OutputBodyTags == null || presAfter.Mirrors.OutputBodyTags == null ||
+                !plan.PreservationBefore.Mirrors.OutputBodyTags.SetEquals(presAfter.Mirrors.OutputBodyTags))
+            {
+                failure = "mirror output body set changed during parameter edit";
+                return false;
+            }
+            string mirrorFailure;
+            if (!M2NxBridge.Ug11FeatureMirrorSupport.PreExistingMirrorDefinitionsPreservedForParameterEdit(
+                FilterSortedExcludingKeys(plan.PreservationBefore.Mirrors.Definitions, directExclusions),
+                FilterSortedExcludingKeys(presAfter.Mirrors.Definitions, directExclusions),
+                plan.DownstreamFeatureIds, out mirrorFailure))
+            {
+                failure = mirrorFailure;
+                return false;
+            }
+            HashSet<string> bystanderMirrorTags = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string tag in plan.PreservationBefore.Mirrors.OutputBodyTags)
+            {
+                if (plan.DownstreamBodyTags == null || !plan.DownstreamBodyTags.Contains(tag))
+                    bystanderMirrorTags.Add(tag);
+            }
+            Dictionary<string, object> ignoredBystanderMirrorEv;
+            if (!Ug11BoxEdgeSupport.CompareSelectedMirrorPrints(
+                plan.PreservationBefore.Mirrors, presAfter.Mirrors, bystanderMirrorTags, out ignoredBystanderMirrorEv))
+            {
+                failure = "non-downstream mirror body changed during parameter edit";
+                return false;
+            }
         }
-        string mirrorFailure;
-        if (!M2NxBridge.Ug11FeatureMirrorSupport.PreExistingMirrorDefinitionsPreservedForParameterEdit(
-            FilterSortedExcludingKeys(plan.MirrorsBefore.Definitions, directExclusions),
-            FilterSortedExcludingKeys(mirrorsNow.Definitions, directExclusions),
-            plan.DownstreamFeatureIds, out mirrorFailure))
+        if (plan.PreservationBefore != null && !plan.PreservationBefore.PatternAuditSkipped)
         {
-            failure = mirrorFailure;
-            return false;
+            if (presAfter == null || presAfter.PatternAuditSkipped)
+            {
+                failure = "pattern preservation audit capture failed after parameter edit";
+                return false;
+            }
+            if (plan.PreservationBefore.Patterns == null || presAfter.Patterns == null ||
+                plan.PreservationBefore.Patterns.OutputBodyTags == null || presAfter.Patterns.OutputBodyTags == null ||
+                !plan.PreservationBefore.Patterns.OutputBodyTags.SetEquals(presAfter.Patterns.OutputBodyTags))
+            {
+                failure = "pattern output body set changed during parameter edit";
+                return false;
+            }
+            string patternFailure;
+            if (!M2NxBridge.Ug11FeaturePatternSupport.PreExistingPatternDefinitionsPreservedForParameterEdit(
+                FilterSortedExcludingKeys(plan.PreservationBefore.Patterns.Definitions, directExclusions),
+                FilterSortedExcludingKeys(presAfter.Patterns.Definitions, directExclusions),
+                plan.DownstreamFeatureIds, out patternFailure))
+            {
+                failure = patternFailure;
+                return false;
+            }
+            HashSet<string> bystanderPatternTags = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string tag in plan.PreservationBefore.Patterns.OutputBodyTags)
+            {
+                if (plan.DownstreamBodyTags == null || !plan.DownstreamBodyTags.Contains(tag))
+                    bystanderPatternTags.Add(tag);
+            }
+            Dictionary<string, object> ignoredBystanderPatternEv;
+            if (!M2NxBridge.Ug11FeaturePatternSupport.CompareSelectedPatternPrints(
+                plan.PreservationBefore.Patterns, presAfter.Patterns, bystanderPatternTags, out ignoredBystanderPatternEv))
+            {
+                failure = "non-downstream pattern body changed during parameter edit";
+                return false;
+            }
         }
-        HashSet<string> bystanderMirrorTags = new HashSet<string>(StringComparer.Ordinal);
-        foreach (string tag in plan.MirrorsBefore.OutputBodyTags)
+        if (plan.PreservationBefore != null && !plan.PreservationBefore.HoleAuditSkipped)
         {
-            if (plan.DownstreamBodyTags == null || !plan.DownstreamBodyTags.Contains(tag))
-                bystanderMirrorTags.Add(tag);
-        }
-        Dictionary<string, object> ignoredBystanderMirrorEv;
-        if (!Ug11BoxEdgeSupport.CompareSelectedMirrorPrints(
-            plan.MirrorsBefore, mirrorsNow, bystanderMirrorTags, out ignoredBystanderMirrorEv))
-        {
-            failure = "non-downstream mirror body changed during parameter edit";
-            return false;
-        }
-        if (plan.PatternsBefore == null || patternsNow == null ||
-            plan.PatternsBefore.OutputBodyTags == null || patternsNow.OutputBodyTags == null ||
-            !plan.PatternsBefore.OutputBodyTags.SetEquals(patternsNow.OutputBodyTags))
-        {
-            failure = "pattern output body set changed during parameter edit";
-            return false;
-        }
-        string patternFailure;
-        if (!M2NxBridge.Ug11FeaturePatternSupport.PreExistingPatternDefinitionsPreservedForParameterEdit(
-            FilterSortedExcludingKeys(plan.PatternsBefore.Definitions, directExclusions),
-            FilterSortedExcludingKeys(patternsNow.Definitions, directExclusions),
-            plan.DownstreamFeatureIds, out patternFailure))
-        {
-            failure = patternFailure;
-            return false;
-        }
-        HashSet<string> bystanderPatternTags = new HashSet<string>(StringComparer.Ordinal);
-        foreach (string tag in plan.PatternsBefore.OutputBodyTags)
-        {
-            if (plan.DownstreamBodyTags == null || !plan.DownstreamBodyTags.Contains(tag))
-                bystanderPatternTags.Add(tag);
-        }
-        Dictionary<string, object> ignoredBystanderPatternEv;
-        if (!M2NxBridge.Ug11FeaturePatternSupport.CompareSelectedPatternPrints(
-            plan.PatternsBefore, patternsNow, bystanderPatternTags, out ignoredBystanderPatternEv))
-        {
-            failure = "non-downstream pattern body changed during parameter edit";
-            return false;
-        }
-        string holeFailure;
-        if (!HoleBaselinesEqualExcluding(plan.HolesBefore, holesNow, plan.DownstreamFeatureIds, out holeFailure))
-        {
-            failure = "hole definition changed during parameter edit: " + holeFailure;
-            return false;
+            if (presAfter == null || presAfter.HoleAuditSkipped)
+            {
+                failure = "hole preservation audit capture failed after parameter edit";
+                return false;
+            }
+            string holeFailure;
+            if (!HoleBaselinesEqualExcluding(plan.PreservationBefore.Holes, presAfter.Holes, plan.DownstreamFeatureIds, out holeFailure))
+            {
+                failure = "hole definition changed during parameter edit: " + holeFailure;
+                return false;
+            }
         }
 #endif
         if (!ToleranceEqualObjects(plan.NonDownstreamDatumPlanesBefore,
@@ -4067,7 +4362,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         if (part.HasUserAttribute(V3CompositionArtifact, NXObject.AttributeType.String, 0))
         {
             snapshot.CompositionArtifact = part.GetStringUserAttribute(V3CompositionArtifact, 0);
-            CompositionReadTolerances(out snapshot.CompositionDistance, out snapshot.CompositionAngle);
+            CompositionReadTolerances(part, out snapshot.CompositionDistance, out snapshot.CompositionAngle);
             snapshot.CompositionFeatures = new SortedDictionary<string, string>(StringComparer.Ordinal);
             foreach (Feature feature in part.Features.GetFeatures())
             {
@@ -4593,9 +4888,10 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         bool groovesOk = true;
         bool sweepsOk = true;
 #endif
+        // Exclude ONLY support faces skipped before save so any support face that resolved cleanly
+        // pre-save and becomes unresolvable after reopen fails closed as MISMATCH.
         HashSet<string> excludedSupportFaceKeys = new HashSet<string>(StringComparer.Ordinal);
         if (before.SkippedSupportFaceKeys != null) excludedSupportFaceKeys.UnionWith(before.SkippedSupportFaceKeys);
-        if (after.SkippedSupportFaceKeys != null) excludedSupportFaceKeys.UnionWith(after.SkippedSupportFaceKeys);
         bool compositionOk = true;
 #if UG11_NATIVE_TRIAL || UG11_DIRECT
         compositionOk = before.CompositionArtifact == after.CompositionArtifact &&

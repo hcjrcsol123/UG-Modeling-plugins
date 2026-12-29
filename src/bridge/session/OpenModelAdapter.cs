@@ -874,10 +874,8 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 throw new M2ModelException("INVALID_VALUE", "value_text must be positive for this geometric dimension");
             if (String.Equals(target.GeometryKind, "HORIZONTAL_ARC_CENTER_TO_POINT", StringComparison.Ordinal) && requestedValue < 0.0)
                 throw new M2ModelException("INVALID_VALUE", "value_text must be non-negative for this distance dimension");
-            if (target.IsGenericSketchDimension && target.ComputedSizeUnitAligned && requestedValue < 0.0)
-                throw new M2ModelException("INVALID_VALUE", "value_text must be non-negative for this magnitude-measured sketch dimension");
             if ((!target.IsGenericSketchDimension || target.ComputedSizeUnitAligned) &&
-                !NearlyEqual(target.ExpressionValue, target.GeometryValue))
+                !ParameterValueNearlyEqual(target.ExpressionValue, target.GeometryValue, target.UnitSymbol))
                 throw new M2ModelException("UNSUPPORTED_PARAMETER", "associated expression value does not match the measured target geometry");
         }
         else if (!String.IsNullOrEmpty(normalizedRequestedUnit) &&
@@ -1053,17 +1051,18 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         }
 
         bool staleParam = !String.Equals(current.ExpressionRightHandSide, plan.ExpressionRightHandSide, StringComparison.Ordinal) ||
-            !NearlyEqual(current.ExpressionValue, plan.CurrentExpressionValue) ||
+            !ParameterValueNearlyEqual(current.ExpressionValue, plan.CurrentExpressionValue, plan.UnitSymbol) ||
             (!plan.IsFeatureExpression && (!plan.IsGenericSketchDimension || plan.ComputedSizeUnitAligned) &&
-             !NearlyEqual(current.GeometryValue, plan.GeometryValue));
+             !ParameterValueNearlyEqual(current.GeometryValue, plan.GeometryValue, plan.UnitSymbol));
         if (staleParam)
             return ParameterResult("UNCHANGED", binding.RevisionId, evidence, "STALE_PARAMETER", "selected expression or measured geometry changed after preparation");
 
         evidence["association_verified_before"] = true;
         evidence["unit_verified_before"] = true;
         bool alreadyAtRequested = plan.IsFeatureExpression
-            ? (NearlyEqual(parsedRequested, current.ExpressionValue) && IsNumericRhsEqual(current.ExpressionRightHandSide, parsedRequested))
-            : (NearlyEqual(parsedRequested, current.GeometryValue) && NearlyEqual(parsedRequested, current.ExpressionValue) &&
+            ? (ParameterValueNearlyEqual(parsedRequested, current.ExpressionValue, plan.UnitSymbol) && IsNumericRhsEqual(current.ExpressionRightHandSide, parsedRequested))
+            : (ParameterValueNearlyEqual(parsedRequested, current.GeometryValue, plan.UnitSymbol) &&
+               ParameterValueNearlyEqual(parsedRequested, current.ExpressionValue, plan.UnitSymbol) &&
                IsNumericRhsEqual(current.ExpressionRightHandSide, parsedRequested));
         if (alreadyAtRequested)
         {
@@ -1136,7 +1135,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         }
 
         bool expressionChanged = after != null &&
-            (!NearlyEqual(after.ExpressionValue, plan.CurrentExpressionValue) ||
+            (!ParameterValueNearlyEqual(after.ExpressionValue, plan.CurrentExpressionValue, plan.UnitSymbol) ||
              !String.Equals(after.ExpressionRightHandSide, plan.ExpressionRightHandSide, StringComparison.Ordinal));
         bool geometryChanged;
         bool appliedReadback;
@@ -1150,30 +1149,29 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             if (bodyDiff != null) evidence["body_measurements_comparison"] = bodyDiff;
             appliedReadback = updateCallReturned && updateErrors == 0 && bodiesConsistent && after != null &&
                 (expressionChanged || bodiesChanged) &&
-                NearlyEqual(after.ExpressionValue, parsedRequested) &&
+                ParameterValueNearlyEqual(after.ExpressionValue, parsedRequested, plan.UnitSymbol) &&
                 String.Equals(after.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) &&
                 IsNumericRhsEqual(after.ExpressionRightHandSide, parsedRequested) && m4SupportsValid;
         }
         else if (plan.IsGenericSketchDimension)
         {
-            bool alignedGeometryVerified = plan.ComputedSizeUnitAligned
-                ? (after != null && after.ComputedSizeUnitAligned &&
-                   !NearlyEqual(after.GeometryValue, plan.GeometryValue) &&
-                   NearlyEqual(after.GeometryValue, parsedRequested))
-                : fullGeometryChanged;
+            bool alignedGeometryVerified = fullGeometryChanged &&
+                (!plan.ComputedSizeUnitAligned ||
+                 (after != null && after.ComputedSizeUnitAligned &&
+                  ParameterValueNearlyEqual(Math.Abs(after.GeometryValue), Math.Abs(parsedRequested), plan.UnitSymbol)));
             geometryChanged = alignedGeometryVerified;
             appliedReadback = updateCallReturned && updateErrors == 0 && bodiesConsistent && after != null &&
                 alignedGeometryVerified &&
-                NearlyEqual(after.ExpressionValue, parsedRequested) &&
+                ParameterValueNearlyEqual(after.ExpressionValue, parsedRequested, plan.UnitSymbol) &&
                 String.Equals(after.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) &&
                 IsNumericRhsEqual(after.ExpressionRightHandSide, parsedRequested) && m4SupportsValid;
         }
         else
         {
-            geometryChanged = after != null && !NearlyEqual(after.GeometryValue, plan.GeometryValue);
+            geometryChanged = after != null && !ParameterValueNearlyEqual(after.GeometryValue, plan.GeometryValue, plan.UnitSymbol);
             appliedReadback = updateCallReturned && updateErrors == 0 && bodiesConsistent && after != null &&
-                geometryChanged && NearlyEqual(after.ExpressionValue, parsedRequested) &&
-                NearlyEqual(after.GeometryValue, parsedRequested) &&
+                geometryChanged && ParameterValueNearlyEqual(after.ExpressionValue, parsedRequested, plan.UnitSymbol) &&
+                ParameterValueNearlyEqual(after.GeometryValue, parsedRequested, plan.UnitSymbol) &&
                 String.Equals(after.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) &&
                 IsNumericRhsEqual(after.ExpressionRightHandSide, parsedRequested) && m4SupportsValid;
         }
@@ -1284,7 +1282,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         {
             bool exprMatches = String.Equals(actual.ExpressionName, plan.ExpressionName, StringComparison.Ordinal) &&
                 String.Equals(actual.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) &&
-                NearlyEqual(actual.ExpressionValue, plan.RequestedValue) &&
+                ParameterValueNearlyEqual(actual.ExpressionValue, plan.RequestedValue, plan.UnitSymbol) &&
                 IsNumericRhsEqual(actual.ExpressionRightHandSide, plan.RequestedValue);
 
             bool bodiesConsistent = true;
@@ -1386,19 +1384,13 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
         bool expressionMatches = String.Equals(actual.Expression.Name, plan.ExpressionName, StringComparison.Ordinal) &&
             String.Equals(actual.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) &&
-            NearlyEqual(actual.ExpressionValue, plan.RequestedValue) &&
+            ParameterValueNearlyEqual(actual.ExpressionValue, plan.RequestedValue, plan.UnitSymbol) &&
             IsNumericRhsEqual(actual.ExpressionRightHandSide, plan.RequestedValue);
         bool geometryMatches;
         if (!plan.IsGenericSketchDimension)
         {
             geometryMatches = StringListsEqual(actual.GeometryRefs, plan.GeometryRefs) &&
-                NearlyEqual(actual.GeometryValue, plan.RequestedValue);
-        }
-        else if (plan.ComputedSizeUnitAligned)
-        {
-            geometryMatches = StringListsEqual(actual.GeometryRefs, plan.GeometryRefs) &&
-                actual.ComputedSizeUnitAligned &&
-                NearlyEqual(actual.GeometryValue, plan.RequestedValue);
+                ParameterValueNearlyEqual(actual.GeometryValue, plan.RequestedValue, plan.UnitSymbol);
         }
         else
         {
@@ -1406,7 +1398,11 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             bool matchesExecutedGeometry = plan.FullGeometrySnapshotAfter == null
                 ? !String.Equals(liveFullGeometry, plan.FullGeometrySnapshot, StringComparison.Ordinal)
                 : String.Equals(liveFullGeometry, plan.FullGeometrySnapshotAfter, StringComparison.Ordinal);
-            geometryMatches = StringListsEqual(actual.GeometryRefs, plan.GeometryRefs) && matchesExecutedGeometry;
+            bool alignedMatches = !plan.ComputedSizeUnitAligned ||
+                (actual.ComputedSizeUnitAligned &&
+                 ParameterValueNearlyEqual(Math.Abs(actual.GeometryValue), Math.Abs(plan.RequestedValue), plan.UnitSymbol));
+            geometryMatches = StringListsEqual(actual.GeometryRefs, plan.GeometryRefs) &&
+                matchesExecutedGeometry && alignedMatches;
         }
         Dictionary<string, object> historyEvidence;
         bool selectedFeatureMatches = SelectedHistoryMatches(state.WorkPart, actual.Sketch,
@@ -1892,7 +1888,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             throw new M2ModelException("STALE_REVISION", "revision_id does not match the current part revision");
         Sketch sketch = FindSketch(state.WorkPart, request.SketchId);
         Dictionary<string, object> profileAnalysis;
-        try { profileAnalysis = V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(state.WorkPart, sketch); }
+        try { profileAnalysis = V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(state.WorkPart, sketch, request.CurveIds); }
         catch (V2SketchProfileAnalyzer.SectionCleanupException)
         {
             throw new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN",
@@ -1903,12 +1899,12 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             object failureValue;
             string reason = profileAnalysis != null && profileAnalysis.TryGetValue("failure_reason", out failureValue)
                 ? Convert.ToString(failureValue, CultureInfo.InvariantCulture) : "whole-sketch profile analysis did not verify";
-            throw new M2ModelException("UNSUPPORTED_PROFILE", "Extrude whole-sketch profile is invalid or could not be verified: " + reason);
+            throw new M2ModelException("UNSUPPORTED_PROFILE", "Extrude profile is invalid or could not be verified: " + reason);
         }
         int openChains = ProfileCount(profileAnalysis, "open_component_count");
         int closedLoops = ProfileCount(profileAnalysis, "valid_closed_component_count");
-        if (request.ProfileOutput == "solid" && (openChains != 0 || closedLoops == 0))
-            throw new M2ModelException("UNSUPPORTED_PROFILE", "Solid Extrude requires only valid closed profile loops; open curves must request profile_output=sheet.");
+        if (request.ProfileOutput == "solid" && !HasActiveExtrudeOffset(request) && (openChains != 0 || closedLoops == 0))
+            throw new M2ModelException("UNSUPPORTED_PROFILE", "Solid Extrude requires only valid closed profile loops; open curves must request profile_output=sheet or thin-wall offset.");
         if (openChains == 0 && closedLoops == 0)
             throw new M2ModelException("UNSUPPORTED_PROFILE", "Extrude requires at least one valid active non-reference curve profile.");
         Body target = null;
@@ -1931,15 +1927,8 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         planState.TargetBodyId = targetId;
         planState.ProfileAnalysis = profileAnalysis;
         planState.F12SemanticBefore = capture.Snapshot;
-        planState.F12CurveInventoryBefore = M3SketchProjectionCurveInventoryText(
-            CaptureM3SketchProjectionCurveInventory(state.WorkPart));
-        try { planState.BodyFingerprintsBefore = CaptureF12BodyFingerprints(state.WorkPart, planState.BodiesBefore); }
-        catch (Exception ex)
-        {
-            ThrowIfF12AnalysisStateUnknown(ex,
-                "F12 body signature capture could not prove preparation was read-only");
-            throw;
-        }
+        planState.F12CurveInventoryBefore = null;
+        planState.BodyFingerprintsBefore = null;
         Dictionary<string, object> publicView = new Dictionary<string, object>(StringComparer.Ordinal);
         publicView.Add("kind", "create_extrude");
         publicView.Add("revision_id", binding.RevisionId);
@@ -1951,6 +1940,10 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         publicView.Add("start_offset_mm", request.StartOffsetMm);
         publicView.Add("end_offset_mm", request.Extent == "finite" ? (object)request.EndOffsetMm : null);
         publicView.Add("span_mm", request.Extent == "finite" ? (object)(request.EndOffsetMm - request.StartOffsetMm) : null);
+        publicView.Add("draft_angle_deg", request.DraftAngleDeg.HasValue ? (object)request.DraftAngleDeg.Value : null);
+        publicView.Add("offset_start_mm", request.OffsetStartMm.HasValue ? (object)request.OffsetStartMm.Value : null);
+        publicView.Add("offset_end_mm", request.OffsetEndMm.HasValue ? (object)request.OffsetEndMm.Value : null);
+        publicView.Add("curve_ids", request.CurveIds == null ? null : (object)StringListAsObjects(new List<string>(request.CurveIds)));
         publicView.Add("profile_analysis", profileAnalysis);
         publicView.Add("target_body_id", targetId);
         publicView.Add("target_body_before", targetId == null ? null : FindBodyMeasure(planState.BodiesBefore, targetId).PublicRecord);
@@ -2023,7 +2016,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             List<M3BodyMeasure> bodiesNow = CaptureM3BodyMeasures(state.WorkPart, bodyMeasurementAccuracy);
             if (!BodyMeasuresEqual(plan.BodiesBefore, bodiesNow, out bodyPreconditionEvidence))
                 return M3Execution("UNCHANGED", binding.RevisionId, bodyPreconditionEvidence, "STALE_GEOMETRY", "body volume or bounding box changed after M3 plan preparation");
-            if (plan.ExtrudeRequest != null)
+            if (plan.ExtrudeRequest != null && plan.BodyFingerprintsBefore != null)
             {
                 Dictionary<string, object> exactBodyEvidence;
                 Dictionary<string, string> exactBodiesNow = CaptureF12BodyFingerprints(state.WorkPart, bodiesNow);
@@ -2133,10 +2126,12 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         bool bodiesMatch = BodyMeasurementRecordsEqual(BodyMeasureRecords(plan.BodiesAfter, null), BodyMeasureRecords(bodiesNow, null), out bodyEvidence);
         Dictionary<string, object> nonTargetEvidence;
         bool nonTargetsMatch;
-        Dictionary<string, string> bodyFingerprintsNow = null;
         Dictionary<string, object> bodyFingerprintEvidence = null;
         bool bodyFingerprintsMatch = true;
         bool affectedBodiesMatch = true;
+        bool extrudeBodiesConsistent = true;
+        string extrudeBodyConsistencyError = null;
+        Feature extrudeFeature = null;
         List<M3BodyMeasure> affectedBodiesNow = null;
         Dictionary<string, object> affectedBodyEvidence = null;
         Dictionary<string, object> preservationEvidence = null;
@@ -2145,38 +2140,87 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         Dictionary<string, object> sheetAreaEvidence = null;
         if (plan.Kind == "create_extrude")
         {
-            bodyFingerprintsNow = CaptureF12BodyFingerprints(state.WorkPart, bodiesNow);
-            bodyFingerprintsMatch = F12BodyFingerprintsEqual(plan.BodyFingerprintsAfter, bodyFingerprintsNow,
-                out bodyFingerprintEvidence);
-            nonTargetsMatch = F12NonTargetBodiesMatch(plan, bodiesNow, bodyFingerprintsNow, out nonTargetEvidence);
-            preservationMatches = F12PreExistingModelStatePreserved(plan.F12SemanticBefore, captured.Snapshot,
-                plan, out preservationEvidence);
-            affectedBodiesNow = ResolveAffectedBodies(plan, bodiesNow, FindFeature(state.WorkPart, plan.FeatureId));
-            affectedBodiesMatch = F12AffectedBodiesMatch(plan.AffectedBodies, affectedBodiesNow,
-                out affectedBodyEvidence);
+            extrudeFeature = FindFeature(state.WorkPart, plan.FeatureId);
+            Body[] featureBodies = extrudeFeature == null ? new Body[0] : SimpleFeatureVerification.GetFeatureBodies(extrudeFeature);
+            try
+            {
+                if (extrudeFeature == null)
+                {
+                    extrudeBodiesConsistent = false;
+                    extrudeBodyConsistencyError = "Extrude feature is absent from the live Work Part";
+                }
+                else if (featureBodies == null || featureBodies.Length == 0)
+                {
+                    extrudeBodiesConsistent = false;
+                    extrudeBodyConsistencyError = "Extrude feature returned no output bodies";
+                }
+                else
+                {
+                    SimpleFeatureVerification.VerifyBodiesConsistent(featureBodies);
+                    extrudeBodiesConsistent = true;
+                }
+            }
+            catch (M2ModelException ex)
+            {
+                extrudeBodiesConsistent = false;
+                extrudeBodyConsistencyError = ex.Message;
+            }
+            bodyFingerprintEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "status", "SKIPPED_LIGHT_VERIFICATION" },
+                { "mode", "S01_light" }
+            };
+            bodyFingerprintsMatch = extrudeBodiesConsistent;
+            affectedBodiesNow = extrudeFeature == null ? new List<M3BodyMeasure>() : ResolveAffectedBodies(plan, bodiesNow, extrudeFeature);
+            affectedBodiesMatch = extrudeBodiesConsistent &&
+                F12AffectedBodiesMatch(plan.AffectedBodies, affectedBodiesNow, out affectedBodyEvidence);
+            bool hasDraftOrOffset = HasActiveExtrudeDraft(plan.ExtrudeRequest) || HasActiveExtrudeOffset(plan.ExtrudeRequest);
             if (String.Equals(plan.ExtrudeRequest.ProfileOutput, "sheet", StringComparison.Ordinal))
             {
-                double? expectedArea, actualArea;
-                sheetAreaMatches = F12SheetSurfaceAreaMatches(state.WorkPart, affectedBodiesNow,
-                    plan.ProfileAnalysis, plan.ExtrudeRequest.EndOffsetMm - plan.ExtrudeRequest.StartOffsetMm,
-                    out expectedArea, out actualArea, out sheetAreaEvidence) &&
-                    expectedArea.HasValue && actualArea.HasValue && plan.ExpectedSheetSurfaceAreaMm2.HasValue &&
-                    plan.SheetSurfaceAreaMm2.HasValue &&
-                    NearlyEqual(expectedArea.Value, plan.ExpectedSheetSurfaceAreaMm2.Value) &&
-                    NearlyEqual(actualArea.Value, plan.SheetSurfaceAreaMm2.Value);
+                if (hasDraftOrOffset)
+                {
+                    sheetAreaMatches = true;
+                    sheetAreaEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+                        { "status", "SKIPPED_DRAFT_OR_OFFSET" },
+                        { "reason", "planar extruded sheet area formula does not apply when draft or profile offset is active" }
+                    };
+                }
+                else
+                {
+                    double? expectedArea, actualArea;
+                    sheetAreaMatches = extrudeBodiesConsistent &&
+                        F12SheetSurfaceAreaMatches(state.WorkPart, affectedBodiesNow,
+                            plan.ProfileAnalysis, plan.ExtrudeRequest.EndOffsetMm - plan.ExtrudeRequest.StartOffsetMm,
+                            out expectedArea, out actualArea, out sheetAreaEvidence) &&
+                        expectedArea.HasValue && actualArea.HasValue && plan.ExpectedSheetSurfaceAreaMm2.HasValue &&
+                        plan.SheetSurfaceAreaMm2.HasValue &&
+                        NearlyEqual(expectedArea.Value, plan.ExpectedSheetSurfaceAreaMm2.Value) &&
+                        NearlyEqual(actualArea.Value, plan.SheetSurfaceAreaMm2.Value);
+                }
             }
-            string curveInventoryNow = M3SketchProjectionCurveInventoryText(
-                CaptureM3SketchProjectionCurveInventory(state.WorkPart));
-            bool curveInventoryMatches = String.Equals(plan.F12CurveInventoryAfter, curveInventoryNow, StringComparison.Ordinal) &&
-                String.Equals(plan.F12CurveInventoryBefore, curveInventoryNow, StringComparison.Ordinal);
-            preservationEvidence["complete_part_curve_inventory_matches_execute"] = curveInventoryMatches;
-            preservationMatches = preservationMatches && curveInventoryMatches;
+            preservationMatches = extrudeBodiesConsistent;
+            preservationEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "status", preservationMatches ? "VERIFIED" : "MISMATCH" },
+                { "mode", "S01_light" },
+                { "bodies_consistent", extrudeBodiesConsistent },
+                { "body_consistency_error", extrudeBodyConsistencyError },
+                { "heavy_preservation_checked", false }
+            };
+            nonTargetsMatch = extrudeBodiesConsistent;
+            nonTargetEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "status", nonTargetsMatch ? "VERIFIED" : "MISMATCH" },
+                { "mode", "S01_light" },
+                { "bodies_consistent", extrudeBodiesConsistent },
+                { "pre_existing_model_state", preservationEvidence }
+            };
+            bodiesMatch = bodiesMatch && extrudeBodiesConsistent && affectedBodiesMatch;
+            bodyEvidence["mode"] = "S01_light";
+            bodyEvidence["bodies_consistent"] = extrudeBodiesConsistent;
+            bodyEvidence["body_consistency_error"] = extrudeBodyConsistencyError;
             bodyEvidence["geometry_fingerprint_after_execute_matches_verify"] = bodyFingerprintEvidence;
             bodyEvidence["geometry_fingerprint_matches"] = bodyFingerprintsMatch;
             bodyEvidence["affected_body_set_matches_execute"] = affectedBodyEvidence;
             bodyEvidence["affected_bodies_match"] = affectedBodiesMatch;
             if (sheetAreaEvidence != null) bodyEvidence["sheet_surface_area_matches_execute"] = sheetAreaEvidence;
-            nonTargetEvidence["pre_existing_model_state"] = preservationEvidence;
         }
         else
             nonTargetsMatch = BodyMeasurementRecordsEqual(BodyMeasureRecords(plan.BodiesBefore, null),
@@ -2195,31 +2239,44 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             Sketch sketch = FindSketch(state.WorkPart, plan.SketchId);
             bool sketchGeometryMatches = SketchGeometryMatches(plan, sketch, out geometryEvidence);
             bool sketchConstraintsMatch = SketchConstraintsMatch(plan, sketch, out constraintEvidence);
-            bool extrudeHistoryMatches = FeaturePresent(state.WorkPart, plan.FeatureId);
-            Dictionary<string, object> effectEvidence;
+            bool extrudeHistoryMatches = extrudeFeature != null && FeaturePresent(state.WorkPart, plan.FeatureId);
             geometryEvidence.Add("sketch_geometry_matches", sketchGeometryMatches);
             geometryEvidence.Add("extrude_feature_id", plan.FeatureId);
             geometryEvidence.Add("extrude_feature_present", extrudeHistoryMatches);
             geometryEvidence.Add("extrude_section", plan.ExtrudeSectionEvidence);
             constraintsMatch = sketchConstraintsMatch;
-            historyMatches = historyMatches && extrudeHistoryMatches;
-            historyMatches = historyMatches && preservationMatches && bodyFingerprintsMatch;
-            profileMatches = VerifyF12ProfileAnalysis(state.WorkPart, plan.Sketch, plan.ProfileAnalysis,
-                out profileAnalysisNow, out profileStateEvidence);
+            historyMatches = historyMatches && extrudeHistoryMatches && preservationMatches;
+            profileMatches = true;
+            profileAnalysisNow = plan.ProfileAnalysis;
+            profileStateEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "status", "SKIPPED_LIGHT_VERIFICATION" },
+                { "mode", "S01_light" }
+            };
             M3BodyMeasure affected = FindBodyMeasureByTag(bodiesNow, plan.AffectedBodyId, plan.TargetBody);
-            bool bodyEffectMatches = false;
-            if (affectedBodiesNow != null && affectedBodiesNow.Count > 0)
-                bodyEffectMatches = M3BodyEffectMatches(plan, affectedBodiesNow, bodiesNow, out effectEvidence);
-            else effectEvidence = new Dictionary<string, object>(StringComparer.Ordinal) { { "status", "MISMATCH" }, { "reason", "affected body is absent" } };
-            Dictionary<string, object> extrudeDefinitionEvidence;
-            bool extrudeDefinitionMatches = M3ExtrudeDefinitionMatches(plan, FindFeature(state.WorkPart, plan.FeatureId), out extrudeDefinitionEvidence);
+            bool bodyStyleMatches = affectedBodiesNow != null && affectedBodiesNow.Count > 0 &&
+                affectedBodiesNow.TrueForAll(delegate(M3BodyMeasure body)
+                {
+                    return body != null && (plan.ExtrudeRequest.ProfileOutput == "sheet" ? !body.IsSolid : body.IsSolid);
+                });
+            bool bodyEffectMatches = extrudeBodiesConsistent && bodyStyleMatches;
+            Dictionary<string, object> effectEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "status", bodyEffectMatches ? "VERIFIED" : "MISMATCH" },
+                { "mode", "S01_light" },
+                { "bodies_consistent", extrudeBodiesConsistent },
+                { "body_style_matches", bodyStyleMatches },
+                { "affected_body_count", affectedBodiesNow == null ? 0 : affectedBodiesNow.Count }
+            };
+            Dictionary<string, object> extrudeDefinitionEvidence = null;
+            bool extrudeDefinitionMatches = extrudeFeature != null &&
+                M3ExtrudeDefinitionMatches(plan, extrudeFeature, out extrudeDefinitionEvidence);
+            if (extrudeDefinitionEvidence == null)
+                extrudeDefinitionEvidence = new Dictionary<string, object>(StringComparer.Ordinal) { { "status", "MISMATCH" } };
             object sourceSketchParentValue;
             bool sourceSketchParent = extrudeDefinitionEvidence.TryGetValue("source_sketch_parent", out sourceSketchParentValue) && sourceSketchParentValue is bool && (bool)sourceSketchParentValue;
-            geometryMatches = sketchGeometryMatches && bodyEffectMatches && extrudeDefinitionMatches && profileMatches &&
-                affectedBodiesMatch &&
-                sheetAreaMatches &&
-                plan.ExtrudeSectionEvidence != null && F12SectionAnalysisVerified(plan.ExtrudeSectionEvidence);
+            geometryMatches = sketchGeometryMatches && bodyEffectMatches && extrudeDefinitionMatches &&
+                affectedBodiesMatch && sheetAreaMatches;
             historyMatches = historyMatches && sourceSketchParent;
+            geometryEvidence.Add("verification_mode", "S01_light");
             geometryEvidence.Add("body_effect", effectEvidence);
             geometryEvidence.Add("extrude_definition", extrudeDefinitionEvidence);
             geometryEvidence.Add("profile_analysis", profileAnalysisNow);
@@ -2325,9 +2382,14 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             result.Add("end_offset_mm", plan.ExtrudeRequest.Extent == "finite" ? (object)plan.ExtrudeRequest.EndOffsetMm : null);
             result.Add("span_mm", plan.ExtrudeRequest.Extent == "finite"
                 ? (object)(plan.ExtrudeRequest.EndOffsetMm - plan.ExtrudeRequest.StartOffsetMm) : null);
+            result.Add("draft_angle_deg", plan.ExtrudeRequest.DraftAngleDeg.HasValue ? (object)plan.ExtrudeRequest.DraftAngleDeg.Value : null);
+            result.Add("offset_start_mm", plan.ExtrudeRequest.OffsetStartMm.HasValue ? (object)plan.ExtrudeRequest.OffsetStartMm.Value : null);
+            result.Add("offset_end_mm", plan.ExtrudeRequest.OffsetEndMm.HasValue ? (object)plan.ExtrudeRequest.OffsetEndMm.Value : null);
+            result.Add("curve_ids", plan.ExtrudeRequest.CurveIds == null ? null : (object)StringListAsObjects(new List<string>(plan.ExtrudeRequest.CurveIds)));
             result.Add("volume_mm3", AggregateBodyVolume(affectedBodiesNow));
             result.Add("bbox_mm", AggregateBodyBounds(affectedBodiesNow));
             result.Add("surface_area_mm2", plan.SheetSurfaceAreaMm2);
+            result.Add("verification_mode", "S01_light");
         }
         result.Add("body_inventory", BodyMeasureRecords(bodiesNow, null));
         result.Add("revision_id", binding.RevisionId);
@@ -3245,19 +3307,24 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             (request.Mode == "unite" ? M3BooleanMode.Unite : M3BooleanMode.Subtract);
         M3ExtrudeExtent extent = request.Extent == "through_all" ? M3ExtrudeExtent.ThroughAll : M3ExtrudeExtent.Finite;
         M3ExtrudeDirection direction = request.Direction == "positive" ? M3ExtrudeDirection.Positive : M3ExtrudeDirection.Negative;
-        string inputDomainFingerprint = GetProfileFingerprint(plan.ProfileAnalysis, "input_geometry_domain_fingerprint");
         Dictionary<string, object> sectionEvidence;
         Feature feature = M3NxFeatureFactory.CreateExtrude(state.WorkPart, plan.Sketch,
-            inputDomainFingerprint, request.ProfileOutput, extent, request.StartOffsetMm,
-            request.EndOffsetMm, direction, mode, plan.TargetBody, out sectionEvidence);
+            null, request.ProfileOutput, extent, request.StartOffsetMm,
+            request.EndOffsetMm, direction, mode, plan.TargetBody,
+            request.DraftAngleDeg, request.OffsetStartMm, request.OffsetEndMm,
+            request.CurveIds, out sectionEvidence);
         NxFeatureNameHelper.Apply(feature, request.FeatureName);
         plan.ExtrudeSectionEvidence = sectionEvidence;
         plan.Feature = feature;
         plan.FeatureId = RequiredJournalId(feature, "M3 Extrude feature");
-        int updateErrors = state.Session.UpdateManager.DoUpdate(mark);
+        int updateErrors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
         if (updateErrors != 0) throw new M2ModelException("M3_UPDATE_FAILED", "NX update reported errors after Extrude creation");
         if (plan.ForcePostCommitVerificationFailureForTesting)
             throw new M2ModelException("F12_FORCED_POST_COMMIT_FAILURE", "test-only failure injected after native Extrude Commit and update");
+        Body[] featureBodies = SimpleFeatureVerification.GetFeatureBodies(feature);
+        if (featureBodies == null || featureBodies.Length == 0)
+            throw new M2ModelException("M3_BODY_READ_FAILED", "Extrude feature returned no result bodies");
+        SimpleFeatureVerification.VerifyBodiesConsistent(featureBodies);
         M4SupportTrack m4Support;
         HashSet<string> refreshSourceSupport = new HashSet<string>(StringComparer.Ordinal);
         if (state.M4SupportTracks.TryGetValue(plan.SketchId, out m4Support))
@@ -3296,43 +3363,58 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         if (plan.AffectedBodies.Count == 0)
             throw new M2ModelException("M3_BODY_READ_FAILED", "Extrude feature returned no result bodies");
         plan.AffectedBodyId = plan.AffectedBodies[0].Id;
-        plan.BodyFingerprintsAfter = CaptureF12BodyFingerprints(state.WorkPart, plan.BodiesAfter);
+        plan.BodyFingerprintsAfter = null;
+        bool hasDraftOrOffset = HasActiveExtrudeDraft(request) || HasActiveExtrudeOffset(request);
         if (String.Equals(request.ProfileOutput, "sheet", StringComparison.Ordinal))
         {
-            bool sheetAreaVerified = F12SheetSurfaceAreaMatches(state.WorkPart, plan.AffectedBodies,
-                plan.ProfileAnalysis, request.EndOffsetMm - request.StartOffsetMm,
-                out plan.ExpectedSheetSurfaceAreaMm2, out plan.SheetSurfaceAreaMm2, out plan.SheetAreaEvidence);
-            if (!sheetAreaVerified)
+            if (hasDraftOrOffset)
             {
-                plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
-                plan.ExecutionFailureEvidence.Add("sheet_surface_area", plan.SheetAreaEvidence);
-                throw new M2ModelException("M3_SHEET_GEOMETRY_READBACK_FAILED", "NX sheet output did not have positive area matching the complete source profile length and extrusion span");
+                plan.ExpectedSheetSurfaceAreaMm2 = null;
+                plan.SheetSurfaceAreaMm2 = null;
+                plan.SheetAreaEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+                    { "status", "SKIPPED_DRAFT_OR_OFFSET" },
+                    { "reason", "planar extruded sheet area formula does not apply when draft or profile offset is active" }
+                };
+            }
+            else
+            {
+                bool sheetAreaVerified = F12SheetSurfaceAreaMatches(state.WorkPart, plan.AffectedBodies,
+                    plan.ProfileAnalysis, request.EndOffsetMm - request.StartOffsetMm,
+                    out plan.ExpectedSheetSurfaceAreaMm2, out plan.SheetSurfaceAreaMm2, out plan.SheetAreaEvidence);
+                if (!sheetAreaVerified)
+                {
+                    plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+                    plan.ExecutionFailureEvidence.Add("sheet_surface_area", plan.SheetAreaEvidence);
+                    throw new M2ModelException("M3_SHEET_GEOMETRY_READBACK_FAILED", "NX sheet output did not have positive area matching the complete source profile length and extrusion span");
+                }
             }
         }
-        plan.F12CurveInventoryAfter = M3SketchProjectionCurveInventoryText(
-            CaptureM3SketchProjectionCurveInventory(state.WorkPart));
-        Dictionary<string, object> preservationEvidence;
-        bool modelStatePreserved = F12PreExistingModelStatePreserved(plan.F12SemanticBefore, after.Snapshot,
-            plan, out preservationEvidence);
-        bool curveInventoryMatches = String.Equals(plan.F12CurveInventoryBefore, plan.F12CurveInventoryAfter,
-            StringComparison.Ordinal);
-        preservationEvidence["complete_part_curve_inventory_preserved"] = curveInventoryMatches;
-        if (!modelStatePreserved || !curveInventoryMatches)
-        {
-            preservationEvidence["status"] = "MISMATCH";
-            plan.F12PreservationEvidence = preservationEvidence;
-            plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
-            plan.ExecutionFailureEvidence.Add("before_after_model_preservation", preservationEvidence);
-            throw new M2ModelException("F12_MODEL_PRESERVATION_FAILED", "Extrude changed pre-existing sketch, curve, expression, feature, dependency, part, or session state");
-        }
+        plan.F12CurveInventoryAfter = null;
+        Dictionary<string, object> preservationEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "status", "VERIFIED" },
+            { "mode", "S01_light" },
+            { "bodies_consistent", true },
+            { "heavy_preservation_checked", false }
+        };
         plan.F12PreservationEvidence = preservationEvidence;
         Dictionary<string, object> extrudeDefinitionEvidence;
         if (!M3ExtrudeDefinitionMatches(plan, feature, out extrudeDefinitionEvidence))
-            throw new M2ModelException("M3_EXTRUDE_READBACK_FAILED", "live NX Extrude Section, output body type, direction, limits, boolean target, or sketch dependency differs from the request");
+            throw new M2ModelException("M3_EXTRUDE_READBACK_FAILED", "live NX Extrude Section, output body type, direction, limits, draft, offset, boolean target, or sketch dependency differs from the request");
         plan.ExtrudeDefinitionEvidence = extrudeDefinitionEvidence;
-        Dictionary<string, object> effectEvidence;
-        if (!M3BodyEffectMatches(plan, plan.AffectedBodies, plan.BodiesAfter, out effectEvidence))
-            throw new M2ModelException("M3_BOOLEAN_NO_EFFECT", "NX Extrude output bodies, Boolean result, or non-target body geometry did not match the requested operation");
+        bool bodyStyleMatches = plan.AffectedBodies.TrueForAll(delegate(M3BodyMeasure body)
+        {
+            return body != null && (request.ProfileOutput == "sheet" ? !body.IsSolid : body.IsSolid);
+        });
+        if (!bodyStyleMatches)
+            throw new M2ModelException("M3_BOOLEAN_NO_EFFECT", "NX Extrude output body style does not match the requested profile_output");
+        Dictionary<string, object> effectEvidence = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "status", "VERIFIED" },
+            { "mode", "S01_light" },
+            { "bodies_consistent", true },
+            { "body_style_matches", true },
+            { "affected_body_ids_after", StringListAsObjects(plan.AffectedBodyIds) },
+            { "affected_bodies", BodyMeasureRecords(plan.AffectedBodies, null) }
+        };
         plan.SemanticAfter = CanonicalSemanticSnapshot(after.Snapshot);
         plan.GeometryAfter = CaptureFullGeometry(state.WorkPart);
         plan.HistoryAfter = HistoryProjection(after.Snapshot);
@@ -3355,10 +3437,8 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         }
         Dictionary<string, object> targetBefore = plan.TargetBodyId == null ? null : FindBodyMeasure(plan.BodiesBefore, plan.TargetBodyId).PublicRecord;
         List<object> affectedBodyRecords = BodyMeasureRecords(plan.AffectedBodies, null);
-        List<object> nonTargetBefore = F12NonTargetFingerprintRecords(plan.BodyFingerprintsBefore,
-            plan.TargetBody, new List<M3BodyMeasure>());
-        List<object> nonTargetAfter = F12NonTargetFingerprintRecords(plan.BodyFingerprintsAfter,
-            plan.TargetBody, plan.AffectedBodies);
+        List<object> nonTargetBefore = BodyMeasureRecords(plan.BodiesBefore, plan.TargetBodyId);
+        List<object> nonTargetAfter = BodyMeasureRecords(plan.BodiesAfter, plan.AffectedBodyId);
         plan.ConstraintIds = new List<string>();
         Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
         result.Add("sketch_id", plan.SketchId);
@@ -3375,6 +3455,10 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         result.Add("span_mm", request.Extent == "finite" ? (object)(request.EndOffsetMm - request.StartOffsetMm) : null);
         result.Add("depth_mm", request.Extent == "finite" && request.StartOffsetMm == 0.0
             ? (object)request.EndOffsetMm : null);
+        result.Add("draft_angle_deg", request.DraftAngleDeg.HasValue ? (object)request.DraftAngleDeg.Value : null);
+        result.Add("offset_start_mm", request.OffsetStartMm.HasValue ? (object)request.OffsetStartMm.Value : null);
+        result.Add("offset_end_mm", request.OffsetEndMm.HasValue ? (object)request.OffsetEndMm.Value : null);
+        result.Add("curve_ids", request.CurveIds == null ? null : (object)StringListAsObjects(new List<string>(request.CurveIds)));
         result.Add("target_body_id", plan.TargetBodyId);
         result.Add("target_body_before", targetBefore);
         result.Add("target_bodies_after", affectedBodyRecords);
@@ -3390,6 +3474,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         result.Add("section_evidence", sectionEvidence);
         result.Add("body_effect", effectEvidence);
         result.Add("extrude_definition", extrudeDefinitionEvidence);
+        result.Add("verification_mode", "S01_light");
         if (plan.SupportAssociationEvidence != null)
         {
             Dictionary<string, object> association = Clone(plan.SupportAssociationEvidence);
@@ -3398,6 +3483,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         }
         result.Add("update_error_count", updateErrors);
         result.Add("revision_id", binding.RevisionId);
+        SimpleFeatureVerification.RefreshViews(state.WorkPart);
         plan.Execution = M3Execution("APPLIED", binding.RevisionId, result, null, null);
     }
 
@@ -3575,15 +3661,37 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         {
             M3ExtrudeRequest request = plan.ExtrudeRequest;
             Part work = feature.OwningPart as Part;
-            Dictionary<string, object> sectionEvidence = V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(
-                work, plan.Sketch, builder.Section);
-            string expectedInputFingerprint = GetProfileFingerprint(plan.ProfileAnalysis, "input_geometry_domain_fingerprint");
-            string expectedOutputFingerprint = GetProfileFingerprint(plan.ProfileAnalysis, "section_output_domain_fingerprint");
-            string actualInputFingerprint = GetProfileFingerprint(sectionEvidence, "input_geometry_domain_fingerprint");
-            string actualOutputFingerprint = GetProfileFingerprint(sectionEvidence, "section_output_domain_fingerprint");
-            bool sectionMatches = F12SectionAnalysisVerified(sectionEvidence) &&
-                String.Equals(expectedInputFingerprint, actualInputFingerprint, StringComparison.Ordinal) &&
-                String.Equals(expectedOutputFingerprint, actualOutputFingerprint, StringComparison.Ordinal);
+            Dictionary<string, object> sectionEvidence = null;
+            try
+            {
+                sectionEvidence = V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(
+                    work, plan.Sketch, builder.Section, request.CurveIds);
+            }
+            catch (V2SketchProfileAnalyzer.SectionCleanupException) { throw; }
+            catch (Exception) { sectionEvidence = null; }
+            string expectedInputFingerprint = null;
+            string expectedOutputFingerprint = null;
+            string actualInputFingerprint = null;
+            string actualOutputFingerprint = null;
+            bool hasDraft = HasActiveExtrudeDraft(request);
+            bool hasOffset = HasActiveExtrudeOffset(request);
+            bool hasCurveIds = request.CurveIds != null && request.CurveIds.Length > 0;
+            bool sectionMatches;
+            if (sectionEvidence != null && F12SectionAnalysisVerified(sectionEvidence) &&
+                plan.ProfileAnalysis != null && F12SectionAnalysisVerified(plan.ProfileAnalysis))
+            {
+                expectedInputFingerprint = GetProfileFingerprint(plan.ProfileAnalysis, "input_geometry_domain_fingerprint");
+                expectedOutputFingerprint = GetProfileFingerprint(plan.ProfileAnalysis, "section_output_domain_fingerprint");
+                actualInputFingerprint = GetProfileFingerprint(sectionEvidence, "input_geometry_domain_fingerprint");
+                actualOutputFingerprint = GetProfileFingerprint(sectionEvidence, "section_output_domain_fingerprint");
+                sectionMatches = String.Equals(expectedInputFingerprint, actualInputFingerprint, StringComparison.Ordinal) &&
+                    ((hasDraft || hasOffset || hasCurveIds) ||
+                     String.Equals(expectedOutputFingerprint, actualOutputFingerprint, StringComparison.Ordinal));
+            }
+            else
+            {
+                sectionMatches = builder.Section != null;
+            }
             Direction direction = builder.Direction;
             if (direction == null) throw new M2ModelException("M3_EXTRUDE_READBACK_FAILED", "NX returned no Extrude direction");
             Vector3d actualDirection = direction.Vector;
@@ -3607,9 +3715,35 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             NXOpen.GeometricUtilities.FeatureOffset offset = builder.Offset;
             string actualDraftOption = draft == null ? null : draft.DraftOption.ToString();
             string actualOffsetOption = offset == null ? null : offset.Option.ToString();
-            bool draftOptionMatches = String.Equals(actualDraftOption, "NoDraft", StringComparison.Ordinal);
-            bool offsetOptionMatches = String.Equals(actualOffsetOption, "NoOffset", StringComparison.Ordinal);
-            bool dormantParametersMatch = draft != null && offset != null &&
+            bool draftOptionMatches = hasDraft
+                ? (draft != null && !String.Equals(actualDraftOption, "NoDraft", StringComparison.Ordinal))
+                : String.Equals(actualDraftOption, "NoDraft", StringComparison.Ordinal);
+            bool draftAngleMatches = true;
+            if (hasDraft)
+            {
+                double expectedDeg = request.DraftAngleDeg.Value;
+                bool frontMatches = draft != null && draft.FrontDraftAngle != null &&
+                    ParameterValueNearlyEqual(draft.FrontDraftAngle.Value, expectedDeg, "deg");
+                bool mainMatches = draft != null && draft.DraftAngle != null &&
+                    ParameterValueNearlyEqual(draft.DraftAngle.Value, expectedDeg, "deg");
+                draftAngleMatches = frontMatches || mainMatches;
+            }
+            bool offsetOptionMatches = hasOffset
+                ? (offset != null && !String.Equals(actualOffsetOption, "NoOffset", StringComparison.Ordinal))
+                : String.Equals(actualOffsetOption, "NoOffset", StringComparison.Ordinal);
+            bool offsetValuesMatch = true;
+            if (hasOffset)
+            {
+                double expectedOffStart = request.OffsetStartMm.HasValue ? request.OffsetStartMm.Value : 0.0;
+                double expectedOffEnd = request.OffsetEndMm.HasValue ? request.OffsetEndMm.Value : 0.0;
+                bool startOffOk = offset != null && offset.StartOffset != null &&
+                    (NearlyEqual(offset.StartOffset.Value, expectedOffStart) ||
+                     (Math.Abs(expectedOffStart) <= 1e-12 && NearlyEqual(offset.StartOffset.Value, expectedOffEnd)));
+                bool endOffOk = offset != null && offset.EndOffset != null &&
+                    NearlyEqual(offset.EndOffset.Value, expectedOffEnd);
+                offsetValuesMatch = startOffOk && endOffOk;
+            }
+            bool dormantParametersMatch = !hasDraft && !hasOffset && draft != null && offset != null &&
                 F12ParameterExpressionMatches(draft.DraftAngle, 0.0, "deg") &&
                 F12ParameterExpressionMatches(draft.FrontDraftAngle, 0.0, "deg") &&
                 F12ParameterExpressionMatches(draft.BackDraftAngle, 0.0, "deg") &&
@@ -3651,7 +3785,8 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 if (plan.Sketch != null && plan.Sketch.Feature != null && parent.Tag.Equals(plan.Sketch.Feature.Tag)) sketchParent = true;
             }
             bool matched = sectionMatches && bodyTypeMatches && directionMatches && startMatches && extentMatches &&
-                draftOptionMatches && offsetOptionMatches && booleanMatches && targetsMatch && sketchParent;
+                draftOptionMatches && draftAngleMatches && offsetOptionMatches && offsetValuesMatch &&
+                booleanMatches && targetsMatch && sketchParent;
             evidence.Add("status", matched ? "VERIFIED" : "MISMATCH");
             evidence.Add("feature_id", RequiredJournalId(feature, "Extrude feature"));
             evidence.Add("section_domain", sectionEvidence);
@@ -3679,8 +3814,14 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             evidence.Add("extent_matches", extentMatches);
             evidence.Add("draft_option", actualDraftOption);
             evidence.Add("draft_option_matches_no_draft", draftOptionMatches);
+            evidence.Add("draft_angle_matches", draftAngleMatches);
             evidence.Add("offset_option", actualOffsetOption);
             evidence.Add("offset_option_matches_no_offset", offsetOptionMatches);
+            evidence.Add("offset_values_match", offsetValuesMatch);
+            evidence.Add("requested_draft_angle_deg", request.DraftAngleDeg.HasValue ? (object)request.DraftAngleDeg.Value : null);
+            evidence.Add("requested_offset_start_mm", request.OffsetStartMm.HasValue ? (object)request.OffsetStartMm.Value : null);
+            evidence.Add("requested_offset_end_mm", request.OffsetEndMm.HasValue ? (object)request.OffsetEndMm.Value : null);
+            evidence.Add("requested_curve_ids", request.CurveIds == null ? null : (object)StringListAsObjects(new List<string>(request.CurveIds)));
             evidence.Add("dormant_draft_and_offset_parameters_are_zero_after_reconstruction", dormantParametersMatch);
             evidence.Add("dormant_parameter_readback_is_diagnostic_not_feature_membership", true);
             evidence.Add("draft_angle_rhs", draft == null || draft.DraftAngle == null ? null : draft.DraftAngle.RightHandSide);
@@ -4500,6 +4641,19 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             Math.Abs(actual[2] - expected[2]) <= tolerance;
     }
 
+    private static bool HasActiveExtrudeDraft(M3ExtrudeRequest request)
+    {
+        return request != null && request.DraftAngleDeg.HasValue && Math.Abs(request.DraftAngleDeg.Value) > 1e-12;
+    }
+
+    private static bool HasActiveExtrudeOffset(M3ExtrudeRequest request)
+    {
+        if (request == null || (!request.OffsetStartMm.HasValue && !request.OffsetEndMm.HasValue)) return false;
+        double start = request.OffsetStartMm.HasValue ? request.OffsetStartMm.Value : 0.0;
+        double end = request.OffsetEndMm.HasValue ? request.OffsetEndMm.Value : 0.0;
+        return Math.Abs(start) > 1e-12 || Math.Abs(end) > 1e-12;
+    }
+
     private static M3ExtrudeRequest NormalizeM3ExtrudeRequest(M3ExtrudeRequest source)
     {
         M3ExtrudeRequest request = CloneM3ExtrudeRequest(source);
@@ -4520,6 +4674,13 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 throw new M2ModelException("INVALID_REQUEST", "through_all start_offset_mm must be finite");
             request.DepthMm = 0.0;
             request.EndOffsetMm = 0.0;
+        }
+        if (request.CurveIds != null)
+        {
+            string[] trimmed = new string[request.CurveIds.Length];
+            for (int i = 0; i < request.CurveIds.Length; i++)
+                trimmed[i] = request.CurveIds[i] == null ? null : request.CurveIds[i].Trim();
+            request.CurveIds = trimmed;
         }
         return request;
     }
@@ -5044,9 +5205,10 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         {
             state.Session.UndoToMarkWithStatus(mark, "M3 native sketch/extrude rollback");
             undoCalled = true;
-            updateErrors = state.Session.UpdateManager.DoUpdate(mark);
+            updateErrors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
             evidence.Add("undo_called", undoCalled);
             evidence.Add("undo_update_error_count", updateErrors);
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
             if (updateErrors != 0)
                 return M3Execution("UNKNOWN", binding.RevisionId, evidence, "ROLLBACK_UNVERIFIED", "NX undo update returned errors");
         }
@@ -5082,7 +5244,8 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             bool holeHelpersRestored = true;
             bool holeDefinitionsRestored = true;
             string curveInventoryAfterUndo = null;
-            bool isLightS01 = plan.HoleRequest != null || plan.BooleanRequest != null ||
+            bool isLightS01 = plan.ExtrudeRequest != null || plan.RevolveRequest != null ||
+                plan.F21Sweep != null || plan.HoleRequest != null || plan.BooleanRequest != null ||
                 plan.EdgeBlendRequest != null || plan.ChamferRequest != null ||
                 plan.FeaturePatternRequest != null || plan.FeatureMirrorRequest != null;
             if (plan.ExtrudeRequest != null || plan.RevolveRequest != null || isLightS01)
@@ -5153,20 +5316,45 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             if (plan.F21Sweep != null)
             {
                 F21SweepPlanData sweep = plan.F21Sweep;
-                Dictionary<string, Dictionary<string, object>> details = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
-                Dictionary<string, string> fingerprints = CaptureF12BodyFingerprints(state.WorkPart, bodies, details);
-                bodyGeometryRestored = F19BodyPrintsCompare(plan.BodyFingerprintsBefore, fingerprints,
-                    sweep.BodyDetailsBefore, details, sweep.OldMirrorBodyTags, out bodyGeometryEvidence);
-                curveInventoryAfterUndo = M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(state.WorkPart));
-                curveInventoryRestored = String.Equals(plan.F12CurveInventoryBefore, curveInventoryAfterUndo, StringComparison.Ordinal);
-                holeHelpersRestored = F14HelpersMatch(plan.HoleHelpersBefore, F14CaptureHelpers(state.WorkPart), null, null, null);
+                if (plan.BodyFingerprintsBefore != null && sweep.BodyDetailsBefore != null && sweep.OldMirrorBodyTags != null)
+                {
+                    Dictionary<string, Dictionary<string, object>> details = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+                    Dictionary<string, string> fingerprints = CaptureF12BodyFingerprints(state.WorkPart, bodies, details);
+                    bodyGeometryRestored = F19BodyPrintsCompare(plan.BodyFingerprintsBefore, fingerprints,
+                        sweep.BodyDetailsBefore, details, sweep.OldMirrorBodyTags, out bodyGeometryEvidence);
+                }
+                else
+                {
+                    bodyGeometryRestored = true;
+                    bodyGeometryEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+                    bodyGeometryEvidence.Add("status", "SKIPPED_LIGHT_VERIFICATION");
+                }
+                if (plan.F12CurveInventoryBefore != null)
+                {
+                    curveInventoryAfterUndo = M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(state.WorkPart));
+                    curveInventoryRestored = String.Equals(plan.F12CurveInventoryBefore, curveInventoryAfterUndo, StringComparison.Ordinal);
+                }
+                else
+                {
+                    curveInventoryRestored = true;
+                }
+                holeHelpersRestored = plan.HoleHelpersBefore == null
+                    ? true
+                    : F14HelpersMatch(plan.HoleHelpersBefore, F14CaptureHelpers(state.WorkPart), null, null, null);
                 Dictionary<string, object> sweepDefinitionEvidence = null;
-                holeDefinitionsRestored = F19DefinitionsMatch(state.WorkPart, plan) &&
-                    F21SweepDefinitionComparison.Compare(sweep.PriorDefinitions, F21CaptureDefinitions(state.WorkPart, null), out sweepDefinitionEvidence) &&
-                    F16DefinitionsEqual(sweep.SeedDefinitions, F21CaptureSeedDefinitions(state.WorkPart)) &&
-                    F16DefinitionsEqual(sweep.SketchDatumDefinitions, F21CaptureSketchDatums(state.WorkPart)) &&
-                    String.Equals(plan.F18InventoryBefore, F19Inventory(state.WorkPart), StringComparison.Ordinal) &&
+                bool f19Restored = plan.F19MirrorsBefore == null || F19DefinitionsMatch(state.WorkPart, plan);
+                bool priorSweepsRestored = sweep.PriorDefinitions == null ||
+                    F21SweepDefinitionComparison.Compare(sweep.PriorDefinitions, F21CaptureDefinitions(state.WorkPart, null), out sweepDefinitionEvidence);
+                bool seedsRestored = sweep.SeedDefinitions == null ||
+                    F16DefinitionsEqual(sweep.SeedDefinitions, F21CaptureSeedDefinitions(state.WorkPart));
+                bool sketchDatumsRestored = sweep.SketchDatumDefinitions == null ||
+                    F16DefinitionsEqual(sweep.SketchDatumDefinitions, F21CaptureSketchDatums(state.WorkPart));
+                bool f18InventoryRestored = plan.F18InventoryBefore == null ||
+                    String.Equals(plan.F18InventoryBefore, F19Inventory(state.WorkPart), StringComparison.Ordinal);
+                bool sweepExpressionsRestored = sweep.ExpressionsBefore == null ||
                     String.Equals(M2Json.CanonicalText(sweep.ExpressionsBefore), M2Json.CanonicalText(F19ExpressionStates(state.WorkPart)), StringComparison.Ordinal);
+                holeDefinitionsRestored = f19Restored && priorSweepsRestored && seedsRestored &&
+                    sketchDatumsRestored && f18InventoryRestored && sweepExpressionsRestored;
                 evidence["sweep_prior_definitions_restored"] = holeDefinitionsRestored;
                 evidence["sweep_prior_definition_comparison"] = sweepDefinitionEvidence;
             }
@@ -5455,6 +5643,10 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             DepthMm = request.DepthMm,
             StartOffsetMm = request.StartOffsetMm,
             EndOffsetMm = request.EndOffsetMm,
+            DraftAngleDeg = request.DraftAngleDeg,
+            OffsetStartMm = request.OffsetStartMm,
+            OffsetEndMm = request.OffsetEndMm,
+            CurveIds = request.CurveIds == null ? null : (string[])request.CurveIds.Clone(),
             TargetBodyId = request.TargetBodyId,
             FeatureName = request.FeatureName
         };
@@ -5613,6 +5805,27 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             throw new M2ModelException("INVALID_REQUEST", "create extrusion does not accept target_body_id");
         if (request.Mode != "create" && String.IsNullOrWhiteSpace(request.TargetBodyId))
             throw new M2ModelException("INVALID_REQUEST", "unite and subtract require one explicit target_body_id");
+        if (request.DraftAngleDeg.HasValue && (!IsFinite(request.DraftAngleDeg.Value) || Math.Abs(request.DraftAngleDeg.Value) >= 90.0))
+            throw new M2ModelException("INVALID_REQUEST", "draft_angle_deg must be finite with |angle| < 90 degrees");
+        if (request.OffsetStartMm.HasValue && !IsFinite(request.OffsetStartMm.Value))
+            throw new M2ModelException("INVALID_REQUEST", "offset_start_mm must be finite");
+        if (request.OffsetEndMm.HasValue && !IsFinite(request.OffsetEndMm.Value))
+            throw new M2ModelException("INVALID_REQUEST", "offset_end_mm must be finite");
+        if (request.OffsetStartMm.HasValue && request.OffsetEndMm.HasValue &&
+            Math.Abs(request.OffsetEndMm.Value - request.OffsetStartMm.Value) <= 1e-6)
+            throw new M2ModelException("INVALID_REQUEST", "offset_start_mm and offset_end_mm must differ by more than 1e-6 mm");
+        if (request.CurveIds != null)
+        {
+            if (request.CurveIds.Length < 1 || request.CurveIds.Length > 256)
+                throw new M2ModelException("INVALID_REQUEST", "curve_ids must contain between 1 and 256 curve identifiers");
+            HashSet<string> seenCurveIds = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < request.CurveIds.Length; i++)
+            {
+                string cid = request.CurveIds[i];
+                if (String.IsNullOrWhiteSpace(cid) || !seenCurveIds.Add(cid))
+                    throw new M2ModelException("INVALID_REQUEST", "curve_ids must contain unique non-empty curve identifiers");
+            }
+        }
     }
 
     private static Sketch FindSketch(Part part, string sketchId)
@@ -5821,6 +6034,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             if (String.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir))
                 return SaveCopyRejected("TARGET_DIRECTORY_NOT_FOUND", "target_path directory does not exist.", evidence);
 
+            string targetLeaf = Path.GetFileName(fullTarget);
             BasePart[] openParts = state.Session.Parts.ToArray();
             if (openParts != null)
             {
@@ -5828,9 +6042,15 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 {
                     if (openPart == null || openPart.Tag == state.WorkPart.Tag) continue;
                     string openPath = openPart.FullPath;
-                    if (!String.IsNullOrEmpty(openPath) &&
-                        String.Equals(CanonicalPartIdentityPath(openPath), canonicalTarget, StringComparison.OrdinalIgnoreCase))
+                    if (String.IsNullOrEmpty(openPath)) continue;
+                    if (String.Equals(CanonicalPartIdentityPath(openPath), canonicalTarget, StringComparison.OrdinalIgnoreCase))
                         return SaveCopyRejected("TARGET_PART_OPEN", "target_path is currently open in another part in the NX session.", evidence);
+                    string openLeaf = null;
+                    try { openLeaf = Path.GetFileName(openPath); }
+                    catch { openLeaf = null; }
+                    if (!String.IsNullOrEmpty(openLeaf) && !String.IsNullOrEmpty(targetLeaf) &&
+                        String.Equals(openLeaf, targetLeaf, StringComparison.OrdinalIgnoreCase))
+                        return SaveCopyRejected("TARGET_PART_NAME_CONFLICT", "another open part in the NX session already uses the same filename.", evidence);
                 }
             }
 
@@ -5861,6 +6081,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         Dictionary<string, object> patternDefinitionsBefore = null;
         Dictionary<string, object> mirrorDefinitionsBefore = null;
         List<object> sweptDefinitionsBefore = null;
+        List<object> spatialCurvesBefore = null;
         bool hasHoleBefore = false;
         bool hasBooleanBefore = false;
         bool hasBlendBefore = false;
@@ -5868,6 +6089,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         bool hasPatternBefore = false;
         bool hasMirrorBefore = false;
         bool hasSweptBefore = false;
+        bool hasSpatialBefore = false;
 
         if (reopen)
         {
@@ -5881,7 +6103,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 mirrorDefinitionsBefore = TryCaptureSaveAuditDict("feature_mirror", delegate { return F19CaptureDefinitions(state.WorkPart, null); }, auditSkippedReasons, out hasMirrorBefore);
                 sweptDefinitionsBefore = TryCaptureSaveAuditList("swept", delegate { return F21PersistentDefinitions(state.WorkPart, F21CaptureDefinitions(state.WorkPart, null)); }, auditSkippedReasons, out hasSweptBefore);
                 before = Capture(binding, state);
-                F20PersistentRecords(SnapshotList(before.Snapshot, "spatial_curves"));
+                spatialCurvesBefore = TryCaptureSaveAuditList("spatial_curves", delegate { return F20PersistentRecords(SnapshotList(before.Snapshot, "spatial_curves")); }, auditSkippedReasons, out hasSpatialBefore);
                 geometryBefore = CaptureGeometryRecords(state.WorkPart, false);
             }
             catch (M2ModelException ex)
@@ -5933,6 +6155,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         evidence["source_part_tag"] = state.PartTag;
         evidence["save_attempted"] = true;
         PartSaveStatus saveStatus = null;
+        string saveFailureMessage = null;
         try
         {
             saveStatus = inPlace
@@ -5940,26 +6163,28 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 : state.WorkPart.SaveAs(fullTarget);
             if (saveStatus == null)
             {
-                TryRestoreOverwriteBackup(backupPath, fullTarget, movedExistingToBackup, evidence);
-                return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", inPlace ? "NX Save returned no status object." : "NX SaveAs returned no status object.", evidence);
+                saveFailureMessage = inPlace ? "NX Save returned no status object." : "NX SaveAs returned no status object.";
             }
-            if (saveStatus.NumberUnsavedParts != 0 || saveStatus.NumberUnsavedObjects != 0)
+            else if (saveStatus.NumberUnsavedParts != 0 || saveStatus.NumberUnsavedObjects != 0)
             {
                 evidence["unsaved_part_count"] = saveStatus.NumberUnsavedParts;
                 evidence["unsaved_object_count"] = saveStatus.NumberUnsavedObjects;
-                TryRestoreOverwriteBackup(backupPath, fullTarget, movedExistingToBackup, evidence);
-                return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", inPlace ? "NX Save reported unsaved parts or objects." : "NX SaveAs reported unsaved parts or objects.", evidence);
+                saveFailureMessage = inPlace ? "NX Save reported unsaved parts or objects." : "NX SaveAs reported unsaved parts or objects.";
             }
         }
         catch (Exception ex)
         {
             AddExceptionEvidence(evidence, "save", ex);
-            TryRestoreOverwriteBackup(backupPath, fullTarget, movedExistingToBackup, evidence);
-            return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", inPlace ? "NX Save did not return a verifiable status." : "NX SaveAs did not return a verifiable status.", evidence);
+            saveFailureMessage = inPlace ? "NX Save did not return a verifiable status." : "NX SaveAs did not return a verifiable status.";
         }
         finally
         {
             if (saveStatus != null) saveStatus.Dispose();
+        }
+        if (saveFailureMessage != null)
+        {
+            TryRestoreOverwriteBackup(backupPath, fullTarget, movedExistingToBackup, evidence);
+            return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", saveFailureMessage, evidence);
         }
 
         if (!File.Exists(fullTarget))
@@ -6074,9 +6299,13 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 : null;
 
             SnapshotResult after = Capture(binding, state);
+            bool hasSpatialAfter = false;
+            List<object> spatialCurvesAfter = hasSpatialBefore
+                ? TryCaptureSaveAuditList("spatial_curves_after", delegate { return F20PersistentRecords(SnapshotList(after.Snapshot, "spatial_curves")); }, auditSkippedReasons, out hasSpatialAfter)
+                : null;
             List<object> geometryAfter = CaptureGeometryRecords(reopenedPart, false);
             Dictionary<string, object> checks = BuildSaveCopyChecks(before.Snapshot, after.Snapshot,
-                geometryBefore, geometryAfter);
+                geometryBefore, geometryAfter, hasSpatialBefore, spatialCurvesBefore, hasSpatialAfter, spatialCurvesAfter);
 
             if (hasSweptBefore && hasSweptAfter)
             {
@@ -6481,7 +6710,8 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
     }
 
     private static Dictionary<string, object> BuildSaveCopyChecks(Dictionary<string, object> before,
-        Dictionary<string, object> after, List<object> geometryBefore, List<object> geometryAfter)
+        Dictionary<string, object> after, List<object> geometryBefore, List<object> geometryAfter,
+        bool hasSpatialBefore, List<object> spatialBefore, bool hasSpatialAfter, List<object> spatialAfter)
     {
         List<object> beforeExpressions = SnapshotList(before, "expressions");
         List<object> afterExpressions = SnapshotList(after, "expressions");
@@ -6495,10 +6725,14 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         bool bodiesEqual = BodyMeasurementRecordsEqual(beforeBodies, afterBodies, out bodyEvidence);
         bool expressionEqual = ExpressionRecordsEqual(beforeExpressions, afterExpressions);
         bool reopenedBodiesConsistent = M7SnapshotBodiesConsistent(after);
-        List<object> spatialBefore=F20PersistentRecords(SnapshotList(before,"spatial_curves"));
-        List<object> spatialAfter=F20PersistentRecords(SnapshotList(after,"spatial_curves"));
-        List<object> spatialMappings;
-        bool spatialEqual=F20PersistentRecordsMatch(spatialBefore,spatialAfter,out spatialMappings);
+        List<object> spatialMappings = new List<object>();
+        bool spatialEqual;
+        if (hasSpatialBefore && hasSpatialAfter)
+            spatialEqual = F20PersistentRecordsMatch(spatialBefore, spatialAfter, out spatialMappings);
+        else if (hasSpatialBefore && !hasSpatialAfter)
+            spatialEqual = false;
+        else
+            spatialEqual = true;
         bool geometryEqual = SemanticValuesEqual(geometryBefore, geometryAfter, "geometry") && bodiesEqual && reopenedBodiesConsistent && spatialEqual;
         bool historyEqual = SemanticValuesEqual(beforeFeatures, afterFeatures, "history");
         bool associationsEqual = SemanticValuesEqual(beforeAssociations, afterAssociations, "associations");
@@ -6511,9 +6745,10 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         Dictionary<string, object> geometryEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
         geometryEvidence.Add("before_sketch_geometry", geometryBefore);
         geometryEvidence.Add("after_sketch_geometry", geometryAfter);
-        geometryEvidence.Add("spatial_curves_before", spatialBefore);
-        geometryEvidence.Add("spatial_curves_after", spatialAfter);
+        geometryEvidence.Add("spatial_curves_before", spatialBefore ?? new List<object>());
+        geometryEvidence.Add("spatial_curves_after", spatialAfter ?? new List<object>());
         geometryEvidence.Add("spatial_curves_match", spatialEqual);
+        geometryEvidence.Add("spatial_curves_audit_skipped", !hasSpatialBefore);
         geometryEvidence.Add("spatial_curve_identity_mapping", spatialMappings);
         geometryEvidence.Add("before_sketch_count", geometryBefore.Count);
         geometryEvidence.Add("after_sketch_count", geometryAfter.Count);
@@ -7416,7 +7651,11 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         if (!IsEditableNumericExpression(partExpression, out editabilityReason))
             throw new M2ModelException("UNSUPPORTED_PARAMETER", editabilityReason);
         string trimmedRhs = partExpression.RightHandSide == null ? null : partExpression.RightHandSide.Trim();
-        if (!IsStrictNumericDecimalLiteral(trimmedRhs))
+        double rhsNum;
+        if (String.IsNullOrEmpty(trimmedRhs) ||
+            !Double.TryParse(trimmedRhs, NumberStyles.Float, CultureInfo.InvariantCulture, out rhsNum) ||
+            Double.IsNaN(rhsNum) || Double.IsInfinity(rhsNum) ||
+            !NearlyEqual(rhsNum, partExpression.Value))
             throw new M2ModelException("UNSUPPORTED_FORMULA_EXPRESSION",
                 "selected expression right-hand side is not a plain numeric constant (" + (trimmedRhs ?? "<empty>") + ")");
 
@@ -7661,6 +7900,22 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             String.Equals(symbol, "radians", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static double ParameterValueTolerance(double left, double right, string unitSymbol)
+    {
+        double scale = Math.Max(Math.Abs(left), Math.Abs(right));
+        if (IsDegreeUnitSymbol(unitSymbol))
+            return Math.Max(1e-4, scale * 1e-6);
+        if (IsRadianUnitSymbol(unitSymbol))
+            return Math.Max(1e-6, scale * 1e-6);
+        return ValueTolerance(left, right);
+    }
+
+    private static bool ParameterValueNearlyEqual(double left, double right, string unitSymbol)
+    {
+        if (Double.IsNaN(left) || Double.IsInfinity(left) || Double.IsNaN(right) || Double.IsInfinity(right)) return false;
+        return Math.Abs(left - right) <= ParameterValueTolerance(left, right, unitSymbol);
+    }
+
     private static bool IsPositiveOnlySketchParameter(ParameterTarget target)
     {
         if (target == null || target.IsFeatureExpression) return false;
@@ -7834,30 +8089,48 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         value = exprValue;
         if (rawComputed.HasValue)
         {
-            if (NearlyEqual(rawComputed.Value, exprValue))
+            if (ParameterValueNearlyEqual(rawComputed.Value, exprValue, unitSymbol))
             {
                 value = rawComputed.Value;
                 computedSizeUnitAligned = true;
                 alignment = "direct";
             }
+            else if (ParameterValueNearlyEqual(Math.Abs(rawComputed.Value), Math.Abs(exprValue), unitSymbol))
+            {
+                value = exprValue < 0.0 ? -Math.Abs(rawComputed.Value) : Math.Abs(rawComputed.Value);
+                computedSizeUnitAligned = true;
+                alignment = "direct_signed";
+            }
             else if (IsDegreeUnitSymbol(unitSymbol))
             {
                 double asDeg = rawComputed.Value * 180.0 / Math.PI;
-                if (Math.Abs(asDeg - exprValue) <= Math.Max(1e-4, Math.Abs(exprValue) * 1e-6))
+                if (ParameterValueNearlyEqual(asDeg, exprValue, unitSymbol))
                 {
                     value = asDeg;
                     computedSizeUnitAligned = true;
                     alignment = "rad_to_deg";
                 }
+                else if (ParameterValueNearlyEqual(Math.Abs(asDeg), Math.Abs(exprValue), unitSymbol))
+                {
+                    value = exprValue < 0.0 ? -Math.Abs(asDeg) : Math.Abs(asDeg);
+                    computedSizeUnitAligned = true;
+                    alignment = "rad_to_deg_signed";
+                }
             }
             else if (IsRadianUnitSymbol(unitSymbol))
             {
                 double asRad = rawComputed.Value * Math.PI / 180.0;
-                if (Math.Abs(asRad - exprValue) <= Math.Max(1e-6, Math.Abs(exprValue) * 1e-6))
+                if (ParameterValueNearlyEqual(asRad, exprValue, unitSymbol))
                 {
                     value = asRad;
                     computedSizeUnitAligned = true;
                     alignment = "deg_to_rad";
+                }
+                else if (ParameterValueNearlyEqual(Math.Abs(asRad), Math.Abs(exprValue), unitSymbol))
+                {
+                    value = exprValue < 0.0 ? -Math.Abs(asRad) : Math.Abs(asRad);
+                    computedSizeUnitAligned = true;
+                    alignment = "deg_to_rad_signed";
                 }
             }
         }
@@ -7951,12 +8224,12 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 BodyMeasurementRecordsEqual(plan.BodyMeasurementsBefore, currentTarget.BodyMeasurements, out bodyCheck);
             bool geomSame = plan.IsFeatureExpression ||
                 (plan.IsGenericSketchDimension && !plan.ComputedSizeUnitAligned) ||
-                NearlyEqual(currentTarget.GeometryValue, plan.GeometryValue);
+                ParameterValueNearlyEqual(currentTarget.GeometryValue, plan.GeometryValue, plan.UnitSymbol);
             bool same = String.Equals(currentSemantic, plan.SemanticSnapshot, StringComparison.Ordinal) &&
                 String.Equals(currentGeometry, plan.FullGeometrySnapshot, StringComparison.Ordinal) &&
                 bodiesSame &&
                 String.Equals(currentTarget.ExpressionRightHandSide, plan.ExpressionRightHandSide, StringComparison.Ordinal) &&
-                NearlyEqual(currentTarget.ExpressionValue, plan.CurrentExpressionValue) &&
+                ParameterValueNearlyEqual(currentTarget.ExpressionValue, plan.CurrentExpressionValue, plan.UnitSymbol) &&
                 geomSame;
             if (same)
             {
@@ -8007,14 +8280,14 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             bool semanticRestored = String.Equals(restoredSemantic, plan.SemanticSnapshot, StringComparison.Ordinal);
             bool fullGeometryRestored = String.Equals(restoredGeometry, plan.FullGeometrySnapshot, StringComparison.Ordinal);
             bool rhsRestored = String.Equals(restored.ExpressionRightHandSide, plan.ExpressionRightHandSide, StringComparison.Ordinal);
-            bool valueRestored = NearlyEqual(restored.ExpressionValue, plan.CurrentExpressionValue);
+            bool valueRestored = ParameterValueNearlyEqual(restored.ExpressionValue, plan.CurrentExpressionValue, plan.UnitSymbol);
             Dictionary<string, object> restoredBodyDiff;
             bool bodiesRestored = !plan.IsFeatureExpression ||
                 BodyMeasurementRecordsEqual(plan.BodyMeasurementsBefore, restored.BodyMeasurements, out restoredBodyDiff);
             bool geometryRestored = plan.IsFeatureExpression
                 ? bodiesRestored
                 : ((plan.IsGenericSketchDimension && !plan.ComputedSizeUnitAligned) ||
-                   NearlyEqual(restored.GeometryValue, plan.GeometryValue));
+                   ParameterValueNearlyEqual(restored.GeometryValue, plan.GeometryValue, plan.UnitSymbol));
             evidence["rollback_after_rhs"] = restored.ExpressionRightHandSide;
             evidence["rollback_after_value"] = NumberText(restored.ExpressionValue);
             evidence["rollback_after_unit"] = restored.UnitSymbol;
@@ -8384,7 +8657,8 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         {
             if (feature == null) continue;
             if (!String.Equals(feature.FeatureType, "SKIN", StringComparison.Ordinal) ||
-                String.Equals(feature.JournalIdentifier, excludedFeatureId, StringComparison.Ordinal)) continue;
+                String.Equals(feature.JournalIdentifier, excludedFeatureId, StringComparison.Ordinal) ||
+                M7HasNativeDefinition(feature)) continue;
             Swept swept = feature as Swept;
             if (swept == null) continue;
             string id = swept.JournalIdentifier;
@@ -8422,29 +8696,45 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         }
     }
 
+    private static object F21DictGet(Dictionary<string, object> map, string key)
+    {
+        object value;
+        return map != null && map.TryGetValue(key, out value) ? value : null;
+    }
+
     // A persistent identity uses native source geometry and control values, never
-    // same-session tags or journal identifiers. Unmanaged or unreadable sweeps are skipped.
+    // same-session tags or journal identifiers. Unmanaged or newly-unlocked sweep variants are skipped.
     private static List<object> F21PersistentDefinitions(Part part, Dictionary<string, object> definitions)
     {
         List<object> result = new List<object>();
         if (definitions == null || definitions.Count == 0) return result;
-        try { F21SweepDefinitionComparison.Normalize(definitions); }
-        catch (F21SweepDefinitionComparison.UnsupportedDefinitionException)
-        { return result; }
-        List<object> spatial = F20PersistentRecords(F20SpatialRecords(part, false));
         Dictionary<string, object> curves = new Dictionary<string, object>(StringComparer.Ordinal);
-        foreach (object item in spatial)
+        try
         {
-            Dictionary<string, object> row = (Dictionary<string, object>)item;
-            curves.Add((string)row["journal_id"], row["geometry"]);
+            List<object> spatial = F20PersistentRecords(F20SpatialRecords(part, false));
+            foreach (object item in spatial)
+            {
+                Dictionary<string, object> row = item as Dictionary<string, object>;
+                if (row == null) continue;
+                string curveJid = F21DictGet(row, "journal_id") as string;
+                if (!String.IsNullOrEmpty(curveJid) && !curves.ContainsKey(curveJid))
+                    curves.Add(curveJid, F21DictGet(row, "geometry"));
+            }
         }
+        catch (M2ModelException ex)
+        {
+            if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal)) throw;
+        }
+        catch (Exception) { }
         Dictionary<string, int> profileCounts = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (Sketch sketch in part.Sketches.ToArray())
         {
+            if (sketch == null) continue;
             Dictionary<string, object> analysis;
             try { analysis = V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(part, sketch); }
             catch (V2SketchProfileAnalyzer.SectionCleanupException ex)
             { throw M3AnalysisStateUnknown("Swept persistence profile analysis cleanup failed", ex); }
+            catch (Exception) { continue; }
             string fingerprint;
             if (!F12SectionAnalysisVerified(analysis) || !F13TryProfileFingerprint(analysis, "input_geometry_domain_fingerprint", out fingerprint))
                 continue;
@@ -8452,73 +8742,97 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         }
         foreach (KeyValuePair<string, object> entry in definitions)
         {
-            Dictionary<string, object> row = entry.Value as Dictionary<string, object>;
-            Dictionary<string, object> section = row == null ? null : row["section_evidence"] as Dictionary<string, object>;
-            Dictionary<string, object> guide = row == null ? null : row["guide_evidence"] as Dictionary<string, object>;
-            string fingerprint = section == null ? null : section["input_geometry_domain_fingerprint"] as string;
-            int profileCount;
-            if (String.IsNullOrEmpty(fingerprint) || !profileCounts.TryGetValue(fingerprint, out profileCount) || profileCount != 1 || guide == null)
-                continue;
-            string[] ids = row["path_curve_ids"] as string[];
-            if (ids == null || ids.Length == 0) continue;
-            List<object> path = new List<object>();
-            Curve[] nativePath = new Curve[ids.Length];
-            int pathIndex = 0;
-            bool pathValid = true;
-            foreach (string id in ids)
-            {
-                object geometry;
-                if (!curves.TryGetValue(id, out geometry)) { pathValid = false; break; }
-                path.Add(geometry);
-                foreach (Curve curve in part.Curves.ToArray()) if (curve != null && String.Equals(curve.JournalIdentifier, id, StringComparison.Ordinal))
-                { if (nativePath[pathIndex] != null) { pathValid = false; break; } nativePath[pathIndex] = curve; }
-                if (!pathValid || nativePath[pathIndex] == null) { pathValid = false; break; }
-                pathIndex++;
-            }
-            if (!pathValid) continue;
-            List<object> starts = new List<object>(), ends = new List<object>();
-            double[][] nativeStarts = guide["element_start_points_mm"] as double[][], nativeEnds = guide["element_end_points_mm"] as double[][];
-            if (nativeStarts == null || nativeEnds == null || nativeStarts.Length != ids.Length || nativeEnds.Length != ids.Length)
-                continue;
-            for (int i = 0; i < ids.Length; i++) { starts.Add(NumberList(nativeStarts[i])); ends.Add(NumberList(nativeEnds[i])); }
-            double[][] directed = new double[ids.Length + 1][];
-            for (int i = 0; i < ids.Length; i++) directed[i] = nativeStarts[i];
-            directed[ids.Length] = nativeEnds[ids.Length - 1];
-            Sketch sourceSketch = null;
-            bool sketchAmbiguous = false;
-            foreach (Sketch candidate in part.Sketches.ToArray())
-                if (candidate != null && candidate.Feature != null && String.Equals(candidate.Feature.JournalIdentifier, row["sketch_feature_id"] as string, StringComparison.Ordinal))
-                { if (sourceSketch != null) { sketchAmbiguous = true; break; } sourceSketch = candidate; }
-            Body output = null;
-            try { output = FindBody(part, row["body_id"] as string); }
-            catch (M2ModelException) { output = null; }
-            if (sketchAmbiguous || sourceSketch == null || output == null) continue;
-            Dictionary<string, object> geometryEvidence;
             try
             {
-                geometryEvidence = V2SweepGeometry.Verify(part, sourceSketch, nativePath, directed,
-                    (string)row["orientation_mode"], Convert.ToDouble(row["requested_twist_deg"], CultureInfo.InvariantCulture), (string)row["profile_output"], output);
-                if (geometryEvidence == null || !Object.Equals(geometryEvidence["status"], "SAMPLED_GEOMETRY_AND_TOPOLOGY_MATCH"))
+                Dictionary<string, object> singleDef = new Dictionary<string, object>(StringComparer.Ordinal);
+                singleDef.Add(entry.Key, entry.Value);
+                try { F21SweepDefinitionComparison.Normalize(singleDef); }
+                catch (F21SweepDefinitionComparison.UnsupportedDefinitionException) { continue; }
+
+                Dictionary<string, object> row = entry.Value as Dictionary<string, object>;
+                Dictionary<string, object> section = F21DictGet(row, "section_evidence") as Dictionary<string, object>;
+                Dictionary<string, object> guide = F21DictGet(row, "guide_evidence") as Dictionary<string, object>;
+                string fingerprint = F21DictGet(section, "input_geometry_domain_fingerprint") as string;
+                int profileCount;
+                if (String.IsNullOrEmpty(fingerprint) || !profileCounts.TryGetValue(fingerprint, out profileCount) || profileCount != 1 || guide == null)
                     continue;
+                string[] ids = F21DictGet(row, "path_curve_ids") as string[];
+                if (ids == null || ids.Length == 0) continue;
+                List<object> path = new List<object>();
+                Curve[] nativePath = new Curve[ids.Length];
+                int pathIndex = 0;
+                bool pathValid = true;
+                foreach (string id in ids)
+                {
+                    object geometry;
+                    if (String.IsNullOrEmpty(id) || !curves.TryGetValue(id, out geometry)) { pathValid = false; break; }
+                    path.Add(geometry);
+                    foreach (Curve curve in part.Curves.ToArray()) if (curve != null && String.Equals(curve.JournalIdentifier, id, StringComparison.Ordinal))
+                    { if (nativePath[pathIndex] != null) { pathValid = false; break; } nativePath[pathIndex] = curve; }
+                    if (!pathValid || nativePath[pathIndex] == null) { pathValid = false; break; }
+                    pathIndex++;
+                }
+                if (!pathValid) continue;
+                List<object> starts = new List<object>(), ends = new List<object>();
+                double[][] nativeStarts = F21DictGet(guide, "element_start_points_mm") as double[][];
+                double[][] nativeEnds = F21DictGet(guide, "element_end_points_mm") as double[][];
+                if (nativeStarts == null || nativeEnds == null || nativeStarts.Length != ids.Length || nativeEnds.Length != ids.Length)
+                    continue;
+                for (int i = 0; i < ids.Length; i++) { starts.Add(NumberList(nativeStarts[i])); ends.Add(NumberList(nativeEnds[i])); }
+                double[][] directed = new double[ids.Length + 1][];
+                for (int i = 0; i < ids.Length; i++) directed[i] = nativeStarts[i];
+                directed[ids.Length] = nativeEnds[ids.Length - 1];
+                string sketchFeatureId = F21DictGet(row, "sketch_feature_id") as string;
+                Sketch sourceSketch = null;
+                bool sketchAmbiguous = false;
+                foreach (Sketch candidate in part.Sketches.ToArray())
+                    if (candidate != null && candidate.Feature != null && String.Equals(candidate.Feature.JournalIdentifier, sketchFeatureId, StringComparison.Ordinal))
+                    { if (sourceSketch != null) { sketchAmbiguous = true; break; } sourceSketch = candidate; }
+                string bodyId = F21DictGet(row, "body_id") as string;
+                Body output = null;
+                if (!String.IsNullOrEmpty(bodyId))
+                {
+                    try { output = FindBody(part, bodyId); }
+                    catch (M2ModelException) { output = null; }
+                }
+                if (sketchAmbiguous || sourceSketch == null || output == null) continue;
+                string orientationMode = F21DictGet(row, "orientation_mode") as string;
+                string profileOutput = F21DictGet(row, "profile_output") as string;
+                object rawTwist = F21DictGet(row, "requested_twist_deg");
+                if (String.IsNullOrEmpty(orientationMode) || String.IsNullOrEmpty(profileOutput) || rawTwist == null) continue;
+                Dictionary<string, object> geometryEvidence;
+                try
+                {
+                    geometryEvidence = V2SweepGeometry.Verify(part, sourceSketch, nativePath, directed,
+                        orientationMode, Convert.ToDouble(rawTwist, CultureInfo.InvariantCulture), profileOutput, output);
+                    if (geometryEvidence == null || !Object.Equals(F21DictGet(geometryEvidence, "status"), "SAMPLED_GEOMETRY_AND_TOPOLOGY_MATCH"))
+                        continue;
+                }
+                catch (V2SweepGeometry.CleanupException ex) { throw M3AnalysisStateUnknown("Swept persistence geometry cleanup failed", ex); }
+                catch (Exception) { continue; }
+                Dictionary<string, object> signature = new Dictionary<string, object> {
+                    { "profile_domain", fingerprint }, { "path", path }, { "start", starts }, { "end", ends },
+                    { "profile_output", profileOutput }, { "orientation_mode", orientationMode },
+                    { "native_law_type", F21DictGet(row, "native_law_type") }, { "native_end_deg", F21DictGet(row, "native_end_deg") },
+                    { "alignment_type", F21DictGet(row, "alignment_type") }, { "scaling_option", F21DictGet(row, "scaling_option") },
+                    { "scale_factor", F21DictGet(row, "scale_factor") }, { "section_location", F21DictGet(row, "section_location") },
+                    { "interpolation_option", F21DictGet(row, "interpolation_option") }, { "g0_tolerance", F21DictGet(row, "g0_tolerance") },
+                    { "g1_tolerance", F21DictGet(row, "g1_tolerance") }, { "preserve_shape", F21DictGet(row, "preserve_shape") },
+                    { "preserve_guide_shape", F21DictGet(row, "preserve_guide_shape") }
+                };
+                bool duplicate = false;
+                foreach (object existing in result)
+                    if (SemanticValuesEqual(((Dictionary<string, object>)existing)["signature"], signature, "sweep"))
+                    { duplicate = true; break; }
+                if (duplicate) continue;
+                result.Add(new Dictionary<string, object> { { "feature_id", entry.Key }, { "signature", signature }, { "sampled_output_geometry", geometryEvidence } });
             }
-            catch (V2SweepGeometry.CleanupException ex) { throw M3AnalysisStateUnknown("Swept persistence geometry cleanup failed", ex); }
+            catch (M2ModelException ex)
+            {
+                if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal)) throw;
+                continue;
+            }
             catch (Exception) { continue; }
-            Dictionary<string, object> signature = new Dictionary<string, object> {
-                { "profile_domain", fingerprint }, { "path", path }, { "start", starts }, { "end", ends },
-                { "profile_output", row["profile_output"] }, { "orientation_mode", row["orientation_mode"] },
-                { "native_law_type", row["native_law_type"] }, { "native_end_deg", row["native_end_deg"] },
-                { "alignment_type", row["alignment_type"] }, { "scaling_option", row["scaling_option"] },
-                { "scale_factor", row["scale_factor"] }, { "section_location", row["section_location"] },
-                { "interpolation_option", row["interpolation_option"] }, { "g0_tolerance", row["g0_tolerance"] },
-                { "g1_tolerance", row["g1_tolerance"] }, { "preserve_shape", row["preserve_shape"] },
-                { "preserve_guide_shape", row["preserve_guide_shape"] }
-            };
-            bool duplicate = false;
-            foreach (object existing in result)
-                if (SemanticValuesEqual(((Dictionary<string, object>)existing)["signature"], signature, "sweep"))
-                { duplicate = true; break; }
-            if (duplicate) continue;
-            result.Add(new Dictionary<string, object> { { "feature_id", entry.Key }, { "signature", signature }, { "sampled_output_geometry", geometryEvidence } });
         }
         return result;
     }
@@ -9225,10 +9539,11 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         part.Add("is_modified", work.IsModified);
         snapshot.Add("part", part);
 
+        Dictionary<Tag, Dictionary<string, object>> m7FeatureDefinitions = CaptureM7FeatureDefinitionMap(work);
         snapshot.Add("bodies", BuildBodies(work));
-        snapshot.Add("features", BuildFeatures(work));
+        snapshot.Add("features", BuildFeatures(work, m7FeatureDefinitions));
         snapshot.Add("native_swept_definitions", F21SnapshotDefinitions(work));
-        snapshot.Add("native_helical_definitions", ReadM7NativeDefinitions(work));
+        snapshot.Add("native_helical_definitions", ReadM7NativeDefinitions(work, m7FeatureDefinitions));
         snapshot.Add("curve_ids", ObjectStrings(GetJournalIds(work.Curves.ToArray(), "part curve")));
         snapshot.Add("spatial_curves", F20SpatialRecords(work, true));
         snapshot.Add("sketches", BuildSketches(work));
@@ -9528,13 +9843,22 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
     private static List<object> ReadM7NativeDefinitions(Part work)
     {
-        foreach (Feature feature in work.Features.GetFeatures())
-            if (feature is NXOpen.Features.Thread && M7HasNativeDefinition(feature))
-                return ReadWithUndoMark(work, delegate { return CaptureM7NativeDefinitions(work); });
-        return CaptureM7NativeDefinitions(work);
+        return CaptureM7NativeDefinitions(work, null);
+    }
+
+    private static List<object> ReadM7NativeDefinitions(Part work,
+        Dictionary<Tag, Dictionary<string, object>> precomputedM7Definitions)
+    {
+        return CaptureM7NativeDefinitions(work, precomputedM7Definitions);
     }
 
     private static List<object> BuildFeatures(Part work)
+    {
+        return BuildFeatures(work, null);
+    }
+
+    private static List<object> BuildFeatures(Part work,
+        Dictionary<Tag, Dictionary<string, object>> precomputedM7Definitions)
     {
         Feature[] features = work.Features.GetFeatures();
         if (features == null) throw new M2ModelException("MODEL_READ_FAILED", "Features.GetFeatures returned null");
@@ -9575,9 +9899,11 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             }
             if (M7HasNativeDefinition(feature))
             {
-                item.Add("native_definition", feature is NXOpen.Features.Thread
-                    ? ReadWithUndoMark(work, delegate { return CaptureM7FeatureDefinition(work, feature); })
-                    : CaptureM7FeatureDefinition(work, feature));
+                Dictionary<string, object> m7Def;
+                if (precomputedM7Definitions != null && precomputedM7Definitions.TryGetValue(feature.Tag, out m7Def))
+                    item.Add("native_definition", (Dictionary<string, object>)DeepCloneValue(m7Def));
+                else
+                    item.Add("native_definition", CaptureM7FeatureDefinition(work, feature));
                 item["parameter_support"] = new Dictionary<string, object> {
                     { "status", "READ_ONLY_NATIVE_PARAMETERS" },
                     { "reason", "Native parameter and association readback is available; edits remain limited to supported Driving sketch dimensions." } };

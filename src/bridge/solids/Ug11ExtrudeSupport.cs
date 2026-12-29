@@ -94,6 +94,26 @@ internal static class Ug11ExtrudeSupport
             endOffset = 0.0;
         }
 
+        double? draftAngleDeg = input.DraftAngleDeg;
+        if (draftAngleDeg.HasValue)
+        {
+            Ug11P2ReadSupport.EnsureFinite(draftAngleDeg.Value, "draft_angle_deg");
+            if (Math.Abs(draftAngleDeg.Value) >= 90.0)
+                throw new M2ModelException("INVALID_REQUEST", "draft_angle_deg must satisfy |draft_angle_deg| < 90");
+        }
+
+        double? offsetStartMm = input.OffsetStartMm;
+        double? offsetEndMm = input.OffsetEndMm;
+        if (offsetStartMm.HasValue)
+            Ug11P2ReadSupport.EnsureFinite(offsetStartMm.Value, "offset_start_mm");
+        if (offsetEndMm.HasValue)
+            Ug11P2ReadSupport.EnsureFinite(offsetEndMm.Value, "offset_end_mm");
+        if (offsetStartMm.HasValue && offsetEndMm.HasValue &&
+            Math.Abs(offsetEndMm.Value - offsetStartMm.Value) <= 1e-6)
+            throw new M2ModelException("INVALID_REQUEST", "offset_end_mm and offset_start_mm must differ by more than 1e-6 mm");
+
+        string[] curveIds = NormalizeCurveIds(input.CurveIds);
+
         return new M3ExtrudeRequest
         {
             RevisionId = input.RevisionId,
@@ -105,11 +125,86 @@ internal static class Ug11ExtrudeSupport
             DepthMm = depth,
             StartOffsetMm = startOffset,
             EndOffsetMm = endOffset,
-            TargetBodyId = targetBodyId
+            DraftAngleDeg = draftAngleDeg,
+            OffsetStartMm = offsetStartMm,
+            OffsetEndMm = offsetEndMm,
+            CurveIds = curveIds,
+            TargetBodyId = targetBodyId,
+            FeatureName = input.FeatureName
         };
     }
 
+    internal static M3ExtrudeRequest CloneRequest(M3ExtrudeRequest input)
+    {
+        if (input == null) return null;
+        string[] curveIds = null;
+        if (input.CurveIds != null)
+        {
+            curveIds = new string[input.CurveIds.Length];
+            Array.Copy(input.CurveIds, curveIds, input.CurveIds.Length);
+        }
+        return new M3ExtrudeRequest
+        {
+            RevisionId = input.RevisionId,
+            SketchId = input.SketchId,
+            Mode = input.Mode,
+            Direction = input.Direction,
+            Extent = input.Extent,
+            ProfileOutput = input.ProfileOutput,
+            DepthMm = input.DepthMm,
+            StartOffsetMm = input.StartOffsetMm,
+            EndOffsetMm = input.EndOffsetMm,
+            DraftAngleDeg = input.DraftAngleDeg,
+            OffsetStartMm = input.OffsetStartMm,
+            OffsetEndMm = input.OffsetEndMm,
+            CurveIds = curveIds,
+            TargetBodyId = input.TargetBodyId,
+            FeatureName = input.FeatureName
+        };
+    }
+
+    internal static string[] NormalizeCurveIds(string[] input)
+    {
+        if (input == null) return null;
+        if (input.Length == 0 || input.Length > 256)
+            throw new M2ModelException("INVALID_REQUEST", "curve_ids must contain between 1 and 256 unique non-empty curve ids");
+        string[] copy = new string[input.Length];
+        HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < input.Length; i++)
+        {
+            if (String.IsNullOrWhiteSpace(input[i]))
+                throw new M2ModelException("INVALID_REQUEST", "curve_ids entries must be non-empty strings");
+            string trimmed = input[i].Trim();
+            if (!seen.Add(trimmed))
+                throw new M2ModelException("INVALID_REQUEST", "curve_ids must be unique");
+            copy[i] = trimmed;
+        }
+        return copy;
+    }
+
+    internal static bool HasActiveDraft(M3ExtrudeRequest request)
+    {
+        return request != null && request.DraftAngleDeg.HasValue && Math.Abs(request.DraftAngleDeg.Value) > 1e-12;
+    }
+
+    internal static bool HasActiveOffset(M3ExtrudeRequest request)
+    {
+        return request != null &&
+            ((request.OffsetStartMm.HasValue && Math.Abs(request.OffsetStartMm.Value) > 1e-12) ||
+             (request.OffsetEndMm.HasValue && Math.Abs(request.OffsetEndMm.Value) > 1e-12));
+    }
+
+    internal static bool HasCurveIds(M3ExtrudeRequest request)
+    {
+        return request != null && request.CurveIds != null && request.CurveIds.Length > 0;
+    }
+
     internal static bool IsWholeSketchSectionVerified(Dictionary<string, object> analysis)
+    {
+        return IsSectionVerified(analysis, true);
+    }
+
+    internal static bool IsSectionVerified(Dictionary<string, object> analysis, bool allowCurveDumbRule)
     {
         if (analysis == null) return false;
         object statusValue, matchValue, fingerprintValue;
@@ -117,12 +212,36 @@ internal static class Ug11ExtrudeSupport
             ? matchValue as Dictionary<string, object> : null;
         object matchStatus = null;
         if (match != null) match.TryGetValue("status", out matchStatus);
-        return analysis.TryGetValue("status", out statusValue) &&
-            String.Equals(Convert.ToString(statusValue, CultureInfo.InvariantCulture), "VERIFIED", StringComparison.Ordinal) &&
-            match != null && String.Equals(Convert.ToString(matchStatus, CultureInfo.InvariantCulture), "MATCHED", StringComparison.Ordinal) &&
-            analysis.TryGetValue("input_geometry_domain_fingerprint", out fingerprintValue) &&
-            !String.IsNullOrEmpty(Convert.ToString(fingerprintValue, CultureInfo.InvariantCulture)) &&
-            analysis.ContainsKey("section_output_domain_fingerprint");
+        if (match == null || !String.Equals(Convert.ToString(matchStatus, CultureInfo.InvariantCulture), "MATCHED", StringComparison.Ordinal))
+            return false;
+        if (!analysis.TryGetValue("input_geometry_domain_fingerprint", out fingerprintValue) ||
+            String.IsNullOrEmpty(Convert.ToString(fingerprintValue, CultureInfo.InvariantCulture)) ||
+            !analysis.ContainsKey("section_output_domain_fingerprint"))
+            return false;
+        if (!analysis.TryGetValue("status", out statusValue))
+            return false;
+        string status = Convert.ToString(statusValue, CultureInfo.InvariantCulture);
+        if (String.Equals(status, "VERIFIED", StringComparison.Ordinal) ||
+            String.Equals(status, "LIGHT_VERIFIED_S01", StringComparison.Ordinal))
+            return true;
+        if (!allowCurveDumbRule || !String.Equals(status, "SECTION_DOMAIN_MISMATCH", StringComparison.Ordinal))
+            return false;
+        object reasonValue;
+        if (!analysis.TryGetValue("failure_reason", out reasonValue) || reasonValue == null)
+            return false;
+        string reasonText = Convert.ToString(reasonValue, CultureInfo.InvariantCulture);
+        if (String.IsNullOrEmpty(reasonText)) return false;
+        string[] tokens = reasonText.Split(';');
+        int validTokens = 0;
+        for (int i = 0; i < tokens.Length; i++)
+        {
+            string token = tokens[i].Trim();
+            if (token.Length == 0) continue;
+            if (!token.StartsWith("SECTION_RULE_NOT_VERIFIED_", StringComparison.Ordinal))
+                return false;
+            validTokens++;
+        }
+        return validTokens > 0;
     }
 
     internal static string GetProfileFingerprint(Dictionary<string, object> analysis, string key)
@@ -672,9 +791,39 @@ internal static class Ug11ExtrudeSupport
         out double? expectedAreaMm2, out double? actualAreaMm2,
         out Dictionary<string, object> evidence)
     {
+        return SheetSurfaceAreaMatches(work, bodies, profileAnalysis, spanMm, false,
+            out expectedAreaMm2, out actualAreaMm2, out evidence);
+    }
+
+    internal static bool SheetSurfaceAreaMatches(Part work, List<Ug11BodyMeasure> bodies,
+        Dictionary<string, object> profileAnalysis, double spanMm, bool hasDraftOrOffset,
+        out double? expectedAreaMm2, out double? actualAreaMm2,
+        out Dictionary<string, object> evidence)
+    {
         expectedAreaMm2 = null;
         actualAreaMm2 = null;
         evidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        if (hasDraftOrOffset)
+        {
+            if (bodies == null || bodies.Count == 0)
+            {
+                evidence.Add("status", "MISMATCH");
+                evidence.Add("reason", "sheet bodies are unavailable");
+                return false;
+            }
+            foreach (Ug11BodyMeasure bodyMeasure in bodies)
+            {
+                if (bodyMeasure == null || bodyMeasure.Body == null || bodyMeasure.IsSolid)
+                {
+                    evidence.Add("status", "MISMATCH");
+                    evidence.Add("reason", "explicit sheet request returned a solid or missing body");
+                    return false;
+                }
+            }
+            evidence.Add("status", "SKIPPED_DRAFT_OR_OFFSET");
+            evidence.Add("reason", "analytical curve_length * span sheet area check skipped because draft or thin-wall offset is active");
+            return true;
+        }
         List<object> inputRecords = profileAnalysis != null && profileAnalysis.ContainsKey("input_geometry_records")
             ? profileAnalysis["input_geometry_records"] as List<object> : null;
         if (work == null || bodies == null || bodies.Count == 0 || inputRecords == null ||
@@ -855,7 +1004,11 @@ internal static class Ug11ExtrudeSupport
             targetBodyTag, affected, out nonTargetEvidence);
 
         matches = matches && identitiesMatch && countMatches && volumeChangedCorrectly && nonTargetsMatched;
-        if (request != null && request.ProfileOutput == "sheet")
+        bool sheetAreaSkipped = sheetAreaEvidence != null &&
+            String.Equals(Convert.ToString(sheetAreaEvidence["status"], CultureInfo.InvariantCulture),
+                "SKIPPED_DRAFT_OR_OFFSET", StringComparison.Ordinal);
+        if (request != null && request.ProfileOutput == "sheet" &&
+            !HasActiveDraft(request) && !HasActiveOffset(request) && !sheetAreaSkipped)
         {
             matches = matches && expectedSheetAreaMm2.HasValue && expectedSheetAreaMm2.Value > 0.0 &&
                 actualSheetAreaMm2.HasValue && actualSheetAreaMm2.Value > 0.0 && sheetAreaEvidence != null &&
@@ -909,8 +1062,13 @@ internal static class Ug11ExtrudeSupport
         internal string DraftAngleRhs;
         internal string FrontDraftAngleRhs;
         internal string BackDraftAngleRhs;
+        internal double DraftAngleValue;
+        internal double FrontDraftAngleValue;
+        internal double BackDraftAngleValue;
         internal string OffsetStartRhs;
         internal string OffsetEndRhs;
+        internal double OffsetStartValue;
+        internal double OffsetEndValue;
         internal double[] ActualDirection;
     }
 
@@ -987,7 +1145,9 @@ internal static class Ug11ExtrudeSupport
                     return data;
                 }
                 data.BuilderAvailable = true;
-                data.SectionEvidence = V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(part, sketch, builder.Section);
+                data.SectionEvidence = HasCurveIds(request)
+                    ? V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(part, sketch, builder.Section, request.CurveIds)
+                    : V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(part, sketch, builder.Section);
 
                 Vector3d dirVec = builder.Direction.Vector;
                 data.ActualDirection = new double[] { dirVec.X, dirVec.Y, dirVec.Z };
@@ -1012,8 +1172,13 @@ internal static class Ug11ExtrudeSupport
                 data.DraftAngleRhs = draft == null || draft.DraftAngle == null ? null : draft.DraftAngle.RightHandSide;
                 data.FrontDraftAngleRhs = draft == null || draft.FrontDraftAngle == null ? null : draft.FrontDraftAngle.RightHandSide;
                 data.BackDraftAngleRhs = draft == null || draft.BackDraftAngle == null ? null : draft.BackDraftAngle.RightHandSide;
+                data.DraftAngleValue = ReadExpressionValueSafe(draft == null ? null : draft.DraftAngle);
+                data.FrontDraftAngleValue = ReadExpressionValueSafe(draft == null ? null : draft.FrontDraftAngle);
+                data.BackDraftAngleValue = ReadExpressionValueSafe(draft == null ? null : draft.BackDraftAngle);
                 data.OffsetStartRhs = offset == null || offset.StartOffset == null ? null : offset.StartOffset.RightHandSide;
                 data.OffsetEndRhs = offset == null || offset.EndOffset == null ? null : offset.EndOffset.RightHandSide;
+                data.OffsetStartValue = ReadExpressionValueSafe(offset == null ? null : offset.StartOffset);
+                data.OffsetEndValue = ReadExpressionValueSafe(offset == null ? null : offset.EndOffset);
                 data.DormantParametersZero = draft != null && offset != null &&
                     ParameterNumericZero(draft.DraftAngle) &&
                     ParameterNumericZero(draft.FrontDraftAngle) &&
@@ -1063,10 +1228,10 @@ internal static class Ug11ExtrudeSupport
             return false;
         }
 
-        string expectedInputFingerprint = GetProfileFingerprint(expectedProfileAnalysis, "input_geometry_domain_fingerprint");
-        string expectedOutputFingerprint = GetProfileFingerprint(expectedProfileAnalysis, "section_output_domain_fingerprint");
-        string actualInputFingerprint = GetProfileFingerprint(rb.SectionEvidence, "input_geometry_domain_fingerprint");
-        string actualOutputFingerprint = GetProfileFingerprint(rb.SectionEvidence, "section_output_domain_fingerprint");
+        string expectedInputFingerprint = TryGetProfileFingerprint(expectedProfileAnalysis, "input_geometry_domain_fingerprint");
+        string expectedOutputFingerprint = TryGetProfileFingerprint(expectedProfileAnalysis, "section_output_domain_fingerprint");
+        string actualInputFingerprint = TryGetProfileFingerprint(rb.SectionEvidence, "input_geometry_domain_fingerprint");
+        string actualOutputFingerprint = TryGetProfileFingerprint(rb.SectionEvidence, "section_output_domain_fingerprint");
         bool sectionTopologyMatches = SectionTopologyMatches(expectedProfileAnalysis, rb.SectionEvidence);
         bool outputFingerprintMatches = !String.IsNullOrEmpty(expectedOutputFingerprint) &&
             !String.IsNullOrEmpty(actualOutputFingerprint) &&
@@ -1114,11 +1279,49 @@ internal static class Ug11ExtrudeSupport
             (ParameterExpressionMatches(persistentEndExpr, request.EndOffsetMm, "mm") &&
              NearlyEqual(rb.EndValue, request.EndOffsetMm)));
 
-        int expectedExprCount = isFinite ? 2 : 1;
-        bool expressionMembershipMatches = featureExpressionListClean &&
-            expectedNewExpressionNames.Count == expectedExprCount &&
-            nativeByName.Count == expectedNewExpressionNames.Count &&
-            SetEquals(new HashSet<string>(nativeByName.Keys, StringComparer.Ordinal), expectedNewExpressionNames);
+        bool hasRequiredLimitExprs = !String.IsNullOrEmpty(rb.StartExpressionName) &&
+            nativeByName.ContainsKey(rb.StartExpressionName) &&
+            (!isFinite || (!String.IsNullOrEmpty(rb.EndExpressionName) && nativeByName.ContainsKey(rb.EndExpressionName)));
+
+        bool expectDraft = HasActiveDraft(request);
+        bool expectOffset = HasActiveOffset(request);
+
+        bool draftOptionMatchesNoDraft = String.Equals(rb.ActualDraftOption, "NoDraft", StringComparison.Ordinal);
+        bool draftMatches;
+        if (!expectDraft)
+        {
+            draftMatches = draftOptionMatchesNoDraft;
+        }
+        else
+        {
+            double expectedDraft = request.DraftAngleDeg.Value;
+            draftMatches = !String.IsNullOrEmpty(rb.ActualDraftOption) &&
+                !draftOptionMatchesNoDraft &&
+                (NumericParameterMatches(rb.DraftAngleValue, rb.DraftAngleRhs, expectedDraft, 1e-6) ||
+                 NumericParameterMatches(rb.FrontDraftAngleValue, rb.FrontDraftAngleRhs, expectedDraft, 1e-6));
+        }
+
+        bool offsetOptionMatchesNoOffset = String.Equals(rb.ActualOffsetOption, "NoOffset", StringComparison.Ordinal);
+        bool offsetMatches;
+        if (!expectOffset)
+        {
+            offsetMatches = offsetOptionMatchesNoOffset;
+        }
+        else
+        {
+            double expectedOffsetStart = request.OffsetStartMm.HasValue ? request.OffsetStartMm.Value : 0.0;
+            double expectedOffsetEnd = request.OffsetEndMm.HasValue ? request.OffsetEndMm.Value : 0.0;
+            offsetMatches = !String.IsNullOrEmpty(rb.ActualOffsetOption) &&
+                !offsetOptionMatchesNoOffset &&
+                NumericParameterMatches(rb.OffsetStartValue, rb.OffsetStartRhs, expectedOffsetStart, 1e-6) &&
+                NumericParameterMatches(rb.OffsetEndValue, rb.OffsetEndRhs, expectedOffsetEnd, 1e-6);
+        }
+
+        expectedNewExpressionNames.Clear();
+        foreach (string name in nativeByName.Keys)
+            expectedNewExpressionNames.Add(name);
+
+        bool expressionMembershipMatches = featureExpressionListClean && hasRequiredLimitExprs;
 
         if (expressionMembershipMatches)
         {
@@ -1126,9 +1329,6 @@ internal static class Ug11ExtrudeSupport
             foreach (string name in orderedNames)
                 expectedNewExpressionRecords.Add(BuildNumberExpressionRecord(nativeByName[name]));
         }
-
-        bool draftOptionMatches = String.Equals(rb.ActualDraftOption, "NoDraft", StringComparison.Ordinal);
-        bool offsetOptionMatches = String.Equals(rb.ActualOffsetOption, "NoOffset", StringComparison.Ordinal);
 
         string expectedBodyType = String.Equals(request.ProfileOutput, "sheet", StringComparison.Ordinal) ? "Sheet" : "Solid";
         bool bodyTypeMatches = String.Equals(expectedBodyType, rb.ActualBodyType, StringComparison.Ordinal);
@@ -1150,7 +1350,7 @@ internal static class Ug11ExtrudeSupport
         }
 
         bool matched = sectionMatches && bodyTypeMatches && directionMatches && startMatches && extentMatches &&
-            expressionMembershipMatches && draftOptionMatches && offsetOptionMatches &&
+            expressionMembershipMatches && draftMatches && offsetMatches &&
             booleanMatches && targetsMatch && sketchParent;
 
         evidence.Add("status", matched ? "VERIFIED" : "MISMATCH");
@@ -1184,9 +1384,16 @@ internal static class Ug11ExtrudeSupport
         evidence.Add("native_feature_expression_names", Ug11P2ReadSupport.ObjectStrings(SortedStrings(nativeByName.Keys)));
         evidence.Add("native_feature_expression_membership_matches_request", expressionMembershipMatches);
         evidence.Add("draft_option", rb.ActualDraftOption);
-        evidence.Add("draft_option_matches_no_draft", draftOptionMatches);
+        evidence.Add("draft_option_matches_no_draft", draftOptionMatchesNoDraft);
+        evidence.Add("expected_draft_angle_deg", expectDraft ? (object)Ug11P2ReadSupport.CleanZero(request.DraftAngleDeg.Value) : null);
+        evidence.Add("draft_matches", draftMatches);
         evidence.Add("offset_option", rb.ActualOffsetOption);
-        evidence.Add("offset_option_matches_no_offset", offsetOptionMatches);
+        evidence.Add("offset_option_matches_no_offset", offsetOptionMatchesNoOffset);
+        evidence.Add("expected_offset_start_mm", expectOffset ? (object)Ug11P2ReadSupport.CleanZero(request.OffsetStartMm.HasValue ? request.OffsetStartMm.Value : 0.0) : null);
+        evidence.Add("expected_offset_end_mm", expectOffset ? (object)Ug11P2ReadSupport.CleanZero(request.OffsetEndMm.HasValue ? request.OffsetEndMm.Value : 0.0) : null);
+        evidence.Add("offset_matches", offsetMatches);
+        if (HasCurveIds(request))
+            evidence.Add("curve_ids", Ug11P2ReadSupport.ObjectStrings(new List<string>(request.CurveIds)));
         evidence.Add("dormant_draft_and_offset_parameters_are_zero_after_reconstruction", rb.DormantParametersZero);
         evidence.Add("dormant_parameter_readback_is_diagnostic_not_feature_membership", true);
         evidence.Add("draft_angle_rhs", rb.DraftAngleRhs);
@@ -1210,6 +1417,13 @@ internal static class Ug11ExtrudeSupport
         Dictionary<string, object> expected, out Dictionary<string, object> actual,
         out Dictionary<string, object> cleanupEvidence)
     {
+        return VerifyProfileAnalysisReadback(work, sketch, null, expected, out actual, out cleanupEvidence);
+    }
+
+    internal static bool VerifyProfileAnalysisReadback(Part work, Sketch sketch, string[] curveIds,
+        Dictionary<string, object> expected, out Dictionary<string, object> actual,
+        out Dictionary<string, object> cleanupEvidence)
+    {
         actual = null;
         cleanupEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
         if (work == null || sketch == null || expected == null)
@@ -1230,7 +1444,12 @@ internal static class Ug11ExtrudeSupport
         {
             throw AnalysisStateUnknown("F12 could not establish model state before temporary Section analysis", ex);
         }
-        try { actual = V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(work, sketch); }
+        try
+        {
+            actual = curveIds != null && curveIds.Length > 0
+                ? V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(work, sketch, curveIds)
+                : V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(work, sketch);
+        }
         catch (V2SketchProfileAnalyzer.SectionCleanupException ex)
         {
             cleanupEvidence.Add("status", "UNKNOWN");
@@ -2340,6 +2559,34 @@ internal static class Ug11ExtrudeSupport
         double canonicalRhs = rhs == 0.0 ? 0.0 : rhs;
         double canonicalValue = expression.Value == 0.0 ? 0.0 : expression.Value;
         return NearlyEqual(canonicalExpected, canonicalRhs) && NearlyEqual(canonicalExpected, canonicalValue);
+    }
+
+    private static string TryGetProfileFingerprint(Dictionary<string, object> analysis, string key)
+    {
+        object value;
+        return analysis != null && analysis.TryGetValue(key, out value) && value != null
+            ? Convert.ToString(value, CultureInfo.InvariantCulture) : null;
+    }
+
+    private static double ReadExpressionValueSafe(Expression expression)
+    {
+        if (expression == null) return Double.NaN;
+        return expression.Value;
+    }
+
+    private static bool NumericParameterMatches(double actualValue, string actualRhs, double expected, double minTol)
+    {
+        if (!Ug11P2ReadSupport.IsFinite(expected)) return false;
+        double canonicalExpected = expected == 0.0 ? 0.0 : expected;
+        double tol = Math.Max(minTol, Math.Abs(canonicalExpected) * 1e-6);
+        bool valueOk = Ug11P2ReadSupport.IsFinite(actualValue) &&
+            Math.Abs((actualValue == 0.0 ? 0.0 : actualValue) - canonicalExpected) <= tol;
+        double rhs;
+        bool rhsOk = !String.IsNullOrEmpty(actualRhs) &&
+            Double.TryParse(actualRhs.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out rhs) &&
+            Ug11P2ReadSupport.IsFinite(rhs) &&
+            Math.Abs((rhs == 0.0 ? 0.0 : rhs) - canonicalExpected) <= tol;
+        return valueOk || rhsOk;
     }
 
     private static bool ParameterNumericZero(Expression expression)

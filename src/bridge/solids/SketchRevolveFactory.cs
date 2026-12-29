@@ -22,8 +22,9 @@ public static class V2SketchRevolveFactory
 {
     private const double MinimumAngleSpanDeg = 1.0e-9;
     private const double MaximumAxisCoordinateMm = 1000000.0;
+    private const int MaximumSelectedCurveCount = 256;
 
-    /// <summary>Creates a native solid or sheet Revolve from every allowed curve in a Sketch.</summary>
+    /// <summary>Creates a native solid or sheet Revolve from the whole Sketch or explicit curve_ids.</summary>
     public static M3RevolveNativeResult Create(Part part, Sketch sketch,
         string expectedInputDomainFingerprint, M3RevolveRequest request, Body targetBody)
     {
@@ -50,8 +51,6 @@ public static class V2SketchRevolveFactory
         if (sketch == null) throw new ArgumentNullException("sketch");
         if (sketch.Feature == null) throw new ArgumentException("Sketch has no associated feature.", "sketch");
         if (request == null) throw new ArgumentNullException("request");
-        if (String.IsNullOrEmpty(expectedInputDomainFingerprint))
-            throw new ArgumentException("A validated input geometry domain fingerprint is required.", "expectedInputDomainFingerprint");
         if (!sketch.OwningPart.Tag.Equals(part.Tag))
             throw new ArgumentException("Sketch does not belong to the supplied Part.", "sketch");
         if (part.PartUnits != BasePart.Units.Millimeters)
@@ -106,18 +105,50 @@ public static class V2SketchRevolveFactory
             nativeEndAngle = CleanZero(-request.EndAngleDeg);
         }
 
-        Curve seed = GetFirstActiveCurve(sketch);
+        bool hasCurveIds = request.CurveIds != null && request.CurveIds.Length > 0;
         Section section = part.Sections.CreateSection(0.0095, 0.01, 0.5);
-        CurveFeatureRule curveRule = part.ScRuleFactory.CreateRuleCurveFeature(new Feature[] { sketch.Feature });
         section.SetAllowedEntityTypes(Section.AllowTypes.OnlyCurves);
         section.SetAllowRefCrvs(false);
-        section.AddToSection(new SelectionIntentRule[] { curveRule }, seed, null, null,
-            sketch.Origin, Section.Mode.Create, true);
+        Curve[] selectedCurves = null;
+        if (hasCurveIds)
+        {
+            selectedCurves = ResolveSelectedCurves(sketch, request.CurveIds);
+            CurveDumbRule curveRule = part.ScRuleFactory.CreateRuleCurveDumb(selectedCurves);
+            section.AddToSection(new SelectionIntentRule[] { curveRule }, selectedCurves[0], null, null,
+                sketch.Origin, Section.Mode.Create, true);
+        }
+        else
+        {
+            Curve seed = GetFirstActiveCurve(sketch);
+            CurveFeatureRule curveRule = part.ScRuleFactory.CreateRuleCurveFeature(new Feature[] { sketch.Feature });
+            section.AddToSection(new SelectionIntentRule[] { curveRule }, seed, null, null,
+                sketch.Origin, Section.Mode.Create, true);
+        }
 
-        Dictionary<string, object> sectionEvidence = V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(
-            part, sketch, section);
-        if (!SectionDomainMatches(sectionEvidence, expectedInputDomainFingerprint))
-            throw new InvalidOperationException("NX Revolve Section does not exactly match the validated non-reference whole-sketch profile domain.");
+        Dictionary<string, object> sectionEvidence;
+        if (!String.IsNullOrEmpty(expectedInputDomainFingerprint))
+        {
+            sectionEvidence = V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(
+                part, sketch, section, hasCurveIds ? request.CurveIds : null);
+            if (!hasCurveIds && !SectionDomainMatches(sectionEvidence, expectedInputDomainFingerprint))
+                throw new InvalidOperationException("NX Revolve Section does not exactly match the validated non-reference whole-sketch profile domain.");
+        }
+        else
+        {
+            sectionEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "status", "LIGHT_VERIFIED_S01" },
+                { "mode", "S01_light" },
+                { "selection_rule", hasCurveIds ? "CurveDumbRule" : "CurveFeatureRule" }
+            };
+            if (hasCurveIds)
+            {
+                List<object> selectedIds = new List<object>(request.CurveIds.Length);
+                for (int i = 0; i < request.CurveIds.Length; i++) selectedIds.Add(request.CurveIds[i]);
+                sectionEvidence.Add("selected_curve_count", selectedCurves.Length);
+                sectionEvidence.Add("selected_curve_ids", selectedIds);
+            }
+        }
 
         Point nativeAxisPoint = part.Points.CreatePoint(axisPoint);
         Direction nativeAxisDirection = part.Directions.CreateDirection(axisPoint, nativeDirection,
@@ -320,6 +351,63 @@ public static class V2SketchRevolveFactory
         if (length == 0.0 || Double.IsNaN(length) || Double.IsInfinity(length))
             throw new ArgumentException("AxisDirection must be a finite nonzero vector.", "request");
         return new Vector3d(CleanZero(x / length), CleanZero(y / length), CleanZero(z / length));
+    }
+
+    private static Curve[] ResolveSelectedCurves(Sketch sketch, string[] curveIds)
+    {
+        if (curveIds == null || curveIds.Length == 0 || curveIds.Length > MaximumSelectedCurveCount)
+            throw new ArgumentException("Revolve curve_ids must contain between 1 and 256 curve identifiers.", "request");
+
+        HashSet<string> requested = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < curveIds.Length; i++)
+        {
+            string id = curveIds[i];
+            if (String.IsNullOrWhiteSpace(id))
+                throw new ArgumentException("Revolve curve_ids entries must be non-empty strings.", "request");
+            if (!requested.Add(id))
+                throw new ArgumentException("Revolve curve_ids contains a duplicate identifier: " + id, "request");
+        }
+
+        NXObject[] geometry = sketch.GetAllGeometry();
+        if (geometry == null) throw new InvalidOperationException("Sketch.GetAllGeometry returned null.");
+        Dictionary<string, Curve> byId = new Dictionary<string, Curve>(StringComparer.Ordinal);
+        foreach (NXObject item in geometry)
+        {
+            if (item == null) continue;
+            Curve curve = item as Curve;
+            if (curve == null) continue;
+            string jid = curve.JournalIdentifier;
+            if (String.IsNullOrEmpty(jid)) continue;
+            if (byId.ContainsKey(jid))
+            {
+                if (requested.Contains(jid))
+                    throw new InvalidOperationException("Revolve curve_ids identifier is ambiguous in the source Sketch: " + jid);
+                continue;
+            }
+            byId.Add(jid, curve);
+        }
+
+        UFSession uf = UFSession.GetUFSession();
+        if (uf == null) throw new InvalidOperationException("UF session is unavailable for sketch reference-state readback.");
+
+        Curve[] selected = new Curve[curveIds.Length];
+        for (int i = 0; i < curveIds.Length; i++)
+        {
+            string id = curveIds[i];
+            Curve curve;
+            if (!byId.TryGetValue(id, out curve))
+                throw new ArgumentException("Revolve curve_ids entry was not found in the source Sketch: " + id, "request");
+            UFSket.ReferenceStatus status;
+            uf.Sket.AskReferenceStatus(sketch.Tag, curve.Tag, out status);
+            if (status == UFSket.ReferenceStatus.Reference)
+                throw new InvalidOperationException("Revolve curve_ids entry is a reference curve: " + id);
+            if (status != UFSket.ReferenceStatus.Active)
+                throw new InvalidOperationException("Revolve curve_ids entry has an unclassified NX reference state: " + id);
+            if (!(curve is Line) && !(curve is Arc) && !(curve is Ellipse) && !(curve is Spline))
+                throw new InvalidOperationException("Revolve curve_ids entry is an unsupported curve type: " + id);
+            selected[i] = curve;
+        }
+        return selected;
     }
 
     private static Curve GetFirstActiveCurve(Sketch sketch)

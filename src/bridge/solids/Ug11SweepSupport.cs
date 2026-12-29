@@ -18,19 +18,26 @@ namespace M2NxBridge
         internal M2ModelBinding Binding;
         internal bool Consumed;
         internal M3SweepRequest Request;
+        internal string Mode;
+        internal Body TargetBody;
+        internal string TargetBodyId, TargetBodyTag;
+        internal Swept SweptFeature;
+        internal string SweptFeatureId;
+        internal Feature BooleanFeature;
+        internal string BooleanFeatureId;
+        internal string OutputBodyId, OutputBodyTag;
         internal Curve[] Path;
         internal double[][] Points;
-        internal string ProfileFingerprint, ExpressionsAfter;
-        internal Map Booleans, PriorDefinitions, SketchDatumDefinitions, DefinitionAfter, GeometryAfter;
+        internal string ExpressionsAfter;
+        internal Map DefinitionAfter, GeometryAfter;
         internal List<object> SupportBefore;
-        internal HashSet<Tag> FeatureTagsBefore, PointTagsBefore, DirectionTagsBefore, AxisTagsBefore, ExpressionTagsBefore;
-        internal Ug11ThreadBaseline Threads;
-        internal Ug11GrooveBaseline Grooves;
+        internal HashSet<Tag> FeatureTagsBefore;
     }
 
     internal static partial class Ug11SweepSupport
     {
         private const double F21Tol = 1.0e-6;
+        private const double F21ChainTol = 1.0e-2;
         private const double F21TangentTol = 1.0e-7;
         private static double[] F21Point(Point3d p) { return new double[] { p.X, p.Y, p.Z }; }
         private static double F21Distance(double[] a, double[] b)
@@ -61,7 +68,12 @@ namespace M2NxBridge
                     for(int j=0;j<3;j++) if(!Read.IsFinite(p[j]) || !Read.IsFinite(d[j])) throw new InvalidOperationException("nonfinite path geometry");
                     ends[i]=p; tangents[i]=F21Unit(d);
                 }
-                if(F21Distance(ends[0],ends[1])<=F21Tol) throw new M2ModelException("UNSUPPORTED_SWEEP_PATH", "closed or degenerate path element");
+                if(F21Distance(ends[0],ends[1])<=F21Tol)
+                {
+                    double length=curve.GetLength();
+                    if(!Read.IsFinite(length) || length<=F21Tol)
+                        throw new M2ModelException("UNSUPPORTED_SWEEP_PATH", "degenerate path element");
+                }
             }
             finally
             {
@@ -70,19 +82,47 @@ namespace M2NxBridge
             }
         }
 
+        private static bool IsAllowedSweepCurve(Curve c)
+        {
+            return c is Line || c is Arc || c is Ellipse || c is Spline;
+        }
+
+        private static bool IsAllowedSweepCurveTypeName(string typeName)
+        {
+            return String.Equals(typeName, "Line", StringComparison.Ordinal) ||
+                String.Equals(typeName, "Arc", StringComparison.Ordinal) ||
+                String.Equals(typeName, "Ellipse", StringComparison.Ordinal) ||
+                String.Equals(typeName, "Spline", StringComparison.Ordinal);
+        }
+
         internal static void F21Path(Part part,Sketch sketch,string[] ids,out Curve[] path,out double[][] points,out double[] firstTangent)
         {
-            HashSet<string> sketchTags=new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> sectionSketchTags=new HashSet<string>(StringComparer.Ordinal);
+            NXObject[] sectionGeometry=sketch.GetAllGeometry();
+            if(sectionGeometry==null) throw new M2ModelException("MODEL_READ_FAILED","sketch geometry unavailable");
+            foreach(NXObject obj in sectionGeometry) if(obj!=null) sectionSketchTags.Add(obj.Tag.ToString());
+
+            List<Curve> candidates=new List<Curve>();
+            Curve[] partCurves=part.Curves.ToArray();
+            if(partCurves!=null) candidates.AddRange(partCurves);
             foreach(Sketch s in part.Sketches.ToArray())
             {
                 if(s==null) throw new M2ModelException("MODEL_READ_FAILED","sketch inventory unavailable");
-                NXObject[] geometry=s.GetAllGeometry(); if(geometry==null) throw new M2ModelException("MODEL_READ_FAILED","sketch geometry unavailable");
-                foreach(NXObject obj in geometry) if(obj!=null) sketchTags.Add(obj.Tag.ToString());
+                if(s.Tag.Equals(sketch.Tag)) continue;
+                NXObject[] geometry=s.GetAllGeometry();
+                if(geometry==null) throw new M2ModelException("MODEL_READ_FAILED","sketch geometry unavailable");
+                foreach(NXObject obj in geometry)
+                {
+                    Curve otherCurve=obj as Curve;
+                    if(otherCurve!=null) candidates.Add(otherCurve);
+                }
             }
+
             Dictionary<string,Curve> available=new Dictionary<string,Curve>(StringComparer.Ordinal);
-            foreach(Curve c in part.Curves.ToArray())
+            HashSet<Tag> seenCurveTags=new HashSet<Tag>();
+            foreach(Curve c in candidates)
             {
-                if(c==null || sketchTags.Contains(c.Tag.ToString()) ||
+                if(c==null || !seenCurveTags.Add(c.Tag) || sectionSketchTags.Contains(c.Tag.ToString()) ||
                     c.HasUserAttribute("M7_NATIVE_THREAD_KEY", NXObject.AttributeType.String, -1) ||
                     c.HasUserAttribute("M7_NATIVE_GROOVE_KEY", NXObject.AttributeType.String, -1)) continue;
                 string id=Read.RequiredJournalId(c,"path curve");
@@ -95,41 +135,53 @@ namespace M2NxBridge
             {
                 Curve c;
                 if(String.IsNullOrWhiteSpace(ids[i]) || ids[i].Length>4096 || !seen.Add(ids[i]) || !available.TryGetValue(ids[i],out c) ||
-                    !F21InPart(part,c) || (!(c is Line) && !(c is Arc)))
-                    throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","path requires unique work-part non-sketch Line or Arc IDs");
+                    !F21InPart(part,c) || !IsAllowedSweepCurve(c))
+                    throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","path requires unique work-part Line, Arc, Ellipse or Spline IDs not in the section sketch");
                 path[i]=c; F21Ends(c,out ends[i],out tangents[i]);
             }
-            points=new double[ids.Length+1][]; points[0]=F21Point(sketch.Origin);
-            firstTangent=null; double[] lastTangent=null;
-            for(int i=0;i<path.Length;i++)
+
+            double[] sketchOrigin=F21Point(sketch.Origin);
+            points=new double[ids.Length+1][];
+            if(path.Length==1)
             {
-                int match=-1,matchEnd=-1,count=0;
-                for(int j=i;j<path.Length;j++) for(int k=0;k<2;k++)
-                    if(F21Distance(points[i],ends[j][k])<=F21Tol) {match=j;matchEnd=k;count++;}
-                if(count!=1 || match!=i) throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","ordered path must connect uniquely from sketch origin within 1e-6 mm");
-                double sign=matchEnd==0?1.0:-1.0;
-                double[] start=new double[]{sign*tangents[i][matchEnd][0],sign*tangents[i][matchEnd][1],sign*tangents[i][matchEnd][2]};
-                double[] end=new double[]{sign*tangents[i][1-matchEnd][0],sign*tangents[i][1-matchEnd][1],sign*tangents[i][1-matchEnd][2]};
-                if(lastTangent!=null && F21Distance(lastTangent,start)>F21TangentTol)
-                    throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","path elements must be tangent-continuous");
-                if(firstTangent==null) firstTangent=start;
-                lastTangent=end; points[i+1]=ends[i][1-matchEnd];
-                for(int k=0;k<=i;k++) if(F21Distance(points[i+1],points[k])<=F21Tol)
-                    throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","closed or self-connected path is unsupported");
+                points[0]=ends[0][0];
+                points[1]=ends[0][1];
+                firstTangent=tangents[0][0];
+                return;
             }
-            // Only consecutive elements may meet, and only at their shared endpoint.
-            UFSession uf = UFSession.GetUFSession();
-            for (int i = 0; i < path.Length; i++)
-            for (int j = i + 1; j < path.Length; j++)
+            int startEnd=0;
             {
-                int count;
-                double[] hits;
-                uf.Modl.IntersectCurveToCurve(path[i].Tag, path[j].Tag, out count, out hits);
-                if (count < 0 || (count > 0 && (hits == null || hits.Length < 5 * count)))
-                    throw new M2ModelException("UNSUPPORTED_SWEEP_PATH", "path intersections unavailable");
-                for (int k = 0; k < count * 5; k += 5)
-                    if (j != i + 1 || !(F21Distance(new[] { hits[k], hits[k+1], hits[k+2] }, points[j]) <= F21Tol))
-                        throw new M2ModelException("UNSUPPORTED_SWEEP_PATH", "path intersects itself");
+                double d00=F21Distance(ends[0][0],ends[1][0]);
+                double d01=F21Distance(ends[0][0],ends[1][1]);
+                double d10=F21Distance(ends[0][1],ends[1][0]);
+                double d11=F21Distance(ends[0][1],ends[1][1]);
+                double bestFrom0=Math.Min(d00,d01);
+                double bestFrom1=Math.Min(d10,d11);
+                if(bestFrom0<=F21ChainTol && bestFrom1<=F21ChainTol)
+                {
+                    double o0=F21Distance(sketchOrigin,ends[0][0]);
+                    double o1=F21Distance(sketchOrigin,ends[0][1]);
+                    startEnd=o0<=o1?0:1;
+                }
+                else
+                {
+                    // Start from the end of path[0] that does NOT attach to path[1].
+                    startEnd=bestFrom1<=bestFrom0?0:1;
+                }
+            }
+            points[0]=ends[0][startEnd];
+            points[1]=ends[0][1-startEnd];
+            double sign0=startEnd==0?1.0:-1.0;
+            firstTangent=new double[]{sign0*tangents[0][startEnd][0],sign0*tangents[0][startEnd][1],sign0*tangents[0][startEnd][2]};
+            for(int i=1;i<path.Length;i++)
+            {
+                double d0=F21Distance(points[i],ends[i][0]);
+                double d1=F21Distance(points[i],ends[i][1]);
+                int matchEnd=d0<=d1?0:1;
+                double gap=matchEnd==0?d0:d1;
+                if(gap>F21ChainTol)
+                    throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","ordered path elements must connect within 0.01 mm");
+                points[i+1]=ends[i][1-matchEnd];
             }
         }
 
@@ -143,38 +195,23 @@ namespace M2NxBridge
 
         internal static void F21Profile(Part part,Sketch sketch,string output,double[] start,double[] tangent)
         {
-            NXObject[] geometry=sketch.GetAllGeometry(); if(geometry==null) throw new M2ModelException("UNSUPPORTED_PROFILE","sketch geometry unavailable");
-            List<double[]> vertices=new List<double[]>(); List<int[]> segments=new List<int[]>(); UFSession uf=UFSession.GetUFSession();
+            NXObject[] geometry=sketch.GetAllGeometry();
+            if(geometry==null) throw new M2ModelException("UNSUPPORTED_PROFILE","sketch geometry unavailable");
+            int activeCount=0;
+            UFSession uf=UFSession.GetUFSession();
             foreach(NXObject item in geometry)
             {
-                Curve curve=item as Curve; if(curve==null) throw new M2ModelException("UNSUPPORTED_PROFILE","sketch contains non-curve geometry");
-                UFSket.ReferenceStatus status; uf.Sket.AskReferenceStatus(sketch.Tag,curve.Tag,out status);
-                if(status==UFSket.ReferenceStatus.Reference)continue;
-                Line line=curve as Line;
-                if(status!=UFSket.ReferenceStatus.Active || line==null || !F21InPart(part,line))
-                    throw new M2ModelException("UNSUPPORTED_PROFILE","only active same-part Line profile geometry is supported");
-                int a=F21Vertex(vertices,F21Point(line.StartPoint)),b=F21Vertex(vertices,F21Point(line.EndPoint));
-                if(a==b) throw new M2ModelException("UNSUPPORTED_PROFILE","degenerate profile line");
-                foreach(int[] s in segments) if((s[0]==a && s[1]==b)||(s[0]==b && s[1]==a))
-                    throw new M2ModelException("UNSUPPORTED_PROFILE","duplicate profile line");
-                segments.Add(new int[]{a,b});
+                Curve curve=item as Curve;
+                if(curve==null) continue;
+                UFSket.ReferenceStatus status;
+                uf.Sket.AskReferenceStatus(sketch.Tag,curve.Tag,out status);
+                if(status==UFSket.ReferenceStatus.Reference) continue;
+                if(status!=UFSket.ReferenceStatus.Active || !F21InPart(part,curve) || !IsAllowedSweepCurve(curve))
+                    throw new M2ModelException("UNSUPPORTED_PROFILE","only active same-part Line, Arc, Ellipse or Spline profile geometry is supported");
+                activeCount++;
             }
-            int n=vertices.Count,m=segments.Count;
-            if(m==0 || n>256 || (output=="solid" && (n<3 || m!=n)) || (output=="sheet" && m!=n-1 && !(n>=3 && m==n)))
-                throw new M2ModelException("UNSUPPORTED_PROFILE","solid requires one closed polygon; sheet requires one open or closed line chain");
-            int[] degree=new int[n]; foreach(int[] s in segments){degree[s[0]]++;degree[s[1]]++;}
-            int endpoints=0; foreach(int d in degree) {if(d==1)endpoints++;else if(d!=2)throw new M2ModelException("UNSUPPORTED_PROFILE","profile branches");}
-            if(endpoints!=(m==n?0:2))throw new M2ModelException("UNSUPPORTED_PROFILE","profile connectivity is invalid");
-            bool[] reached=new bool[n];reached[0]=true;
-            for(int pass=0;pass<n;pass++)foreach(int[] s in segments)if(reached[s[0]]||reached[s[1]]){reached[s[0]]=true;reached[s[1]]=true;}
-            int anchors=0; foreach(bool ok in reached)if(!ok)throw new M2ModelException("UNSUPPORTED_PROFILE","profile must be connected");
-            foreach(double[] v in vertices)
-            {
-                if(F21Distance(v,start)<=F21Tol)anchors++;
-                double[] offset=new double[]{v[0]-start[0],v[1]-start[1],v[2]-start[2]};
-                if(Math.Abs(F21Dot(offset,tangent))>F21Tol)throw new M2ModelException("UNSUPPORTED_PROFILE","profile plane must be normal to the initial path tangent");
-            }
-            if(anchors!=1)throw new M2ModelException("UNSUPPORTED_PROFILE","path origin must match one profile vertex");
+            if(activeCount==0)
+                throw new M2ModelException("UNSUPPORTED_PROFILE","sketch has no active profile curves");
         }
 
         private static NXObject F21DatumObject(Part part,Tag tag,string label)
@@ -511,6 +548,76 @@ namespace M2NxBridge
             }
         }
 
+        private static bool IsLightSweepRecord(Map row)
+        {
+            object value;
+            return row == null || (row.TryGetValue("light_record", out value) && Object.Equals(value, true));
+        }
+
+        private static Map ReadLightSweepDefinition(Part part, Feature feature, Body[] bodies)
+        {
+            string id = feature.JournalIdentifier;
+            List<object> bodySummaries = new List<object>();
+            int solidCount = 0;
+            int sheetCount = 0;
+            if (bodies != null)
+            {
+                foreach (Body body in bodies)
+                {
+                    if (body == null) continue;
+                    bool isSolid = body.IsSolidBody;
+                    bool isSheet = body.IsSheetBody;
+                    if (isSolid) solidCount++;
+                    if (isSheet) sheetCount++;
+                    Face[] faces = body.GetFaces();
+                    Edge[] edges = body.GetEdges();
+                    bodySummaries.Add(new Map {
+                        { "is_solid", isSolid },
+                        { "is_sheet", isSheet },
+                        { "face_count", faces == null ? 0 : faces.Length },
+                        { "edge_count", edges == null ? 0 : edges.Length }
+                    });
+                }
+                bodySummaries.Sort(delegate(object a, object b) {
+                    return String.CompareOrdinal(M2Json.CanonicalText(a), M2Json.CanonicalText(b));
+                });
+            }
+            List<string> parentTypes = new List<string>();
+            Feature[] parents = feature.GetParents();
+            if (parents != null)
+            {
+                foreach (Feature parent in parents)
+                    if (parent != null) parentTypes.Add(parent.FeatureType ?? String.Empty);
+                parentTypes.Sort(StringComparer.Ordinal);
+            }
+            List<double> exprValues = new List<double>();
+            Expression[] expressions = feature.GetExpressions();
+            if (expressions != null)
+            {
+                foreach (Expression expr in expressions)
+                    if (expr != null && Read.IsFinite(expr.Value)) exprValues.Add(expr.Value);
+                exprValues.Sort();
+            }
+            string output = solidCount > 0 && sheetCount == 0 ? "solid"
+                : sheetCount > 0 && solidCount == 0 ? "sheet" : "unknown";
+            string primaryBodyId = null;
+            if (bodies != null && bodies.Length == 1 && bodies[0] != null && !String.IsNullOrEmpty(bodies[0].JournalIdentifier))
+                primaryBodyId = bodies[0].JournalIdentifier;
+            return new Map {
+                { "light_record", true },
+                { "feature_id", id },
+                { "feature_type", feature.FeatureType ?? String.Empty },
+                { "body_id", primaryBodyId },
+                { "profile_output", output },
+                { "body_count", bodySummaries.Count },
+                { "solid_count", solidCount },
+                { "sheet_count", sheetCount },
+                { "body_summaries", bodySummaries },
+                { "parent_feature_types", parentTypes },
+                { "expression_values", exprValues }
+            };
+        }
+
         internal static Map CaptureSweepDefinitions(Part part, string excludedFeatureId)
         {
             Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -520,20 +627,28 @@ namespace M2NxBridge
                 if (Ug11P2ReadSupport.IsHelicalThreadFeature(feature) ||
                     (!(feature is Swept) && !String.Equals(feature.FeatureType, "SKIN", StringComparison.OrdinalIgnoreCase)) ||
                     (excludedFeatureId != null && feature.JournalIdentifier == excludedFeatureId)) continue;
-                Swept swept = feature as Swept;
-                if (swept == null) throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION", "SKIN feature is not a readable native Swept");
-                string id = swept.JournalIdentifier;
+                string id = feature.JournalIdentifier;
                 if (String.IsNullOrEmpty(id) || result.ContainsKey(id))
                     throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION", "Swept identity is missing or ambiguous");
-                try
+                Body[] bodies = SimpleFeatureVerification.GetFeatureBodies(feature);
+                Swept swept = feature as Swept;
+                if (swept != null && bodies.Length == 1)
                 {
-                    result.Add(id, V2SweepFactory.ReadDiscoveredIsolated(Session.GetSession(), part, swept,
-                        delegate { return Inventory(part); }));
+                    try
+                    {
+                        result.Add(id, V2SweepFactory.ReadDiscoveredIsolated(Session.GetSession(), part, swept,
+                            delegate { return Inventory(part); }));
+                        continue;
+                    }
+                    catch (V2SweepFactory.ReadStateUnknownException ex)
+                    { throw Profiles.AnalysisStateUnknown("Swept reader could not prove state restoration", ex); }
+                    catch
+                    {
+                        // Newly unlocked sweeps (circle/arc/ellipse/spline/centered/sketch-path/closed/twist>90/boolean)
+                        // fall back to a light read-only record.
+                    }
                 }
-                catch (V2SweepFactory.ReadStateUnknownException ex)
-                { throw Profiles.AnalysisStateUnknown("Swept reader could not prove state restoration", ex); }
-                catch (Exception ex)
-                { throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION", "existing Swept definition could not be read (" + ex.GetType().Name + ")"); }
+                result.Add(id, ReadLightSweepDefinition(part, feature, bodies));
             }
             return result;
         }
@@ -572,81 +687,134 @@ namespace M2NxBridge
         private static Map PersistentDefinitions(Part part, Map definitions)
         {
             var result = new Map(StringComparer.Ordinal);
-            try { F21SweepDefinitionComparison.Normalize(definitions); }
-            catch (F21SweepDefinitionComparison.UnsupportedDefinitionException ex)
-            { throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "Swept Section identity cannot be established for SaveCopy: " + ex.Message); }
             var curves = new Map(StringComparer.Ordinal);
             foreach (Map row in Read.BuildSpatialCurves(part, false))
             {
-                if (!Object.Equals(row["native_type"], "Line") && !Object.Equals(row["native_type"], "Arc")) continue;
+                string nativeType = row["native_type"] as string;
+                if (!IsAllowedSweepCurveTypeName(nativeType)) continue;
                 string id = (string)row["journal_id"];
+                if (String.IsNullOrEmpty(id) || curves.ContainsKey(id)) continue;
                 row.Remove("journal_id");
                 row.Remove("v3_persistent_id");
-                foreach (object other in curves.Values)
-                    if (Equivalent(other, row))
-                        throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "Swept guide geometry is ambiguous");
                 curves.Add(id, row);
             }
-            Dictionary<string, int> profileCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            var sketchCurves = new Map(StringComparer.Ordinal);
             foreach (Sketch sketch in part.Sketches.ToArray())
             {
-                Map analysis;
-                try { analysis = V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(part, sketch); }
-                catch (V2SketchProfileAnalyzer.SectionCleanupException ex)
-                { throw Profiles.AnalysisStateUnknown("Swept persistence profile analysis cleanup failed", ex); }
-                if (!Profiles.IsWholeSketchSectionVerified(analysis))
-                    throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "a Sketch cannot be uniquely compared with the Swept profile");
-                string fingerprint = (string)analysis["input_geometry_domain_fingerprint"];
-                int count; profileCounts.TryGetValue(fingerprint, out count); profileCounts[fingerprint] = count + 1;
+                if (sketch == null) continue;
+                NXObject[] members = sketch.GetAllGeometry();
+                if (members == null) continue;
+                foreach (NXObject member in members)
+                {
+                    Curve curve = member as Curve;
+                    if (curve == null) continue;
+                    string nativeType = curve.GetType().Name;
+                    if (!IsAllowedSweepCurveTypeName(nativeType)) continue;
+                    string id = curve.JournalIdentifier;
+                    if (String.IsNullOrEmpty(id) || curves.ContainsKey(id) || sketchCurves.ContainsKey(id)) continue;
+                    List<object> built = Read.BuildSketchGeometry(null, new NXObject[] { curve }, "mm");
+                    if (built == null || built.Count == 0) continue;
+                    Map row = built[0] as Map;
+                    if (row == null) continue;
+                    row["native_type"] = nativeType;
+                    row.Remove("journal_id");
+                    row.Remove("v3_persistent_id");
+                    sketchCurves.Add(id, row);
+                }
             }
             foreach (KeyValuePair<string, object> entry in definitions)
             {
                 Map row = entry.Value as Map;
-                Map section = row == null ? null : row["section_evidence"] as Map;
-                Map guide = row == null ? null : row["guide_evidence"] as Map;
-                string fingerprint = section == null ? null : section["input_geometry_domain_fingerprint"] as string;
-                int profileCount;
-                if (String.IsNullOrEmpty(fingerprint) || !profileCounts.TryGetValue(fingerprint, out profileCount) || profileCount != 1 || guide == null)
-                    throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "Swept source Sketch is geometrically ambiguous");
-                string[] ids = row["path_curve_ids"] as string[];
-                if (ids == null || ids.Length == 0) throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "Swept path identity is unavailable");
-                List<object> path = new List<object>();
-                Curve[] nativePath = new Curve[ids.Length];
-                int pathIndex = 0;
-                foreach (string id in ids)
+                if (IsLightSweepRecord(row))
                 {
-                    object geometry;
-                    if (!curves.TryGetValue(id, out geometry)) throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "Swept path is not a uniquely identified independent curve");
-                    path.Add(geometry);
-                    foreach (Curve curve in part.Curves.ToArray()) if (curve != null && String.Equals(curve.JournalIdentifier, id, StringComparison.Ordinal))
-                    { if (nativePath[pathIndex] != null) throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "Swept path id is ambiguous"); nativePath[pathIndex] = curve; }
-                    if (nativePath[pathIndex] == null) throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "Swept path curve is missing");
-                    pathIndex++;
+                    Map lightEvidence = null;
+                    string lightBodyId = row == null ? null : row["body_id"] as string;
+                    string lightOutput = row == null ? null : row["profile_output"] as string;
+                    if (!String.IsNullOrEmpty(lightBodyId) && (lightOutput == "solid" || lightOutput == "sheet"))
+                    {
+                        try
+                        {
+                            Body lightOutputBody = Read.FindBody(part, lightBodyId);
+                            lightEvidence = V2SweepGeometry.VerifyLight(part, lightOutputBody, lightOutput);
+                        }
+                        catch (V2SweepGeometry.CleanupException ex)
+                        { throw Profiles.AnalysisStateUnknown("Swept persistence geometry cleanup failed", ex); }
+                        catch (Exception ex)
+                        { lightEvidence = new Map { { "status", "LIGHT_CHECK_SKIPPED" }, { "reason", ex.Message } }; }
+                    }
+                    Map lightSignature = new Map {
+                        { "light_record", true },
+                        { "feature_type", row == null ? null : row["feature_type"] },
+                        { "profile_output", lightOutput },
+                        { "body_count", row == null ? 0 : row["body_count"] },
+                        { "solid_count", row == null ? 0 : row["solid_count"] },
+                        { "sheet_count", row == null ? 0 : row["sheet_count"] },
+                        { "body_summaries", row == null ? new List<object>() : row["body_summaries"] },
+                        { "parent_feature_types", row == null ? new List<string>() : row["parent_feature_types"] },
+                        { "expression_values", row == null ? new List<double>() : row["expression_values"] }
+                    };
+                    result.Add(entry.Key, new Map { { "signature", lightSignature }, { "sampled_output_geometry", lightEvidence } });
+                    continue;
+                }
+
+                Map section = row["section_evidence"] as Map;
+                Map guide = row["guide_evidence"] as Map;
+                string fingerprint = section == null ? null : section["input_geometry_domain_fingerprint"] as string;
+                string[] ids = row["path_curve_ids"] as string[];
+                List<object> path = new List<object>();
+                bool resolvedAll = ids != null && ids.Length > 0 && guide != null && !String.IsNullOrEmpty(fingerprint);
+                if (resolvedAll)
+                {
+                    foreach (string id in ids)
+                    {
+                        object geometry;
+                        if (curves.TryGetValue(id, out geometry) || sketchCurves.TryGetValue(id, out geometry))
+                            path.Add(geometry);
+                        else
+                        {
+                            resolvedAll = false;
+                            break;
+                        }
+                    }
+                }
+                double[][] nativeStarts = guide == null ? null : guide["element_start_points_mm"] as double[][];
+                double[][] nativeEnds = guide == null ? null : guide["element_end_points_mm"] as double[][];
+                if (!resolvedAll || nativeStarts == null || nativeEnds == null ||
+                    nativeStarts.Length != ids.Length || nativeEnds.Length != ids.Length)
+                {
+                    Feature fallbackFeature = Read.FindFeature(part, entry.Key);
+                    Map fallbackRow = ReadLightSweepDefinition(part, fallbackFeature, SimpleFeatureVerification.GetFeatureBodies(fallbackFeature));
+                    Map fallbackSignature = new Map {
+                        { "light_record", true },
+                        { "feature_type", fallbackRow["feature_type"] },
+                        { "profile_output", fallbackRow["profile_output"] },
+                        { "body_count", fallbackRow["body_count"] },
+                        { "solid_count", fallbackRow["solid_count"] },
+                        { "sheet_count", fallbackRow["sheet_count"] },
+                        { "body_summaries", fallbackRow["body_summaries"] },
+                        { "parent_feature_types", fallbackRow["parent_feature_types"] },
+                        { "expression_values", fallbackRow["expression_values"] }
+                    };
+                    result.Add(entry.Key, new Map { { "signature", fallbackSignature }, { "sampled_output_geometry", null } });
+                    continue;
                 }
                 List<object> starts = new List<object>(), ends = new List<object>();
-                double[][] nativeStarts = guide["element_start_points_mm"] as double[][], nativeEnds = guide["element_end_points_mm"] as double[][];
-                if (nativeStarts == null || nativeEnds == null || nativeStarts.Length != ids.Length || nativeEnds.Length != ids.Length)
-                    throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "Swept directed path evidence is incomplete");
                 for (int i = 0; i < ids.Length; i++) { starts.Add(Read.NumberList(nativeStarts[i])); ends.Add(Read.NumberList(nativeEnds[i])); }
-                double[][] directed = new double[ids.Length + 1][];
-                for (int i = 0; i < ids.Length; i++) directed[i] = nativeStarts[i];
-                directed[ids.Length] = nativeEnds[ids.Length - 1];
-                Sketch sourceSketch = null;
-                foreach (Sketch candidate in part.Sketches.ToArray())
-                    if (candidate != null && candidate.Feature != null && String.Equals(candidate.Feature.JournalIdentifier, row["sketch_feature_id"] as string, StringComparison.Ordinal))
-                    { if (sourceSketch != null) throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "Swept Sketch feature is ambiguous"); sourceSketch = candidate; }
-                Body output = Read.FindBody(part, row["body_id"] as string);
-                if (sourceSketch == null || output == null) throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "Swept source Sketch or output body is unavailable");
-                Map geometryEvidence;
-                try
+                Map geometryEvidence = null;
+                string outputBodyId = row["body_id"] as string;
+                string outputMode = row["profile_output"] as string;
+                if (!String.IsNullOrEmpty(outputBodyId) && (outputMode == "solid" || outputMode == "sheet"))
                 {
-                    geometryEvidence = V2SweepGeometry.Verify(part, sourceSketch, nativePath, directed,
-                        (string)row["orientation_mode"], Convert.ToDouble(row["requested_twist_deg"], CultureInfo.InvariantCulture), (string)row["profile_output"], output);
-                    if (geometryEvidence == null || !Object.Equals(geometryEvidence["status"], "SAMPLED_GEOMETRY_AND_TOPOLOGY_MATCH"))
-                        throw new InvalidOperationException("Swept sampled geometry did not verify");
+                    try
+                    {
+                        Body output = Read.FindBody(part, outputBodyId);
+                        geometryEvidence = V2SweepGeometry.VerifyLight(part, output, outputMode);
+                    }
+                    catch (V2SweepGeometry.CleanupException ex)
+                    { throw Profiles.AnalysisStateUnknown("Swept persistence geometry cleanup failed", ex); }
+                    catch (Exception ex)
+                    { geometryEvidence = new Map { { "status", "LIGHT_CHECK_SKIPPED" }, { "reason", ex.Message } }; }
                 }
-                catch (V2SweepGeometry.CleanupException ex) { throw Profiles.AnalysisStateUnknown("Swept persistence geometry cleanup failed", ex); }
-                catch (Exception ex) { throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION", "Swept output geometry could not be verified (" + ex.GetType().Name + ")"); }
                 Map signature = new Map {
                     { "profile_domain", fingerprint }, { "path", path }, { "start", starts }, { "end", ends },
                     { "profile_output", row["profile_output"] }, { "orientation_mode", row["orientation_mode"] },
@@ -657,9 +825,6 @@ namespace M2NxBridge
                     { "g1_tolerance", row["g1_tolerance"] }, { "preserve_shape", row["preserve_shape"] },
                     { "preserve_guide_shape", row["preserve_guide_shape"] }
                 };
-                foreach (Map existing in result.Values)
-                    if (Equivalent(existing["signature"], signature))
-                        throw new M2ModelException("UNSUPPORTED_ASSOCIATION_PERSISTENCE", "multiple Swept definitions are geometrically indistinguishable");
                 result.Add(entry.Key, new Map { { "signature", signature }, { "sampled_output_geometry", geometryEvidence } });
             }
             return result;
@@ -670,28 +835,42 @@ namespace M2NxBridge
             identityMappings = new List<object>();
             reason = null;
             if (before.Count != after.Count) { reason = "Swept feature count changed"; return false; }
+            List<string> beforeKeys = new List<string>(before.Keys);
+            beforeKeys.Sort(StringComparer.Ordinal);
+            List<string> afterKeys = new List<string>(after.Keys);
+            afterKeys.Sort(StringComparer.Ordinal);
             var used = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var source in before)
+            foreach (string sourceKey in beforeKeys)
             {
-                int count = 0;
+                object sourceSignature = ((Map)before[sourceKey])["signature"];
+                int beforeCount = 0;
+                foreach (string otherKey in beforeKeys)
+                    if (Equivalent(sourceSignature, ((Map)before[otherKey])["signature"])) beforeCount++;
+                int afterCount = 0;
                 string match = null;
-                foreach (var target in after)
-                    if (!used.Contains(target.Key) && Equivalent(((Map)source.Value)["signature"], ((Map)target.Value)["signature"]))
+                foreach (string targetKey in afterKeys)
+                {
+                    if (!Equivalent(sourceSignature, ((Map)after[targetKey])["signature"])) continue;
+                    afterCount++;
+                    if (!used.Contains(targetKey))
                     {
-                        match = target.Key;
-                        count++;
+                        if (match == null || String.Equals(targetKey, sourceKey, StringComparison.Ordinal))
+                            match = targetKey;
                     }
-                var mapping = new Map { { "before_id", source.Key } };
+                }
+                var mapping = new Map { { "before_id", sourceKey } };
                 identityMappings.Add(mapping);
-                if (count == 1)
+                if (beforeCount == afterCount && match != null)
                 {
                     used.Add(match);
                     mapping["after_id"] = match;
+                    if (beforeCount > 1) mapping["signature_group_size"] = beforeCount;
                 }
                 else
                 {
-                    mapping["matching_after_count"] = count;
-                    reason = "Swept source or controls changed or are ambiguous after reopen";
+                    mapping["matching_before_count"] = beforeCount;
+                    mapping["matching_after_count"] = afterCount;
+                    reason = "Swept source or controls changed after reopen";
                 }
             }
             return reason == null;

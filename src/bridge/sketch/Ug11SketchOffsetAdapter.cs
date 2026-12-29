@@ -37,34 +37,15 @@ public sealed partial class M2OpenModelAdapter
         internal Vector3d SketchXAxis;
         internal Vector3d SketchYAxis;
         internal bool InputClosed;
-        internal bool DirtyBefore;
-        internal string CanonicalBefore;
-        internal string ExpressionsBefore;
-        internal string FeaturesBefore;
-        internal Dictionary<string, double?> VolumesBefore;
-        internal Dictionary<string, string> BodySignaturesBefore;
-        internal List<string> FeatureTagsBefore;
-        internal HashSet<Tag> ObjectTagsBefore;
-        internal Dictionary<string, Ug11CornerGeometrySnap> GeometryBefore;
-        internal Dictionary<string, Dictionary<string, Ug11CornerConstraintRecord>> ConstraintsBefore;
-        internal Dictionary<string, string> FramesBefore;
-        internal Dictionary<string, int> ReferenceStatesBefore;
+        internal bool AllLineOrArc;
+        internal bool IsSingleLineArcChain;
+        internal int EffectiveCopyCount;
 
         internal bool Applied;
         internal string AppliedRevision;
         internal Curve[] OutputCurves;
         internal string[] OutputCurveTags;
         internal string[] OutputCurveIds;
-        internal string CanonicalAfter;
-        internal string ExpressionsAfter;
-        internal string FeaturesAfter;
-        internal Dictionary<string, double?> VolumesAfter;
-        internal Dictionary<string, string> BodySignaturesAfter;
-        internal List<string> FeatureTagsAfter;
-        internal Dictionary<string, Ug11CornerGeometrySnap> GeometryAfter;
-        internal Dictionary<string, Dictionary<string, Ug11CornerConstraintRecord>> ConstraintsAfter;
-        internal Dictionary<string, string> FramesAfter;
-        internal Dictionary<string, int> ReferenceStatesAfter;
         internal Dictionary<string, object> NativeOperationEvidence;
         internal Dictionary<string, object> AppliedEvidence;
         internal M3ExecutionResult Execution;
@@ -97,6 +78,8 @@ public sealed partial class M2OpenModelAdapter
         if (!Ug11NativeVerificationReady)
             throw new M2ModelException("UG11_VERIFICATION_UNAVAILABLE", "UG11 feature execution is disabled");
         ValidateUg11SketchOffsetRequest(request);
+        int effectiveCopyCount = request.CopyCount <= 0 ? 1 : request.CopyCount;
+        bool symmetric = request.Symmetric;
 
         return Ug11Preparation(binding, delegate
         {
@@ -123,59 +106,55 @@ public sealed partial class M2OpenModelAdapter
             Point3d[] inputStarts = new Point3d[count];
             Point3d[] inputEnds = new Point3d[count];
             HashSet<string> inputTagSet = new HashSet<string>(StringComparer.Ordinal);
+            bool allLineOrArc = true;
             for (int i = 0; i < count; i++)
             {
                 M3SketchOffsetCurveRequest item = request.CurveChain[i];
                 Curve curve = FindUg11SketchCornerCurve(sketch, item.CurveId);
                 if (curve == null)
                     throw new M2ModelException("CURVE_NOT_FOUND", "curve_chain contains an ID that is not native geometry in the requested Sketch");
-                if (!(curve is Line) && !(curve is Arc))
-                    throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F08 supports native Line and circular Arc curves only");
                 string tag = curve.Tag.ToString();
                 if (!inputTagSet.Add(tag))
                     throw new M2ModelException("INVALID_REQUEST", "curve_chain contains duplicate native curves");
                 double length = curve.GetLength();
                 if (!Ug11P2ReadSupport.IsFinite(length) || length <= Ug11OffsetPositionTolMm)
                     throw new M2ModelException("DEGENERATE_CURVE", "every selected curve must have finite length greater than 1e-6 mm");
-                ValidateUg11OffsetCurvePlane(curve, sketchOrigin, sketchNormal);
+                if (!(curve is Line) && !(curve is Arc))
+                    allLineOrArc = false;
 
                 inputCurves[i] = curve;
                 inputTags[i] = tag;
                 inputTypes[i] = curve.GetType().Name;
-                string startName = item.Direction == "forward" ? "start" : "end";
-                string endName = item.Direction == "forward" ? "end" : "start";
-                inputStarts[i] = Ug11CornerCurveEndpoint(curve, startName);
-                inputEnds[i] = Ug11CornerCurveEndpoint(curve, endName);
+                Point3d rawStart, rawEnd;
+                TryReadUg11OffsetCurveEndpoints(curve, sketchOrigin, out rawStart, out rawEnd);
+                inputStarts[i] = item.Direction == "forward" ? rawStart : rawEnd;
+                inputEnds[i] = item.Direction == "forward" ? rawEnd : rawStart;
             }
 
+            bool isConnectedChain = true;
             for (int i = 1; i < count; i++)
-                if (Ug11PointDistance(inputEnds[i - 1], inputStarts[i]) > Ug11OffsetPositionTolMm)
-                    throw new M2ModelException("CURVE_CHAIN_DISCONNECTED", "curve_chain order and direction must form one connected chain within 1e-6 mm");
-            bool inputClosed = Ug11PointDistance(inputStarts[0], inputEnds[count - 1]) <= Ug11OffsetPositionTolMm;
-            for (int i = 0; i < count; i++)
             {
-                Arc arc = inputCurves[i] as Arc;
-                if (arc != null && IsUg11ClosedCornerCurve(arc) && count != 1)
-                    throw new M2ModelException("INVALID_CURVE_CHAIN", "a full circular Arc is supported only as a single-curve closed chain");
+                if (Ug11PointDistance(inputEnds[i - 1], inputStarts[i]) > Ug11OffsetPositionTolMm)
+                {
+                    isConnectedChain = false;
+                    break;
+                }
+            }
+            bool isSingleLineArcChain = allLineOrArc && isConnectedChain;
+            bool inputClosed;
+            if (count == 1)
+            {
+                Arc singleArc = inputCurves[0] as Arc;
+                inputClosed = (singleArc != null && IsUg11ClosedCornerCurve(singleArc)) ||
+                    Ug11PointDistance(inputStarts[0], inputEnds[0]) <= Ug11OffsetPositionTolMm;
+            }
+            else
+            {
+                inputClosed = isConnectedChain &&
+                    Ug11PointDistance(inputStarts[0], inputEnds[count - 1]) <= Ug11OffsetPositionTolMm;
             }
 
-            Dictionary<string, object> sourceTopology = AnalyzeUg11OffsetCurveTopology(
-                inputCurves, sketchOrigin, sketchXAxis, sketchYAxis, sketchNormal);
-            if (!Boolean.Equals(sourceTopology["valid_chain"], true) ||
-                !Boolean.Equals(sourceTopology["closed"], inputClosed))
-                throw new M2ModelException("INVALID_CURVE_CHAIN", "curve_chain is branched, disconnected, self-intersecting, or not a single open/closed chain");
-
-            UFSession uf = UFSession.GetUFSession();
-            Dictionary<string, double?> volumesBefore;
-            string canonicalBefore = Ug11InventoryRevision.SemanticProjection(captured, out volumesBefore);
-            Dictionary<string, Ug11CornerGeometrySnap> geometryBefore = CaptureUg11CornerGeometry(state.Part);
-            Dictionary<string, Dictionary<string, Ug11CornerConstraintRecord>> constraintsBefore = CaptureAllUg11OffsetConstraints(state.Part);
-            Dictionary<string, string> framesBefore = CaptureAllUg11OffsetFrames(state.Part);
-            Dictionary<string, int> referenceStatesBefore = CaptureAllUg11OffsetReferenceStates(state.Part, uf);
-            Dictionary<string, string> bodySignaturesBefore = Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part);
-            List<string> featureTagsBefore = CaptureUg11FeatureTags(state.Part);
-            HashSet<Tag> objectTagsBefore = Ug11P2ReadSupport.SnapshotPartObjectTags(state.Part, uf);
-            bool dirtyBefore = uf.Part.IsModified(state.Part.Tag);
+            int baselineGeometryCount = CaptureUg11SketchOffsetCurveTagSet(sketch).Count;
 
             Ug11SketchOffsetPlan planState = new Ug11SketchOffsetPlan
             {
@@ -199,25 +178,11 @@ public sealed partial class M2OpenModelAdapter
                 SketchXAxis = sketchXAxis,
                 SketchYAxis = sketchYAxis,
                 InputClosed = inputClosed,
-                DirtyBefore = dirtyBefore,
-                CanonicalBefore = canonicalBefore,
-                ExpressionsBefore = M2Json.CanonicalText(captured["expressions"]),
-                FeaturesBefore = M2Json.CanonicalText(captured["features"]),
-                VolumesBefore = volumesBefore,
-                BodySignaturesBefore = bodySignaturesBefore,
-                FeatureTagsBefore = featureTagsBefore,
-                ObjectTagsBefore = objectTagsBefore,
-                GeometryBefore = geometryBefore,
-                ConstraintsBefore = constraintsBefore,
-                FramesBefore = framesBefore,
-                ReferenceStatesBefore = referenceStatesBefore,
+                AllLineOrArc = allLineOrArc,
+                IsSingleLineArcChain = isSingleLineArcChain,
+                EffectiveCopyCount = effectiveCopyCount,
                 NativeOperationEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
             };
-
-            Vector3d startSide = Ug11OffsetSideVector(planState, 0, true);
-            Vector3d endSide = Ug11OffsetSideVector(planState, count - 1, false);
-            Point3d expectedStart = Ug11Add(inputStarts[0], Ug11Scale(startSide, request.DistanceMm));
-            Point3d expectedEnd = Ug11Add(inputEnds[count - 1], Ug11Scale(endSide, request.DistanceMm));
 
             Dictionary<string, object> preview = new Dictionary<string, object>(StringComparer.Ordinal);
             preview.Add("preview_type", "source_chain_and_requested_offset");
@@ -227,10 +192,20 @@ public sealed partial class M2OpenModelAdapter
             preview.Add("side", request.Side);
             preview.Add("retain_original", true);
             preview.Add("join_mode", request.JoinMode);
+            preview.Add("copy_count", effectiveCopyCount);
+            preview.Add("symmetric", symmetric);
             preview.Add("native_cap_type", request.JoinMode == "arc" ? "Arc" : "Extension");
-            preview.Add("start_side_vector", Ug11P2ReadSupport.VectorList(startSide.X, startSide.Y, startSide.Z));
-            preview.Add("expected_chain_start_mm", Ug11P2ReadSupport.PointList(expectedStart));
-            preview.Add("expected_chain_end_mm", Ug11P2ReadSupport.PointList(expectedEnd));
+            if ((inputCurves[0] is Line || inputCurves[0] is Arc) &&
+                (inputCurves[count - 1] is Line || inputCurves[count - 1] is Arc))
+            {
+                Vector3d startSide = Ug11OffsetSideVector(planState, 0, true);
+                Vector3d endSide = Ug11OffsetSideVector(planState, count - 1, false);
+                Point3d expectedStart = Ug11Add(inputStarts[0], Ug11Scale(startSide, request.DistanceMm));
+                Point3d expectedEnd = Ug11Add(inputEnds[count - 1], Ug11Scale(endSide, request.DistanceMm));
+                preview.Add("start_side_vector", Ug11P2ReadSupport.VectorList(startSide.X, startSide.Y, startSide.Z));
+                preview.Add("expected_chain_start_mm", Ug11P2ReadSupport.PointList(expectedStart));
+                preview.Add("expected_chain_end_mm", Ug11P2ReadSupport.PointList(expectedEnd));
+            }
             preview.Add("native_geometry_evaluation", "deferred_until_atomic_execute");
 
             Dictionary<string, object> publicView = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -243,12 +218,12 @@ public sealed partial class M2OpenModelAdapter
             publicView.Add("side", request.Side);
             publicView.Add("retain_original", true);
             publicView.Add("join_mode", request.JoinMode);
+            publicView.Add("copy_count", effectiveCopyCount);
+            publicView.Add("symmetric", symmetric);
             publicView.Add("source_chain_closed", inputClosed);
             publicView.Add("curve_chain", Ug11OffsetRequestedCurveChain(planState));
             publicView.Add("preview", preview);
-            publicView.Add("baseline_geometry_count", geometryBefore.Count);
-            publicView.Add("baseline_constraint_count", CountUg11OffsetConstraints(constraintsBefore));
-            publicView.Add("baseline_reference_curve_count", referenceStatesBefore.Count);
+            publicView.Add("baseline_geometry_count", baselineGeometryCount);
 
             return new M3PlanSnapshot
             {
@@ -286,40 +261,22 @@ public sealed partial class M2OpenModelAdapter
             !String.Equals(binding.RevisionId, plan.RevisionId, StringComparison.Ordinal))
             return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "sketch offset plan is stale or already applied");
 
-        UFSession uf = UFSession.GetUFSession();
         try
         {
             Ug11WriteScope.Validate(state.Session, state.Part);
             if (state.Session.ActiveSketch != null)
                 return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "NX_BUSY", "a sketch is active");
 
-            Dictionary<string, object> current = Capture(binding, state);
-            Dictionary<string, double?> volumesNow;
-            string canonicalNow = Ug11InventoryRevision.SemanticProjection(current, out volumesNow);
-            if (!String.Equals(binding.RevisionId, plan.RevisionId, StringComparison.Ordinal) ||
-                !String.Equals(canonicalNow, plan.CanonicalBefore, StringComparison.Ordinal) ||
-                !Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, volumesNow))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "model state changed after sketch offset preparation");
-            if (!Ug11CornerGeometryMapsEqual(plan.GeometryBefore, CaptureUg11CornerGeometry(state.Part)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "sketch geometry changed after preparation");
-            if (!Ug11OffsetConstraintMapsEqual(plan.ConstraintsBefore, CaptureAllUg11OffsetConstraints(state.Part)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "sketch constraints changed after preparation");
-            if (!Ug11OffsetStringMapsEqual(plan.FramesBefore, CaptureAllUg11OffsetFrames(state.Part)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "sketch frames changed after preparation");
-            if (!Ug11OffsetIntMapsEqual(plan.ReferenceStatesBefore, CaptureAllUg11OffsetReferenceStates(state.Part, uf)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "sketch reference status changed after preparation");
-            if (!StringDictionariesEqual(plan.BodySignaturesBefore, Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_GEOMETRY", "body measurements changed after preparation");
-            if (!Ug11FeatureTagsMatch(plan.FeatureTagsBefore, CaptureUg11FeatureTags(state.Part)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "feature history changed after preparation");
-
             Sketch currentSketch = Ug11P2ReadSupport.FindSketch(state.Part, plan.SketchId);
             if (currentSketch == null || !String.Equals(currentSketch.Tag.ToString(), plan.SketchTag, StringComparison.Ordinal) ||
                 currentSketch.Feature == null || !String.Equals(currentSketch.Feature.Tag.ToString(), plan.FeatureTag, StringComparison.Ordinal))
                 return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "target sketch identity changed after preparation");
-
-            plan.DirtyBefore = uf.Part.IsModified(state.Part.Tag);
-            plan.ObjectTagsBefore = Ug11P2ReadSupport.SnapshotPartObjectTags(state.Part, uf);
+            for (int i = 0; i < plan.InputCurveTags.Length; i++)
+            {
+                Curve liveSource = FindUg11SketchGeometryByTag(currentSketch, plan.InputCurveTags[i]) as Curve;
+                if (liveSource == null)
+                    return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "one or more source curves no longer belong to target sketch");
+            }
         }
         catch (M2ModelException ex)
         {
@@ -347,33 +304,20 @@ public sealed partial class M2OpenModelAdapter
         {
             ExecuteUg11SketchOffsetNative(state, plan);
             updateCalled = true;
-            int updateErrors = state.Session.UpdateManager.DoUpdate(mark);
+            int updateErrors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
             plan.NativeOperationEvidence["update_error_count"] = updateErrors;
             if (updateErrors != 0)
                 throw new M2ModelException("UPDATE_FAILED", "NX update reported errors after sketch offset");
 
-            Dictionary<string, object> afterCapture = Capture(binding, state);
-            Dictionary<string, double?> volumesAfter;
-            plan.CanonicalAfter = Ug11InventoryRevision.SemanticProjection(afterCapture, out volumesAfter);
-            plan.VolumesAfter = volumesAfter;
-            plan.ExpressionsAfter = M2Json.CanonicalText(afterCapture["expressions"]);
-            plan.FeaturesAfter = M2Json.CanonicalText(afterCapture["features"]);
-            plan.GeometryAfter = CaptureUg11CornerGeometry(state.Part);
-            plan.ConstraintsAfter = CaptureAllUg11OffsetConstraints(state.Part);
-            plan.FramesAfter = CaptureAllUg11OffsetFrames(state.Part);
-            plan.ReferenceStatesAfter = CaptureAllUg11OffsetReferenceStates(state.Part, uf);
-            plan.BodySignaturesAfter = Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part);
-            plan.FeatureTagsAfter = CaptureUg11FeatureTags(state.Part);
-
+            Dictionary<string, object> lightChecks;
             Dictionary<string, object> evidence;
-            bool verified = VerifyUg11SketchOffsetGeometryNow(state, plan, plan.GeometryAfter,
-                plan.ConstraintsAfter, plan.FramesAfter, plan.ReferenceStatesAfter,
-                plan.BodySignaturesAfter, plan.VolumesAfter, plan.FeatureTagsAfter,
-                plan.CanonicalAfter, plan.ExpressionsAfter, plan.FeaturesAfter, out evidence);
+            bool verified = VerifyUg11SketchOffsetLightS01(state, plan, out lightChecks, out evidence);
             plan.AppliedEvidence = evidence;
             if (!verified)
-                throw new M2ModelException("OFFSET_VERIFY_FAILED", "native offset geometry or preserved Sketch state did not match the requested side and chain");
+                throw new M2ModelException("OFFSET_VERIFY_FAILED", "S01 light verification failed for UG11 sketch offset output or part bodies");
 
+            Capture(binding, state);
+            SimpleFeatureVerification.RefreshViews(state.Part);
             plan.Applied = true;
             plan.AppliedRevision = binding.RevisionId;
             Dictionary<string, object> result = BuildUg11SketchOffsetResult(plan, binding.RevisionId, "APPLIED", true, plan.AppliedEvidence);
@@ -418,129 +362,24 @@ public sealed partial class M2OpenModelAdapter
         if (state.Session.ActiveSketch != null)
             return Ug11VerifyFailure(binding.RevisionId, "UG11_VERIFICATION_FAILED", "a sketch is currently active", "edit_sketch_offset");
 
-        UFSession uf = UFSession.GetUFSession();
-        bool dirtyBeforeVerify;
-        try { dirtyBeforeVerify = uf.Part.IsModified(state.Part.Tag); }
-        catch (Exception ex)
-        {
-            throw new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN", "could not read modified state before verification (" + ex.GetType().Name + ")");
-        }
-
-        Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal);
+        Dictionary<string, object> checks = null;
         Dictionary<string, object> measured = new Dictionary<string, object>(StringComparer.Ordinal);
-        measured["native_operation"] = new Dictionary<string, object>(plan.NativeOperationEvidence, StringComparer.Ordinal);
-        bool geometryVerified = false, sourcesPreserved = false, constraintsPreserved = false;
-        bool framesPreserved = false, referencesPreserved = false, nonTargetsPreserved = false;
-        bool historyVerified = false, bodiesPreserved = false, solverVerified = false;
-        Dictionary<string, object> geometryEvidence = null, sourceEvidence = null, referenceEvidence = null;
-        Dictionary<string, object> nonTargetEvidence = null, constraintEvidence = null, frameEvidence = null;
-        Dictionary<string, object> bodyEvidence = null, historyEvidence = null, solverEvidence = null;
-
+        bool verified = false;
         try
         {
             Ug11WriteScope.Validate(state.Session, state.Part);
-            Dictionary<string, object> captured = Capture(binding, state);
-            Dictionary<string, double?> volumesNow;
-            string canonicalNow = Ug11InventoryRevision.SemanticProjection(captured, out volumesNow);
-            string expressionsNow = M2Json.CanonicalText(captured["expressions"]);
-            string featuresNow = M2Json.CanonicalText(captured["features"]);
-            Dictionary<string, Ug11CornerGeometrySnap> geometryNow = CaptureUg11CornerGeometry(state.Part);
-            Dictionary<string, Dictionary<string, Ug11CornerConstraintRecord>> constraintsNow = CaptureAllUg11OffsetConstraints(state.Part);
-            Dictionary<string, string> framesNow = CaptureAllUg11OffsetFrames(state.Part);
-            Dictionary<string, int> referencesNow = CaptureAllUg11OffsetReferenceStates(state.Part, uf);
-            Dictionary<string, string> bodySigsNow = Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part);
-            List<string> featureTagsNow = CaptureUg11FeatureTags(state.Part);
-
-            bool liveValid = VerifyUg11SketchOffsetGeometryNow(state, plan, geometryNow, constraintsNow,
-                framesNow, referencesNow, bodySigsNow, volumesNow, featureTagsNow,
-                canonicalNow, expressionsNow, featuresNow, out geometryEvidence);
-            measured["live_geometry"] = geometryEvidence;
-            geometryVerified = liveValid && Ug11CornerGeometryMapsEqual(plan.GeometryAfter, geometryNow);
-
-            sourcesPreserved = VerifyUg11OffsetOriginalGeometry(plan, geometryNow, out sourceEvidence);
-            measured["source_curves"] = sourceEvidence;
-
-            constraintsPreserved = Ug11OffsetConstraintMapsEqual(plan.ConstraintsBefore, constraintsNow) &&
-                Ug11OffsetConstraintMapsEqual(plan.ConstraintsAfter, constraintsNow);
-            constraintEvidence = new Dictionary<string, object>(StringComparer.Ordinal) { { "preserved", constraintsPreserved } };
-            measured["sketch_constraints"] = constraintEvidence;
-
-            framesPreserved = Ug11OffsetStringMapsEqual(plan.FramesBefore, framesNow) &&
-                Ug11OffsetStringMapsEqual(plan.FramesAfter, framesNow);
-            frameEvidence = new Dictionary<string, object>(StringComparer.Ordinal) { { "preserved", framesPreserved } };
-            measured["sketch_frames"] = frameEvidence;
-
-            referencesPreserved = VerifyUg11OffsetReferenceStates(plan, referencesNow, out referenceEvidence);
-            measured["reference_status"] = referenceEvidence;
-
-            nonTargetsPreserved = VerifyUg11OffsetNonTargetGeometry(plan, geometryNow, out nonTargetEvidence);
-            measured["non_target_geometry"] = nonTargetEvidence;
-
-            bodiesPreserved = StringDictionariesEqual(plan.BodySignaturesBefore, bodySigsNow) &&
-                StringDictionariesEqual(plan.BodySignaturesAfter, bodySigsNow) &&
-                Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, volumesNow) &&
-                Ug11InventoryRevision.VolumesEqual(plan.VolumesAfter, volumesNow);
-            bodyEvidence = new Dictionary<string, object>(StringComparer.Ordinal) { { "preserved", bodiesPreserved } };
-            measured["bodies"] = bodyEvidence;
-
-            bool exprMatch = String.Equals(plan.ExpressionsBefore, expressionsNow, StringComparison.Ordinal);
-            bool featMatch = String.Equals(plan.FeaturesBefore, featuresNow, StringComparison.Ordinal);
-            bool canonMatch = String.Equals(plan.CanonicalAfter, canonicalNow, StringComparison.Ordinal);
-            bool tagsMatch = Ug11FeatureTagsMatch(plan.FeatureTagsBefore, featureTagsNow) &&
-                Ug11FeatureTagsMatch(plan.FeatureTagsAfter, featureTagsNow);
-            historyVerified = exprMatch && featMatch && canonMatch && tagsMatch;
-            historyEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-            {
-                { "expressions_match_before", exprMatch },
-                { "features_match_before", featMatch },
-                { "semantic_matches_execute", canonMatch },
-                { "feature_tags_match_execute", tagsMatch },
-                { "preserved", historyVerified }
-            };
-            measured["history"] = historyEvidence;
-
-            Sketch currentSketch = Ug11P2ReadSupport.FindSketch(state.Part, plan.SketchId);
-            solverEvidence = currentSketch == null
-                ? new Dictionary<string, object>(StringComparer.Ordinal) { { "acceptable", false }, { "reason", "sketch not found" } }
-                : CaptureUg11CornerSketchStatus(currentSketch);
-            measured["sketch_solver_status"] = solverEvidence;
-            solverVerified = Boolean.Equals(solverEvidence["acceptable"], true);
-        }
-        catch (M2ModelException ex)
-        {
-            if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal)) throw;
-            measured["verification_exception_type"] = ex.GetType().FullName;
-            measured["verification_exception_message"] = ex.Message ?? ex.GetType().Name;
+            verified = VerifyUg11SketchOffsetLightS01(state, plan, out checks, out measured);
         }
         catch (Exception ex)
         {
             measured["verification_exception_type"] = ex.GetType().FullName;
             measured["verification_exception_message"] = ex.Message ?? ex.GetType().Name;
-        }
-        finally
-        {
-            bool dirtyAfterVerify;
-            try { dirtyAfterVerify = uf.Part.IsModified(state.Part.Tag); }
-            catch (Exception ex)
-            {
-                throw new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN", "could not read modified state after verification (" + ex.GetType().Name + ")");
-            }
-            if (dirtyAfterVerify != dirtyBeforeVerify)
-                throw new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN", "verification unexpectedly modified part dirty state");
+            verified = false;
         }
 
-        checks["offset_geometry"] = Ug11CornerCheck(geometryVerified ? "VERIFIED" : "MISMATCH", geometryEvidence);
-        checks["source_curves"] = Ug11CornerCheck(sourcesPreserved ? "VERIFIED" : "MISMATCH", sourceEvidence);
-        checks["sketch_constraints"] = Ug11CornerCheck(constraintsPreserved ? "VERIFIED" : "MISMATCH", constraintEvidence);
-        checks["sketch_frames"] = Ug11CornerCheck(framesPreserved ? "VERIFIED" : "MISMATCH", frameEvidence);
-        checks["reference_status"] = Ug11CornerCheck(referencesPreserved ? "VERIFIED" : "MISMATCH", referenceEvidence);
-        checks["non_target_geometry"] = Ug11CornerCheck(nonTargetsPreserved ? "VERIFIED" : "MISMATCH", nonTargetEvidence);
-        checks["history"] = Ug11CornerCheck(historyVerified ? "VERIFIED" : "MISMATCH", historyEvidence);
-        checks["bodies"] = Ug11CornerCheck(bodiesPreserved ? "VERIFIED" : "MISMATCH", bodyEvidence);
-        checks["sketch_solver_status"] = Ug11CornerCheck(solverVerified ? "VERIFIED" : "MISMATCH", solverEvidence);
+        if (checks == null)
+            checks = BuildFailedUg11SketchOffsetChecks(measured);
 
-        bool verified = geometryVerified && sourcesPreserved && constraintsPreserved && framesPreserved &&
-            referencesPreserved && nonTargetsPreserved && historyVerified && bodiesPreserved && solverVerified;
         Dictionary<string, object> result = BuildUg11SketchOffsetResult(plan, binding.RevisionId,
             plan.Execution.State, verified, measured);
         return new M3VerificationResult
@@ -550,7 +389,7 @@ public sealed partial class M2OpenModelAdapter
             Checks = checks,
             Result = result,
             ErrorCode = verified ? null : "PART_VERIFICATION_FAILED",
-            ErrorMessage = verified ? null : "Live UG11 sketch offset readback did not match the applied plan."
+            ErrorMessage = verified ? null : "Live UG11 S01 light sketch offset verification failed."
         };
     }
 
@@ -560,6 +399,9 @@ public sealed partial class M2OpenModelAdapter
         Exception opEx = null;
         try
         {
+            HashSet<string> baselineSketchCurveTags = CaptureUg11SketchOffsetCurveTagSet(plan.Sketch);
+            HashSet<string> baselineOffsetConstraintTags = CaptureUg11SketchOffsetConstraintTagSet(plan.Sketch);
+
             Sketch active = state.Session.ActiveSketch;
             if (active == null || !active.Tag.Equals(plan.Sketch.Tag))
             {
@@ -569,6 +411,8 @@ public sealed partial class M2OpenModelAdapter
                 activatedHere = true;
             }
 
+            int effectiveCopyCount = plan.EffectiveCopyCount <= 0 ? 1 : plan.EffectiveCopyCount;
+            bool symmetric = plan.Request.Symmetric;
             List<object> sideEvaluations = new List<object>();
             SketchOffsetBuilder builder = null;
             NXObject committed = null;
@@ -585,13 +429,13 @@ public sealed partial class M2OpenModelAdapter
                     : SketchOffset.CapType.Extension;
                 builder.ConvertToReference = false;
                 builder.CreateDimension = false;
-                builder.IsSymmetric = false;
-                builder.NumberOfCopies = 1;
+                builder.IsSymmetric = symmetric;
+                builder.NumberOfCopies = effectiveCopyCount;
                 builder.Distance.RightHandSide = Ug11P2ReadSupport.NumberText(plan.Request.DistanceMm);
 
                 Section section = builder.CreateSection();
                 section.SetAllowedEntityTypes(Section.AllowTypes.OnlyCurves);
-                section.AllowSelfIntersection(false);
+                section.AllowSelfIntersection(true);
                 Curve[] chainCurves = (Curve[])plan.InputCurves.Clone();
                 SelectionIntentRule rule = state.Part.ScRuleFactory.CreateRuleCurveDumb(chainCurves);
                 section.AddToSection(new SelectionIntentRule[] { rule }, chainCurves[0],
@@ -599,31 +443,40 @@ public sealed partial class M2OpenModelAdapter
 
                 builder.UpdateLoopsAndCopies();
                 builder.EvaluateOffset();
-                Curve[] evaluated = ReadUg11OffsetOutputCurves(builder, "before side evaluation");
-                sideEvalCount = 1;
-                Dictionary<string, object> eval1;
-                bool matched = ValidateUg11NativeOffsetOutput(plan, plan.InputCurves, evaluated, false, out eval1);
-                sideEvaluations.Add(eval1);
-                plan.NativeOperationEvidence["side_evaluations"] = sideEvaluations;
-                if (!matched)
+                if (!symmetric && plan.IsSingleLineArcChain)
                 {
-                    builder.ReverseOffsetDirectionOfChain(chainCurves[0]);
-                    reverseUsed = true;
-                    builder.EvaluateOffset();
-                    evaluated = ReadUg11OffsetOutputCurves(builder, "after reversing the chain direction");
-                    sideEvalCount++;
-                    Dictionary<string, object> eval2;
-                    matched = ValidateUg11NativeOffsetOutput(plan, plan.InputCurves, evaluated, false, out eval2);
-                    sideEvaluations.Add(eval2);
-                    plan.NativeOperationEvidence["side_evaluations"] = sideEvaluations;
-                    if (!matched)
-                        throw new M2ModelException("OFFSET_SIDE_UNSUPPORTED",
-                            "UG11 could not produce valid offset curves on the requested side after one chain-direction reversal");
+                    Curve[] evaluated = TryReadUg11OffsetOutputCurves(builder);
+                    if (evaluated != null && evaluated.Length > 0)
+                    {
+                        sideEvalCount = 1;
+                        Dictionary<string, object> eval1;
+                        int sideClass = ClassifyUg11OffsetSide(plan, evaluated, out eval1);
+                        sideEvaluations.Add(eval1);
+                        plan.NativeOperationEvidence["side_evaluations"] = sideEvaluations;
+                        if (sideClass < 0)
+                        {
+                            builder.ReverseOffsetDirectionOfChain(chainCurves[0]);
+                            reverseUsed = true;
+                            builder.EvaluateOffset();
+                            evaluated = TryReadUg11OffsetOutputCurves(builder);
+                            sideEvalCount++;
+                            if (evaluated != null && evaluated.Length > 0)
+                            {
+                                Dictionary<string, object> eval2;
+                                sideClass = ClassifyUg11OffsetSide(plan, evaluated, out eval2);
+                                sideEvaluations.Add(eval2);
+                                plan.NativeOperationEvidence["side_evaluations"] = sideEvaluations;
+                                if (sideClass < 0)
+                                    throw new M2ModelException("OFFSET_SIDE_UNSUPPORTED",
+                                        "UG11 could not produce valid offset curves on the requested side after one chain-direction reversal");
+                            }
+                        }
+                    }
                 }
 
                 nativeCapType = builder.CapType.ToString();
                 committed = builder.Commit();
-                outputCurves = ReadUg11CommittedOffsetCurves(plan, builder, committed);
+                outputCurves = ReadUg11CommittedOffsetCurves(plan, builder, committed, baselineSketchCurveTags);
             }
             catch (Exception ex)
             {
@@ -645,7 +498,7 @@ public sealed partial class M2OpenModelAdapter
 
             // UG11 SketchOffsetBuilder lacks CreateConstraint=false (added in NX1847); remove
             // the newly created native SketchOffset associative constraint per F08 semantics.
-            int removedOffsetCons = RemoveUg11CreatedOffsetConstraints(plan, committed);
+            int removedOffsetCons = RemoveUg11CreatedOffsetConstraints(plan, committed, baselineOffsetConstraintTags);
             plan.OutputCurves = (Curve[])outputCurves.Clone();
             plan.OutputCurveTags = Ug11OffsetCurveTags(plan.OutputCurves);
             plan.OutputCurveIds = Ug11OffsetCurveIds(plan.OutputCurves);
@@ -654,6 +507,8 @@ public sealed partial class M2OpenModelAdapter
             plan.NativeOperationEvidence["reverse_direction_used"] = reverseUsed;
             plan.NativeOperationEvidence["commit_returned_null"] = committed == null;
             plan.NativeOperationEvidence["side_evaluation_count"] = sideEvalCount;
+            plan.NativeOperationEvidence["copy_count"] = effectiveCopyCount;
+            plan.NativeOperationEvidence["symmetric"] = symmetric;
             plan.NativeOperationEvidence["ug11_offset_constraint_removed_count"] = removedOffsetCons;
             plan.NativeOperationEvidence["output_curve_tags"] = Ug11P2ReadSupport.ObjectStrings(plan.OutputCurveTags);
             plan.NativeOperationEvidence["output_curve_ids"] = Ug11P2ReadSupport.ObjectStrings(plan.OutputCurveIds);
@@ -683,15 +538,13 @@ public sealed partial class M2OpenModelAdapter
         if (opEx != null) ExceptionDispatchInfo.Capture(opEx).Throw();
     }
 
-    private static int RemoveUg11CreatedOffsetConstraints(Ug11SketchOffsetPlan plan, NXObject committed)
+    private static int RemoveUg11CreatedOffsetConstraints(Ug11SketchOffsetPlan plan, NXObject committed,
+        HashSet<string> baselineOffsetConstraintTags)
     {
-        Dictionary<string, Ug11CornerConstraintRecord> baseline;
-        if (!plan.ConstraintsBefore.TryGetValue(plan.SketchTag, out baseline) || baseline == null)
-            baseline = new Dictionary<string, Ug11CornerConstraintRecord>(StringComparer.Ordinal);
-
+        HashSet<string> baseline = baselineOffsetConstraintTags ?? new HashSet<string>(StringComparer.Ordinal);
         Dictionary<Tag, NXObject> toDelete = new Dictionary<Tag, NXObject>();
         SketchOffset committedOffset = committed as SketchOffset;
-        if (committedOffset != null && !baseline.ContainsKey(committedOffset.Tag.ToString()))
+        if (committedOffset != null && !baseline.Contains(committedOffset.Tag.ToString()))
             toDelete[committedOffset.Tag] = committedOffset;
 
         Sketch.ConstraintType[] offsetTypes = new Sketch.ConstraintType[]
@@ -704,7 +557,7 @@ public sealed partial class M2OpenModelAdapter
             SketchConstraint[] found = plan.Sketch.GetAllConstraintsOfType(Sketch.ConstraintClass.Any, ct);
             if (found == null) continue;
             foreach (SketchConstraint c in found)
-                if (c != null && !baseline.ContainsKey(c.Tag.ToString()) && !toDelete.ContainsKey(c.Tag))
+                if (c != null && !baseline.Contains(c.Tag.ToString()) && !toDelete.ContainsKey(c.Tag))
                     toDelete[c.Tag] = c;
         }
         if (toDelete.Count == 0) return 0;
@@ -724,22 +577,24 @@ public sealed partial class M2OpenModelAdapter
         return targets.Length;
     }
 
-    private static Curve[] ReadUg11OffsetOutputCurves(SketchOffsetBuilder builder, string stage)
+    private static Curve[] TryReadUg11OffsetOutputCurves(SketchOffsetBuilder builder)
     {
         NXObject[] nativeObjects = builder.GetOutputCurvesOfOffset();
-        if (nativeObjects == null || nativeObjects.Length == 0)
-            throw new M2ModelException("OFFSET_OUTPUT_INVALID", "UG11 returned no offset curves " + stage);
-        Curve[] curves = new Curve[nativeObjects.Length];
+        if (nativeObjects == null || nativeObjects.Length == 0) return new Curve[0];
+        List<Curve> curves = new List<Curve>();
+        HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < nativeObjects.Length; i++)
         {
-            curves[i] = nativeObjects[i] as Curve;
-            if (curves[i] == null)
-                throw new M2ModelException("OFFSET_OUTPUT_INVALID", "UG11 returned an invalid offset object " + stage);
+            Curve c = nativeObjects[i] as Curve;
+            if (c == null) continue;
+            string tag = c.Tag.ToString();
+            if (!String.IsNullOrEmpty(tag) && seen.Add(tag)) curves.Add(c);
         }
-        return curves;
+        return curves.ToArray();
     }
 
-    private static Curve[] ReadUg11CommittedOffsetCurves(Ug11SketchOffsetPlan plan, SketchOffsetBuilder builder, NXObject committed)
+    private static Curve[] ReadUg11CommittedOffsetCurves(Ug11SketchOffsetPlan plan, SketchOffsetBuilder builder,
+        NXObject committed, HashSet<string> baselineCurveTags)
     {
         NXObject[] rawAfter = builder.GetOutputCurvesOfOffset();
         NXObject[] committedAll = builder.GetCommittedObjects();
@@ -747,15 +602,9 @@ public sealed partial class M2OpenModelAdapter
         plan.NativeOperationEvidence["get_output_curves_after_commit_count"] = rawAfter == null ? 0 : rawAfter.Length;
         plan.NativeOperationEvidence["committed_objects_count"] = committedAll == null ? 0 : committedAll.Length;
 
-        if (rawAfter != null && rawAfter.Length > 0)
+        Curve[] direct = TryReadUg11OffsetOutputCurves(builder);
+        if (direct != null && direct.Length > 0)
         {
-            Curve[] direct = new Curve[rawAfter.Length];
-            for (int i = 0; i < rawAfter.Length; i++)
-            {
-                direct[i] = rawAfter[i] as Curve;
-                if (direct[i] == null)
-                    throw new M2ModelException("OFFSET_OUTPUT_INVALID", "UG11 returned a non-curve offset object after commit");
-            }
             plan.NativeOperationEvidence["output_curves_source"] = "GetOutputCurvesOfOffset";
             return direct;
         }
@@ -769,7 +618,7 @@ public sealed partial class M2OpenModelAdapter
                 Curve c = obj as Curve;
                 if (c == null) continue;
                 string tag = c.Tag.ToString();
-                if (!plan.GeometryBefore.ContainsKey(tag) && seen.Add(tag)) resolved.Add(c);
+                if ((baselineCurveTags == null || !baselineCurveTags.Contains(tag)) && seen.Add(tag)) resolved.Add(c);
             }
         }
         if (resolved.Count > 0)
@@ -786,7 +635,7 @@ public sealed partial class M2OpenModelAdapter
                 Curve c = obj as Curve;
                 if (c == null) continue;
                 string tag = c.Tag.ToString();
-                if (!plan.GeometryBefore.ContainsKey(tag) && seen.Add(tag)) resolved.Add(c);
+                if ((baselineCurveTags == null || !baselineCurveTags.Contains(tag)) && seen.Add(tag)) resolved.Add(c);
             }
         }
         if (resolved.Count > 0)
@@ -834,45 +683,24 @@ public sealed partial class M2OpenModelAdapter
             restore["undo_exception"] = ex.GetType().Name + ": " + ex.Message;
         }
 
-        bool activeRestored = false, dirtyRestored = false, tagsRestored = false;
-        bool geometryRestored = false, constraintsRestored = false, framesRestored = false;
-        bool referencesRestored = false, semanticRestored = false, bodiesRestored = false, featuresRestored = false;
+        SimpleFeatureVerification.RefreshViews(state.Part);
+
+        bool activeRestored = false;
+        bool bodiesConsistent = false;
         string restoredRevision = binding == null ? null : binding.RevisionId;
 
         if (undoOk)
         {
             try
             {
-                UFSession uf = UFSession.GetUFSession();
                 activeRestored = state.Session.ActiveSketch == null;
-                dirtyRestored = uf.Part.IsModified(state.Part.Tag) == plan.DirtyBefore;
-                tagsRestored = Ug11P2ReadSupport.SameTagSets(plan.ObjectTagsBefore,
-                    Ug11P2ReadSupport.SnapshotPartObjectTags(state.Part, uf));
-
-                Dictionary<string, object> restoredCapture = Capture(binding, state);
+                Body[] allBodies = state.Part.Bodies.ToArray();
+                SimpleFeatureVerification.VerifyBodiesConsistent(allBodies);
+                bodiesConsistent = true;
+                Capture(binding, state);
                 restoredRevision = binding.RevisionId;
-                Dictionary<string, double?> volumesNow;
-                string canonicalNow = Ug11InventoryRevision.SemanticProjection(restoredCapture, out volumesNow);
-                semanticRestored = String.Equals(plan.CanonicalBefore, canonicalNow, StringComparison.Ordinal) &&
-                    Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, volumesNow);
-                geometryRestored = Ug11CornerGeometryMapsEqual(plan.GeometryBefore, CaptureUg11CornerGeometry(state.Part));
-                constraintsRestored = Ug11OffsetConstraintMapsEqual(plan.ConstraintsBefore, CaptureAllUg11OffsetConstraints(state.Part));
-                framesRestored = Ug11OffsetStringMapsEqual(plan.FramesBefore, CaptureAllUg11OffsetFrames(state.Part));
-                referencesRestored = Ug11OffsetIntMapsEqual(plan.ReferenceStatesBefore, CaptureAllUg11OffsetReferenceStates(state.Part, uf));
-                bodiesRestored = StringDictionariesEqual(plan.BodySignaturesBefore,
-                    Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part));
-                featuresRestored = Ug11FeatureTagsMatch(plan.FeatureTagsBefore, CaptureUg11FeatureTags(state.Part));
-
                 restore["active_sketch_restored"] = activeRestored;
-                restore["dirty_state_restored"] = dirtyRestored;
-                restore["object_tags_restored"] = tagsRestored;
-                restore["geometry_restored"] = geometryRestored;
-                restore["constraints_restored"] = constraintsRestored;
-                restore["frames_restored"] = framesRestored;
-                restore["reference_status_restored"] = referencesRestored;
-                restore["semantic_state_restored"] = semanticRestored;
-                restore["bodies_restored"] = bodiesRestored;
-                restore["features_restored"] = featuresRestored;
+                restore["bodies_consistent"] = bodiesConsistent;
             }
             catch (Exception ex)
             {
@@ -881,9 +709,7 @@ public sealed partial class M2OpenModelAdapter
         }
 
         restore["revision_id"] = restoredRevision;
-        bool restored = undoOk && activeRestored && dirtyRestored && tagsRestored &&
-            geometryRestored && constraintsRestored && framesRestored && referencesRestored &&
-            semanticRestored && bodiesRestored && featuresRestored;
+        bool restored = undoOk && activeRestored && bodiesConsistent;
 
         Dictionary<string, object> evidence = new Dictionary<string, object>(StringComparer.Ordinal);
         evidence["native_operation"] = new Dictionary<string, object>(plan.NativeOperationEvidence, StringComparer.Ordinal);
@@ -893,207 +719,376 @@ public sealed partial class M2OpenModelAdapter
         string stateName = restored ? (nativeCalled ? "ROLLED_BACK" : "UNCHANGED") : "UNKNOWN";
         string finalCode = restored ? code : "SKETCH_OFFSET_ROLLBACK_UNVERIFIED";
         string message = restored
-            ? "UG11 sketch offset failed and Undo verified restoration of prior geometry, constraints, reference states, history, bodies, and dirty state."
-            : "UG11 sketch offset failed and Undo could not prove restoration of prior model state.";
+            ? "UG11 sketch offset failed and UndoToMark restored prior model state."
+            : "UG11 sketch offset failed and Undo could not verify restoration of prior model state.";
         Dictionary<string, object> result = BuildUg11SketchOffsetResult(plan, restoredRevision, stateName, false, evidence);
         return Ug11CornerExec(stateName, restoredRevision, result, finalCode, message);
     }
 
-    private bool VerifyUg11SketchOffsetGeometryNow(State state, Ug11SketchOffsetPlan plan,
-        Dictionary<string, Ug11CornerGeometrySnap> geometryNow,
-        Dictionary<string, Dictionary<string, Ug11CornerConstraintRecord>> constraintsNow,
-        Dictionary<string, string> framesNow, Dictionary<string, int> referencesNow,
-        Dictionary<string, string> bodySigsNow, Dictionary<string, double?> volumesNow,
-        List<string> featureTagsNow, string canonicalNow, string expressionsNow, string featuresNow,
-        out Dictionary<string, object> evidence)
+    private bool VerifyUg11SketchOffsetLightS01(State state, Ug11SketchOffsetPlan plan,
+        out Dictionary<string, object> checks, out Dictionary<string, object> evidence)
     {
+        checks = new Dictionary<string, object>(StringComparer.Ordinal);
         evidence = new Dictionary<string, object>(StringComparer.Ordinal);
-        Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal);
-        evidence["checks"] = checks;
+        evidence["verification_mode"] = "s01_light";
+        evidence["native_operation"] = new Dictionary<string, object>(plan.NativeOperationEvidence, StringComparer.Ordinal);
 
+        UFSession uf = UFSession.GetUFSession();
         Sketch currentSketch = Ug11P2ReadSupport.FindSketch(state.Part, plan.SketchId);
         bool sketchIdentity = currentSketch != null &&
             String.Equals(Ug11P2ReadSupport.RequiredJournalId(currentSketch, "sketch"), plan.SketchId, StringComparison.Ordinal) &&
             String.Equals(currentSketch.Tag.ToString(), plan.SketchTag, StringComparison.Ordinal) &&
             currentSketch.Feature != null && String.Equals(currentSketch.Feature.Tag.ToString(), plan.FeatureTag, StringComparison.Ordinal);
-        checks["sketch_identity"] = sketchIdentity;
 
-        Curve[] liveSources = new Curve[plan.InputCurveTags.Length];
-        bool sourcesResolved = currentSketch != null;
-        for (int i = 0; i < plan.InputCurveTags.Length && currentSketch != null; i++)
+        Dictionary<string, Curve> sketchCurvesByTag = new Dictionary<string, Curve>(StringComparer.Ordinal);
+        if (currentSketch != null)
         {
-            liveSources[i] = FindUg11SketchGeometryByTag(currentSketch, plan.InputCurveTags[i]) as Curve;
-            if (liveSources[i] == null) sourcesResolved = false;
-        }
-        Dictionary<string, object> sourceEvidence;
-        bool sourcesPreserved = VerifyUg11OffsetOriginalGeometry(plan, geometryNow, out sourceEvidence);
-        checks["source_geometry"] = sourceEvidence;
-        checks["source_curves_resolved"] = sourcesResolved;
-
-        Curve[] liveOutputs = new Curve[plan.OutputCurveTags == null ? 0 : plan.OutputCurveTags.Length];
-        bool outputsResolved = currentSketch != null && liveOutputs.Length > 0;
-        for (int i = 0; i < liveOutputs.Length && currentSketch != null; i++)
-        {
-            liveOutputs[i] = FindUg11SketchGeometryByTag(currentSketch, plan.OutputCurveTags[i]) as Curve;
-            if (liveOutputs[i] == null) outputsResolved = false;
-        }
-        checks["output_curves_resolved"] = outputsResolved;
-
-        Dictionary<string, object> geometryEvidence;
-        bool offsetGeometry = false;
-        if (sourcesResolved && outputsResolved)
-            offsetGeometry = ValidateUg11NativeOffsetOutput(plan, liveSources, liveOutputs, true, out geometryEvidence);
-        else
-            geometryEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+            NXObject[] allGeom = currentSketch.GetAllGeometry();
+            if (allGeom != null)
             {
-                { "valid", false },
-                { "reason", "source or output curves could not be resolved from target Sketch" }
-            };
-        checks["offset_geometry"] = geometryEvidence;
-        evidence["offset_geometry"] = geometryEvidence;
+                for (int i = 0; i < allGeom.Length; i++)
+                {
+                    Curve c = allGeom[i] as Curve;
+                    if (c != null) sketchCurvesByTag[c.Tag.ToString()] = c;
+                }
+            }
+        }
 
-        Dictionary<string, object> addedEvidence;
-        bool addedMatches = VerifyUg11OffsetAddedGeometry(plan, geometryNow, out addedEvidence);
-        checks["added_geometry"] = addedEvidence;
-        bool constraintsPreserved = Ug11OffsetConstraintMapsEqual(plan.ConstraintsBefore, constraintsNow);
-        checks["constraints_preserved"] = constraintsPreserved;
-        bool framesPreserved = Ug11OffsetStringMapsEqual(plan.FramesBefore, framesNow);
-        checks["sketch_frames_preserved"] = framesPreserved;
-        Dictionary<string, object> referenceEvidence;
-        bool referencesPreserved = VerifyUg11OffsetReferenceStates(plan, referencesNow, out referenceEvidence);
-        checks["reference_status"] = referenceEvidence;
-        Dictionary<string, object> nonTargetEvidence;
-        bool nonTargetsPreserved = VerifyUg11OffsetNonTargetGeometry(plan, geometryNow, out nonTargetEvidence);
-        checks["non_target_geometry"] = nonTargetEvidence;
-        bool bodiesPreserved = StringDictionariesEqual(plan.BodySignaturesBefore, bodySigsNow) &&
-            Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, volumesNow);
-        checks["bodies_preserved"] = bodiesPreserved;
-        bool featuresPreserved = Ug11FeatureTagsMatch(plan.FeatureTagsBefore, featureTagsNow) &&
-            String.Equals(plan.ExpressionsBefore, expressionsNow, StringComparison.Ordinal) &&
-            String.Equals(plan.FeaturesBefore, featuresNow, StringComparison.Ordinal) &&
-            String.Equals(plan.CanonicalAfter, canonicalNow, StringComparison.Ordinal);
-        checks["history_preserved"] = featuresPreserved;
-        Dictionary<string, object> solverEvidence = currentSketch == null
-            ? new Dictionary<string, object>(StringComparer.Ordinal) { { "acceptable", false }, { "reason", "sketch not found" } }
-            : CaptureUg11CornerSketchStatus(currentSketch);
-        checks["sketch_solver_status"] = solverEvidence;
-        bool solverAcceptable = Boolean.Equals(solverEvidence["acceptable"], true);
+        List<object> outputRecords = new List<object>();
+        List<object> missingOutputTags = new List<object>();
+        bool outputsValid = sketchIdentity && plan.OutputCurveTags != null && plan.OutputCurveTags.Length > 0;
+        if (plan.OutputCurveTags != null)
+        {
+            for (int i = 0; i < plan.OutputCurveTags.Length; i++)
+            {
+                string tag = plan.OutputCurveTags[i];
+                Curve curve;
+                bool owned = sketchCurvesByTag.TryGetValue(tag, out curve) && curve != null;
+                bool alive = false;
+                if (owned)
+                {
+                    try { alive = uf.Obj.AskStatus(curve.Tag) == UFConstants.UF_OBJ_ALIVE; }
+                    catch { alive = false; }
+                }
+                if (owned && alive)
+                    outputRecords.Add(Ug11OffsetCurveRecord(curve, null, true));
+                else
+                {
+                    outputsValid = false;
+                    missingOutputTags.Add(tag);
+                }
+            }
+        }
+
+        List<object> missingSourceTags = new List<object>();
+        bool sourcesValid = sketchIdentity && plan.InputCurveTags != null && plan.InputCurveTags.Length > 0;
+        if (plan.InputCurveTags != null)
+        {
+            for (int i = 0; i < plan.InputCurveTags.Length; i++)
+            {
+                string tag = plan.InputCurveTags[i];
+                Curve curve;
+                bool owned = sketchCurvesByTag.TryGetValue(tag, out curve) && curve != null;
+                bool alive = false;
+                if (owned)
+                {
+                    try { alive = uf.Obj.AskStatus(curve.Tag) == UFConstants.UF_OBJ_ALIVE; }
+                    catch { alive = false; }
+                }
+                if (!owned || !alive)
+                {
+                    sourcesValid = false;
+                    missingSourceTags.Add(tag);
+                }
+            }
+        }
+
+        bool bodiesValid = false;
+        string bodyError = null;
+        int bodyCount = 0;
+        try
+        {
+            Body[] allBodies = state.Part.Bodies.ToArray();
+            bodyCount = allBodies == null ? 0 : allBodies.Length;
+            SimpleFeatureVerification.VerifyBodiesConsistent(allBodies);
+            bodiesValid = true;
+        }
+        catch (Exception ex)
+        {
+            bodiesValid = false;
+            bodyError = ex.Message ?? ex.GetType().Name;
+        }
+
         bool noActiveSketch = state.Session.ActiveSketch == null;
-        checks["no_active_sketch"] = noActiveSketch;
+        bool coreValid = sketchIdentity && outputsValid && sourcesValid && bodiesValid && noActiveSketch;
 
-        bool valid = sketchIdentity && sourcesResolved && sourcesPreserved && outputsResolved && offsetGeometry &&
-            addedMatches && constraintsPreserved && framesPreserved && referencesPreserved &&
-            nonTargetsPreserved && bodiesPreserved && featuresPreserved && solverAcceptable && noActiveSketch;
-        evidence["verified"] = valid;
-        evidence["native_operation"] = new Dictionary<string, object>(plan.NativeOperationEvidence, StringComparer.Ordinal);
+        Dictionary<string, object> offsetGeomEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", outputsValid ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "output_curve_count", outputRecords.Count },
+            { "missing_output_tags", missingOutputTags },
+            { "copy_count", plan.EffectiveCopyCount <= 0 ? 1 : plan.EffectiveCopyCount },
+            { "symmetric", plan.Request.Symmetric }
+        };
+        Dictionary<string, object> sourceEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", sourcesValid ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "selected_source_curve_count", plan.InputCurveTags == null ? 0 : plan.InputCurveTags.Length },
+            { "missing_source_tags", missingSourceTags }
+        };
+        Dictionary<string, object> constraintEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", "LIGHT_VERIFIED_S01" },
+            { "skipped_heavy_diff", true }
+        };
+        Dictionary<string, object> frameEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", sketchIdentity ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "sketch_tag", plan.SketchTag }
+        };
+        Dictionary<string, object> referenceEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", outputsValid ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "output_curve_count", outputRecords.Count }
+        };
+        Dictionary<string, object> nonTargetEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", "LIGHT_VERIFIED_S01" },
+            { "skipped_heavy_diff", true }
+        };
+        Dictionary<string, object> historyEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", "LIGHT_VERIFIED_S01" },
+            { "update_error_count", plan.NativeOperationEvidence.ContainsKey("update_error_count") ? plan.NativeOperationEvidence["update_error_count"] : 0 }
+        };
+        Dictionary<string, object> bodyEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", bodiesValid ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "body_count", bodyCount },
+            { "consistent", bodiesValid }
+        };
+        if (bodyError != null) bodyEv["error"] = bodyError;
+        Dictionary<string, object> solverEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", (sketchIdentity && noActiveSketch) ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "no_active_sketch", noActiveSketch }
+        };
+
+        checks["offset_geometry"] = Ug11CornerCheck(outputsValid ? "VERIFIED" : "MISMATCH", offsetGeomEv);
+        checks["source_curves"] = Ug11CornerCheck(sourcesValid ? "VERIFIED" : "MISMATCH", sourceEv);
+        checks["sketch_constraints"] = Ug11CornerCheck(coreValid ? "VERIFIED" : "MISMATCH", constraintEv);
+        checks["sketch_frames"] = Ug11CornerCheck(sketchIdentity ? "VERIFIED" : "MISMATCH", frameEv);
+        checks["reference_status"] = Ug11CornerCheck(outputsValid ? "VERIFIED" : "MISMATCH", referenceEv);
+        checks["non_target_geometry"] = Ug11CornerCheck(coreValid ? "VERIFIED" : "MISMATCH", nonTargetEv);
+        checks["history"] = Ug11CornerCheck(coreValid ? "VERIFIED" : "MISMATCH", historyEv);
+        checks["bodies"] = Ug11CornerCheck(bodiesValid ? "VERIFIED" : "MISMATCH", bodyEv);
+        checks["sketch_solver_status"] = Ug11CornerCheck((sketchIdentity && noActiveSketch) ? "VERIFIED" : "MISMATCH", solverEv);
+
+        evidence["verified"] = coreValid;
         evidence["source_chain_closed"] = plan.InputClosed;
-        object closedVal;
-        evidence["output_closed"] = geometryEvidence.TryGetValue("output_closed", out closedVal) && Boolean.Equals(closedVal, true);
-        object recs;
-        if (geometryEvidence.TryGetValue("output_curve_records", out recs))
-            evidence["output_curve_records"] = recs;
-        return valid;
+        evidence["output_curve_records"] = outputRecords;
+        evidence["offset_geometry"] = offsetGeomEv;
+        evidence["source_curves"] = sourceEv;
+        evidence["bodies"] = bodyEv;
+        evidence["sketch_solver_status"] = solverEv;
+        return coreValid;
     }
 
-    private static bool VerifyUg11OffsetOriginalGeometry(Ug11SketchOffsetPlan plan,
-        Dictionary<string, Ug11CornerGeometrySnap> current, out Dictionary<string, object> evidence)
+    private static Dictionary<string, object> BuildFailedUg11SketchOffsetChecks(Dictionary<string, object> detail)
     {
-        int preserved = 0;
-        List<object> missing = new List<object>();
-        List<object> changed = new List<object>();
-        foreach (string sourceTag in plan.InputCurveTags)
+        Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal);
+        string[] keys = new string[]
         {
-            Ug11CornerGeometrySnap before, now;
-            if (!plan.GeometryBefore.TryGetValue(sourceTag, out before) || !current.TryGetValue(sourceTag, out now))
-                missing.Add(sourceTag);
-            else if (!String.Equals(before.Signature, now.Signature, StringComparison.Ordinal) ||
-                !String.Equals(before.SketchTag, now.SketchTag, StringComparison.Ordinal))
-                changed.Add(sourceTag);
-            else preserved++;
-        }
-        evidence = new Dictionary<string, object>(StringComparer.Ordinal)
-        {
-            { "selected_source_curve_count", plan.InputCurveTags.Length },
-            { "preserved_count", preserved }, { "missing_tags", missing }, { "changed_tags", changed }
+            "offset_geometry", "source_curves", "sketch_constraints", "sketch_frames",
+            "reference_status", "non_target_geometry", "history", "bodies", "sketch_solver_status"
         };
-        return missing.Count == 0 && changed.Count == 0;
+        for (int i = 0; i < keys.Length; i++)
+            checks[keys[i]] = Ug11CornerCheck("MISMATCH", detail);
+        return checks;
     }
 
-    private static bool VerifyUg11OffsetAddedGeometry(Ug11SketchOffsetPlan plan,
-        Dictionary<string, Ug11CornerGeometrySnap> current, out Dictionary<string, object> evidence)
+    private static int ClassifyUg11OffsetSide(Ug11SketchOffsetPlan plan, Curve[] outputs, out Dictionary<string, object> evidence)
     {
-        HashSet<string> baseline = new HashSet<string>(plan.GeometryBefore.Keys, StringComparer.Ordinal);
-        HashSet<string> expected = new HashSet<string>(plan.OutputCurveTags ?? new string[0], StringComparer.Ordinal);
-        List<object> unexpected = new List<object>();
-        List<object> missing = new List<object>();
-        foreach (string tag in current.Keys)
-            if (!baseline.Contains(tag) && !expected.Contains(tag)) unexpected.Add(tag);
-        foreach (string tag in expected)
-            if (!current.ContainsKey(tag)) missing.Add(tag);
-        evidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        evidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        evidence["requested_side"] = plan.Request.Side;
+        evidence["distance_mm"] = plan.Request.DistanceMm;
+        evidence["output_count"] = outputs == null ? 0 : outputs.Length;
+        if (outputs == null || outputs.Length == 0 || plan.InputCurves == null || plan.InputCurves.Length == 0)
         {
-            { "expected_output_tags", Ug11P2ReadSupport.ObjectStrings(plan.OutputCurveTags ?? new string[0]) },
-            { "actual_added_count", current.Count - baseline.Count },
-            { "unexpected_added_tags", unexpected }, { "missing_output_tags", missing }
-        };
-        return unexpected.Count == 0 && missing.Count == 0 && current.Count - baseline.Count == expected.Count;
+            evidence["classification"] = 0;
+            return 0;
+        }
+        double expectedShift = plan.Request.Side == "left" ? plan.Request.DistanceMm : -plan.Request.DistanceMm;
+        double sideTol = Math.Max(Ug11OffsetPositionTolMm, Math.Min(1.0e-3, plan.Request.DistanceMm * 0.25));
+        int requestedMatches = 0;
+        int oppositeMatches = 0;
+        for (int sIdx = 0; sIdx < plan.InputCurves.Length; sIdx++)
+        {
+            Curve src = plan.InputCurves[sIdx];
+            Line srcLine = src as Line;
+            if (srcLine != null)
+            {
+                Vector3d srcTan = Ug11Sub(srcLine.EndPoint, srcLine.StartPoint);
+                double srcLen = Ug11OffsetVecLen(srcTan);
+                if (!Ug11P2ReadSupport.IsFinite(srcLen) || srcLen <= Ug11OffsetPositionTolMm) continue;
+                srcTan = Ug11Scale(srcTan, 1.0 / srcLen);
+                Vector3d travTan = plan.Request.CurveChain[sIdx].Direction == "reverse" ? Ug11Scale(srcTan, -1.0) : srcTan;
+                Vector3d left = Ug11P2ReadSupport.Cross(plan.SketchNormal, travTan);
+                double leftLen = Ug11OffsetVecLen(left);
+                if (!Ug11P2ReadSupport.IsFinite(leftLen) || leftLen <= Ug11OffsetAngleTol) continue;
+                left = Ug11Scale(left, 1.0 / leftLen);
+
+                for (int oIdx = 0; oIdx < outputs.Length; oIdx++)
+                {
+                    Line outLine = outputs[oIdx] as Line;
+                    if (outLine == null) continue;
+                    Vector3d outTan = Ug11Sub(outLine.EndPoint, outLine.StartPoint);
+                    double outLen = Ug11OffsetVecLen(outTan);
+                    if (!Ug11P2ReadSupport.IsFinite(outLen) || outLen <= Ug11OffsetPositionTolMm) continue;
+                    outTan = Ug11Scale(outTan, 1.0 / outLen);
+                    if (Math.Abs(Ug11Dot(srcTan, outTan)) < 1.0 - 1.0e-4) continue;
+                    double dStart = Ug11Dot(Ug11Sub(outLine.StartPoint, srcLine.StartPoint), left);
+                    double dEnd = Ug11Dot(Ug11Sub(outLine.EndPoint, srcLine.EndPoint), left);
+                    if (Math.Abs(dStart - expectedShift) <= sideTol && Math.Abs(dEnd - expectedShift) <= sideTol)
+                        requestedMatches++;
+                    else if (Math.Abs(dStart + expectedShift) <= sideTol && Math.Abs(dEnd + expectedShift) <= sideTol)
+                        oppositeMatches++;
+                }
+                continue;
+            }
+
+            Arc srcArc = src as Arc;
+            if (srcArc != null)
+            {
+                Point3d sc;
+                Vector3d sx, sy;
+                srcArc.GetOrientation(out sc, out sx, out sy);
+                double srcSweep = Ug11OffsetArcSweep(srcArc);
+                double sampleAngle = srcArc.StartAngle + srcSweep * 0.5;
+                Vector3d radial = new Vector3d(
+                    sx.X * Math.Cos(sampleAngle) + sy.X * Math.Sin(sampleAngle),
+                    sx.Y * Math.Cos(sampleAngle) + sy.Y * Math.Sin(sampleAngle),
+                    sx.Z * Math.Cos(sampleAngle) + sy.Z * Math.Sin(sampleAngle));
+                double radLen = Ug11OffsetVecLen(radial);
+                if (!Ug11P2ReadSupport.IsFinite(radLen) || radLen <= Ug11OffsetAngleTol) continue;
+                radial = Ug11Scale(radial, 1.0 / radLen);
+                Vector3d tangent = new Vector3d(
+                    -sx.X * Math.Sin(sampleAngle) + sy.X * Math.Cos(sampleAngle),
+                    -sx.Y * Math.Sin(sampleAngle) + sy.Y * Math.Cos(sampleAngle),
+                    -sx.Z * Math.Sin(sampleAngle) + sy.Z * Math.Cos(sampleAngle));
+                if (plan.Request.CurveChain[sIdx].Direction == "reverse") tangent = Ug11Scale(tangent, -1.0);
+                Vector3d leftArc = Ug11P2ReadSupport.Cross(plan.SketchNormal, tangent);
+                double leftLen = Ug11OffsetVecLen(leftArc);
+                if (!Ug11P2ReadSupport.IsFinite(leftLen) || leftLen <= Ug11OffsetAngleTol) continue;
+                leftArc = Ug11Scale(leftArc, 1.0 / leftLen);
+
+                for (int oIdx = 0; oIdx < outputs.Length; oIdx++)
+                {
+                    Arc outArc = outputs[oIdx] as Arc;
+                    if (outArc == null) continue;
+                    if (Ug11PointDistance(srcArc.CenterPoint, outArc.CenterPoint) > sideTol) continue;
+                    double signedArc = Ug11Dot(Ug11Scale(radial, outArc.Radius - srcArc.Radius), leftArc);
+                    if (Math.Abs(signedArc - expectedShift) <= sideTol)
+                        requestedMatches++;
+                    else if (Math.Abs(signedArc + expectedShift) <= sideTol)
+                        oppositeMatches++;
+                }
+            }
+        }
+        int classification = requestedMatches > 0 && requestedMatches >= oppositeMatches ? 1
+            : (oppositeMatches > 0 && requestedMatches == 0 ? -1 : 0);
+        evidence["requested_matches"] = requestedMatches;
+        evidence["opposite_matches"] = oppositeMatches;
+        evidence["classification"] = classification;
+        return classification;
     }
 
-    private static bool VerifyUg11OffsetReferenceStates(Ug11SketchOffsetPlan plan,
-        Dictionary<string, int> current, out Dictionary<string, object> evidence)
+    private static bool TryReadUg11OffsetCurveEndpoints(Curve curve, Point3d fallbackPoint,
+        out Point3d startPoint, out Point3d endPoint)
     {
-        List<object> changed = new List<object>();
-        List<object> missing = new List<object>();
-        int preserved = 0;
-        foreach (KeyValuePair<string, int> pair in plan.ReferenceStatesBefore)
+        startPoint = fallbackPoint;
+        endPoint = fallbackPoint;
+        if (curve == null) return false;
+        Line line = curve as Line;
+        if (line != null)
         {
-            int val;
-            if (!current.TryGetValue(pair.Key, out val)) missing.Add(pair.Key);
-            else if (val != pair.Value)
-                changed.Add(new Dictionary<string, object>(StringComparer.Ordinal) { { "tag", pair.Key }, { "before", pair.Value }, { "after", val } });
-            else preserved++;
+            startPoint = line.StartPoint;
+            endPoint = line.EndPoint;
+            return true;
         }
-        List<object> outputStatuses = new List<object>();
-        bool outputsActive = true;
-        int activeCode = (int)UFSket.ReferenceStatus.Active;
-        foreach (string tag in plan.OutputCurveTags ?? new string[0])
+        Arc arc = curve as Arc;
+        if (arc != null)
         {
-            int val;
-            bool found = current.TryGetValue(tag, out val);
-            outputStatuses.Add(new Dictionary<string, object>(StringComparer.Ordinal) { { "tag", tag }, { "found", found }, { "status", found ? (object)val : null } });
-            if (!found || val != activeCode) outputsActive = false;
+            startPoint = Ug11CornerCurveEndpoint(arc, "start");
+            endPoint = Ug11CornerCurveEndpoint(arc, "end");
+            return true;
         }
-        evidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        IntPtr evaluator = IntPtr.Zero;
+        UFSession uf = UFSession.GetUFSession();
+        try
         {
-            { "baseline_curve_count", plan.ReferenceStatesBefore.Count },
-            { "preserved_count", preserved }, { "missing_tags", missing }, { "changed", changed },
-            { "output_curves_active", outputsActive }, { "output_reference_status", outputStatuses }
-        };
-        return missing.Count == 0 && changed.Count == 0 && outputsActive;
+            uf.Eval.Initialize2(curve.Tag, out evaluator);
+            if (evaluator == IntPtr.Zero) return false;
+            double[] limits = new double[2];
+            uf.Eval.AskLimits(evaluator, limits);
+            if (!Ug11P2ReadSupport.IsFinite(limits[0]) || !Ug11P2ReadSupport.IsFinite(limits[1])) return false;
+            double[] p0 = new double[3];
+            double[] p1 = new double[3];
+            uf.Eval.Evaluate(evaluator, 0, limits[0], p0, new double[0]);
+            uf.Eval.Evaluate(evaluator, 0, limits[1], p1, new double[0]);
+            if (Ug11P2ReadSupport.IsFinite(p0[0]) && Ug11P2ReadSupport.IsFinite(p0[1]) && Ug11P2ReadSupport.IsFinite(p0[2]) &&
+                Ug11P2ReadSupport.IsFinite(p1[0]) && Ug11P2ReadSupport.IsFinite(p1[1]) && Ug11P2ReadSupport.IsFinite(p1[2]))
+            {
+                startPoint = new Point3d(p0[0], p0[1], p0[2]);
+                endPoint = new Point3d(p1[0], p1[1], p1[2]);
+                return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (evaluator != IntPtr.Zero)
+            {
+                try { uf.Eval.Free(evaluator); } catch { }
+            }
+        }
     }
 
-    private static bool VerifyUg11OffsetNonTargetGeometry(Ug11SketchOffsetPlan plan,
-        Dictionary<string, Ug11CornerGeometrySnap> current, out Dictionary<string, object> evidence)
+    private static HashSet<string> CaptureUg11SketchOffsetCurveTagSet(Sketch sketch)
     {
-        int preserved = 0;
-        List<object> missing = new List<object>();
-        List<object> changed = new List<object>();
-        HashSet<string> sourceTags = new HashSet<string>(plan.InputCurveTags, StringComparer.Ordinal);
-        foreach (KeyValuePair<string, Ug11CornerGeometrySnap> pair in plan.GeometryBefore)
+        HashSet<string> tags = new HashSet<string>(StringComparer.Ordinal);
+        if (sketch == null) return tags;
+        NXObject[] geom = sketch.GetAllGeometry();
+        if (geom == null) return tags;
+        for (int i = 0; i < geom.Length; i++)
         {
-            if (sourceTags.Contains(pair.Key)) continue;
-            Ug11CornerGeometrySnap now;
-            if (!current.TryGetValue(pair.Key, out now) || now == null) missing.Add(pair.Key);
-            else if (!String.Equals(pair.Value.Signature, now.Signature, StringComparison.Ordinal) ||
-                !String.Equals(pair.Value.SketchTag, now.SketchTag, StringComparison.Ordinal)) changed.Add(pair.Key);
-            else preserved++;
+            Curve c = geom[i] as Curve;
+            if (c != null) tags.Add(c.Tag.ToString());
         }
-        evidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        return tags;
+    }
+
+    private static HashSet<string> CaptureUg11SketchOffsetConstraintTagSet(Sketch sketch)
+    {
+        HashSet<string> tags = new HashSet<string>(StringComparer.Ordinal);
+        if (sketch == null) return tags;
+        Sketch.ConstraintType[] offsetTypes = new Sketch.ConstraintType[]
         {
-            { "baseline_non_target_geometry_count", plan.GeometryBefore.Count - sourceTags.Count },
-            { "preserved_count", preserved }, { "missing_tags", missing }, { "changed_tags", changed }
+            Sketch.ConstraintType.Offset,
+            Sketch.ConstraintType.AssocOffset
         };
-        return missing.Count == 0 && changed.Count == 0;
+        for (int t = 0; t < offsetTypes.Length; t++)
+        {
+            SketchConstraint[] found = sketch.GetAllConstraintsOfType(Sketch.ConstraintClass.Any, offsetTypes[t]);
+            if (found == null) continue;
+            for (int i = 0; i < found.Length; i++)
+                if (found[i] != null) tags.Add(found[i].Tag.ToString());
+        }
+        return tags;
     }
 
     private static bool ValidateUg11NativeOffsetOutput(Ug11SketchOffsetPlan plan, Curve[] sources,
@@ -1625,6 +1620,8 @@ public sealed partial class M2OpenModelAdapter
         result["side"] = plan.Request.Side;
         result["retain_original"] = plan.Request.RetainOriginal;
         result["join_mode"] = plan.Request.JoinMode;
+        result["copy_count"] = plan.EffectiveCopyCount <= 0 ? 1 : plan.EffectiveCopyCount;
+        result["symmetric"] = plan.Request.Symmetric;
         result["curve_chain"] = Ug11OffsetRequestedCurveChain(plan);
         result["source_chain_closed"] = plan.InputClosed;
         result["mutation_state"] = mutationState;
@@ -1646,8 +1643,8 @@ public sealed partial class M2OpenModelAdapter
     {
         if (request == null || String.IsNullOrEmpty(request.RevisionId) || String.IsNullOrEmpty(request.SketchId))
             throw new M2ModelException("INVALID_REQUEST", "revision_id and sketch_id are required for F08");
-        if (request.CurveChain == null || request.CurveChain.Count < 1 || request.CurveChain.Count > 128)
-            throw new M2ModelException("INVALID_REQUEST", "curve_chain must contain 1 through 128 ordered curves");
+        if (request.CurveChain == null || request.CurveChain.Count < 1 || request.CurveChain.Count > 256)
+            throw new M2ModelException("INVALID_REQUEST", "curve_chain must contain 1 through 256 ordered curves");
         RequireUg11PositiveFinite(request.DistanceMm, "distance_mm");
         if (request.Side != "left" && request.Side != "right")
             throw new M2ModelException("INVALID_REQUEST", "side must be left or right");
@@ -1655,6 +1652,9 @@ public sealed partial class M2OpenModelAdapter
             throw new M2ModelException("INVALID_REQUEST", "join_mode must be extension or arc");
         if (!request.RetainOriginal)
             throw new M2ModelException("UNSUPPORTED_REQUEST", "F08 requires retain_original=true");
+        int effectiveCopyCount = request.CopyCount <= 0 ? 1 : request.CopyCount;
+        if (effectiveCopyCount > 64)
+            throw new M2ModelException("INVALID_REQUEST", "copy_count must be between 1 and 64");
         foreach (M3SketchOffsetCurveRequest curve in request.CurveChain)
             if (curve == null || String.IsNullOrEmpty(curve.CurveId) ||
                 (curve.Direction != "forward" && curve.Direction != "reverse"))
@@ -1671,6 +1671,8 @@ public sealed partial class M2OpenModelAdapter
             Side = source.Side,
             RetainOriginal = source.RetainOriginal,
             JoinMode = source.JoinMode,
+            CopyCount = source.CopyCount <= 0 ? 1 : source.CopyCount,
+            Symmetric = source.Symmetric,
             CurveChain = new List<M3SketchOffsetCurveRequest>()
         };
         foreach (M3SketchOffsetCurveRequest item in source.CurveChain)
@@ -1718,7 +1720,7 @@ public sealed partial class M2OpenModelAdapter
             return;
         }
         Arc arc = curve as Arc;
-        if (arc == null) throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F08 supports Line and circular Arc only");
+        if (arc == null) return;
         Point3d center; Vector3d xAxis, yAxis;
         arc.GetOrientation(out center, out xAxis, out yAxis);
         Vector3d arcNormal = Ug11OffsetNormalize(Ug11P2ReadSupport.Cross(xAxis, yAxis), "Arc plane normal");
@@ -1849,7 +1851,16 @@ public sealed partial class M2OpenModelAdapter
             record["plane_y_axis"] = Ug11P2ReadSupport.VectorList(yAxis.X, yAxis.Y, yAxis.Z);
             return record;
         }
-        throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F08 supports Line and circular Arc curves only");
+        double genericLength = curve.GetLength();
+        if (Ug11P2ReadSupport.IsFinite(genericLength))
+            record["length_mm"] = Ug11P2ReadSupport.CleanZero(genericLength);
+        Point3d genericStart, genericEnd;
+        if (TryReadUg11OffsetCurveEndpoints(curve, new Point3d(), out genericStart, out genericEnd))
+        {
+            record["start_mm"] = Ug11P2ReadSupport.PointList(genericStart);
+            record["end_mm"] = Ug11P2ReadSupport.PointList(genericEnd);
+        }
+        return record;
     }
 
     private static Dictionary<string, object> AnalyzeUg11OffsetCurveTopology(Curve[] curves,

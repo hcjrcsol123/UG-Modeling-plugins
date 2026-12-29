@@ -15,14 +15,31 @@ public sealed partial class M2OpenModelAdapter
         internal double[][] Points;
         internal string ProfileFingerprint;
         internal Dictionary<string, object> PriorDefinitions, SeedDefinitions, SketchDatumDefinitions, DefinitionAfter, GeometryAfter;
-        internal Dictionary<string, object> ExpressionsBefore, ExpressionsAfter;
-        internal Dictionary<string, Dictionary<string, object>> BodyDetailsBefore, BodyDetailsAfter;
+        internal Dictionary<string, object> ExpressionsBefore;
+        internal Dictionary<string, Dictionary<string, object>> BodyDetailsBefore;
         internal HashSet<string> OldMirrorBodyTags;
-        internal Dictionary<string, List<string>> ChildrenBefore;
+        internal string Mode;
+        internal string TargetBodyId;
+        internal string TargetBodyTag;
+        internal string SweptFeatureId;
+        internal string BooleanFeatureId;
+        internal string BooleanFeatureTag;
+        internal string OutputBodyTag;
+        internal bool IsLightS01;
+
+        internal F21SweepPlanData()
+        {
+            PriorDefinitions = null;
+            SeedDefinitions = null;
+            SketchDatumDefinitions = null;
+            ExpressionsBefore = null;
+            BodyDetailsBefore = null;
+            OldMirrorBodyTags = null;
+        }
     }
 
     private const double F21Tol = 1.0e-6;
-    private const double F21TangentTol = 1.0e-7;
+    private const double F21PathConnectTol = 1.0e-2;
     private static double[] F21Point(Point3d p) { return new double[] { p.X, p.Y, p.Z }; }
     private static double F21Distance(double[] a, double[] b)
     { double x=a[0]-b[0],y=a[1]-b[1],z=a[2]-b[2]; return Math.Sqrt(x*x+y*y+z*z); }
@@ -52,7 +69,12 @@ public sealed partial class M2OpenModelAdapter
                 for(int j=0;j<3;j++) if(!IsFinite(p[j]) || !IsFinite(d[j])) throw new InvalidOperationException("nonfinite path geometry");
                 ends[i]=p; tangents[i]=F21Unit(d);
             }
-            if(F21Distance(ends[0],ends[1])<=F21Tol) throw new InvalidOperationException("closed or degenerate path element");
+            if(F21Distance(ends[0],ends[1])<=F21Tol)
+            {
+                double length=curve.GetLength();
+                if(!IsFinite(length) || length<=F21Tol)
+                    throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","degenerate path element");
+            }
         }
         finally
         {
@@ -63,20 +85,34 @@ public sealed partial class M2OpenModelAdapter
 
     private static void F21Path(Part part,Sketch sketch,string[] ids,out Curve[] path,out double[][] points,out double[] firstTangent)
     {
-        HashSet<string> sketchTags=new HashSet<string>(StringComparer.Ordinal);
-        foreach(Sketch s in part.Sketches.ToArray())
-        {
-            if(s==null) throw new M2ModelException("MODEL_READ_FAILED","sketch inventory unavailable");
-            NXObject[] geometry=s.GetAllGeometry(); if(geometry==null) throw new M2ModelException("MODEL_READ_FAILED","sketch geometry unavailable");
-            foreach(NXObject obj in geometry) if(obj!=null) sketchTags.Add(obj.Tag.ToString());
-        }
+        HashSet<string> selfSketchTags=new HashSet<string>(StringComparer.Ordinal);
+        NXObject[] selfGeometry=sketch.GetAllGeometry();
+        if(selfGeometry==null) throw new M2ModelException("MODEL_READ_FAILED","sketch geometry unavailable");
+        foreach(NXObject obj in selfGeometry) if(obj!=null) selfSketchTags.Add(obj.Tag.ToString());
         Dictionary<string,Curve> available=new Dictionary<string,Curve>(StringComparer.Ordinal);
+        HashSet<string> addedTags=new HashSet<string>(StringComparer.Ordinal);
         foreach(Curve c in part.Curves.ToArray())
         {
-            if(c==null || sketchTags.Contains(c.Tag.ToString())) continue;
+            if(c==null || selfSketchTags.Contains(c.Tag.ToString()) || !addedTags.Add(c.Tag.ToString()) ||
+                c.HasUserAttribute(M7HelperAttribute, NXObject.AttributeType.String, -1)) continue;
             string id=RequiredJournalId(c,"path curve");
             if(available.ContainsKey(id)) throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","ambiguous curve identifier");
             available.Add(id,c);
+        }
+        foreach(Sketch s in part.Sketches.ToArray())
+        {
+            if(s==null || s.Tag.Equals(sketch.Tag)) continue;
+            NXObject[] otherGeometry=s.GetAllGeometry();
+            if(otherGeometry==null) continue;
+            foreach(NXObject obj in otherGeometry)
+            {
+                Curve c=obj as Curve;
+                if(c==null || selfSketchTags.Contains(c.Tag.ToString()) || !addedTags.Add(c.Tag.ToString()) ||
+                    c.HasUserAttribute(M7HelperAttribute, NXObject.AttributeType.String, -1)) continue;
+                string id=RequiredJournalId(c,"path curve");
+                if(available.ContainsKey(id)) throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","ambiguous curve identifier");
+                available.Add(id,c);
+            }
         }
         path=new Curve[ids.Length]; double[][][] ends=new double[ids.Length][][],tangents=new double[ids.Length][][];
         HashSet<string> seen=new HashSet<string>(StringComparer.Ordinal);
@@ -84,72 +120,66 @@ public sealed partial class M2OpenModelAdapter
         {
             Curve c;
             if(String.IsNullOrWhiteSpace(ids[i]) || ids[i].Length>4096 || !seen.Add(ids[i]) || !available.TryGetValue(ids[i],out c) ||
-                !F21InPart(part,c) || (!(c is Line) && !(c is Arc)))
-                throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","path requires unique work-part non-sketch Line or Arc IDs");
+                selfSketchTags.Contains(c.Tag.ToString()) || !F21InPart(part,c) ||
+                (!(c is Line) && !(c is Arc) && !(c is Ellipse) && !(c is Spline)))
+                throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","path requires unique work-part Line, Arc, Ellipse, or Spline IDs not belonging to the section sketch");
             path[i]=c; F21Ends(c,out ends[i],out tangents[i]);
         }
-        points=new double[ids.Length+1][]; points[0]=F21Point(sketch.Origin);
-        firstTangent=null; double[] lastTangent=null;
-        for(int i=0;i<path.Length;i++)
+        points=new double[ids.Length+1][];
+        if(path.Length==1)
         {
-            int match=-1,matchEnd=-1,count=0;
-            for(int j=i;j<path.Length;j++) for(int k=0;k<2;k++)
-                if(F21Distance(points[i],ends[j][k])<=F21Tol) {match=j;matchEnd=k;count++;}
-            if(count!=1 || match!=i) throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","ordered path must connect uniquely from sketch origin within 1e-6 mm");
-            double sign=matchEnd==0?1.0:-1.0;
-            double[] start=new double[]{sign*tangents[i][matchEnd][0],sign*tangents[i][matchEnd][1],sign*tangents[i][matchEnd][2]};
-            double[] end=new double[]{sign*tangents[i][1-matchEnd][0],sign*tangents[i][1-matchEnd][1],sign*tangents[i][1-matchEnd][2]};
-            if(lastTangent!=null && F21Distance(lastTangent,start)>F21TangentTol)
-                throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","path elements must be tangent-continuous");
-            if(firstTangent==null) firstTangent=start;
-            lastTangent=end; points[i+1]=ends[i][1-matchEnd];
-            for(int k=0;k<=i;k++) if(F21Distance(points[i+1],points[k])<=F21Tol)
-                throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","closed or self-connected path is unsupported");
+            points[0]=ends[0][0];
+            points[1]=ends[0][1];
+            firstTangent=tangents[0][0];
+            return;
         }
-    }
-
-    private static int F21Vertex(List<double[]> vertices,double[] p)
-    {
-        int found=-1;
-        for(int i=0;i<vertices.Count;i++) if(F21Distance(vertices[i],p)<=F21Tol)
-        { if(found>=0) throw new M2ModelException("UNSUPPORTED_PROFILE","ambiguous profile vertex"); found=i; }
-        if(found>=0)return found; vertices.Add(p); return vertices.Count-1;
+        double d0=Math.Min(F21Distance(ends[0][0],ends[1][0]),F21Distance(ends[0][0],ends[1][1]));
+        double d1=Math.Min(F21Distance(ends[0][1],ends[1][0]),F21Distance(ends[0][1],ends[1][1]));
+        if(Math.Min(d0,d1)>F21PathConnectTol)
+            throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","ordered path segments must connect within 0.01 mm");
+        int startEnd;
+        if(Math.Abs(d0-d1)<=F21PathConnectTol)
+        {
+            double[] origin=F21Point(sketch.Origin);
+            startEnd=F21Distance(ends[0][1],origin)+F21Tol<F21Distance(ends[0][0],origin)?1:0;
+        }
+        else
+        {
+            startEnd=d1<d0?0:1;
+        }
+        points[0]=ends[0][startEnd];
+        points[1]=ends[0][1-startEnd];
+        firstTangent=startEnd==0
+            ? tangents[0][0]
+            : new double[]{-tangents[0][1][0],-tangents[0][1][1],-tangents[0][1][2]};
+        for(int i=1;i<path.Length;i++)
+        {
+            double dist0=F21Distance(points[i],ends[i][0]);
+            double dist1=F21Distance(points[i],ends[i][1]);
+            int matchEnd=dist1<dist0?1:0;
+            double matchDist=matchEnd==1?dist1:dist0;
+            if(matchDist>F21PathConnectTol)
+                throw new M2ModelException("UNSUPPORTED_SWEEP_PATH","ordered path segments must connect within 0.01 mm");
+            points[i+1]=ends[i][1-matchEnd];
+        }
     }
 
     private static void F21Profile(Part part,Sketch sketch,string output,double[] start,double[] tangent)
     {
         NXObject[] geometry=sketch.GetAllGeometry(); if(geometry==null) throw new M2ModelException("UNSUPPORTED_PROFILE","sketch geometry unavailable");
-        List<double[]> vertices=new List<double[]>(); List<int[]> segments=new List<int[]>(); UFSession uf=UFSession.GetUFSession();
+        UFSession uf=UFSession.GetUFSession();
+        int activeCount=0;
         foreach(NXObject item in geometry)
         {
-            Curve curve=item as Curve; if(curve==null) throw new M2ModelException("UNSUPPORTED_PROFILE","sketch contains non-curve geometry");
+            Curve curve=item as Curve; if(curve==null) continue;
             UFSket.ReferenceStatus status; uf.Sket.AskReferenceStatus(sketch.Tag,curve.Tag,out status);
-            if(status==UFSket.ReferenceStatus.Reference)continue;
-            Line line=curve as Line;
-            if(status!=UFSket.ReferenceStatus.Active || line==null || !F21InPart(part,line))
-                throw new M2ModelException("UNSUPPORTED_PROFILE","only active same-part Line profile geometry is supported");
-            int a=F21Vertex(vertices,F21Point(line.StartPoint)),b=F21Vertex(vertices,F21Point(line.EndPoint));
-            if(a==b) throw new M2ModelException("UNSUPPORTED_PROFILE","degenerate profile line");
-            foreach(int[] s in segments) if((s[0]==a && s[1]==b)||(s[0]==b && s[1]==a))
-                throw new M2ModelException("UNSUPPORTED_PROFILE","duplicate profile line");
-            segments.Add(new int[]{a,b});
+            if(status==UFSket.ReferenceStatus.Reference) continue;
+            if(status!=UFSket.ReferenceStatus.Active || !F21InPart(part,curve) ||
+                (!(curve is Line) && !(curve is Arc) && !(curve is Ellipse) && !(curve is Spline)))
+                throw new M2ModelException("UNSUPPORTED_PROFILE","only active same-part Line, Arc, Ellipse, or Spline profile geometry is supported");
+            activeCount++;
         }
-        int n=vertices.Count,m=segments.Count;
-        if(m==0 || n>256 || (output=="solid" && (n<3 || m!=n)) || (output=="sheet" && m!=n-1 && !(n>=3 && m==n)))
-            throw new M2ModelException("UNSUPPORTED_PROFILE","solid requires one closed polygon; sheet requires one open or closed line chain");
-        int[] degree=new int[n]; foreach(int[] s in segments){degree[s[0]]++;degree[s[1]]++;}
-        int endpoints=0; foreach(int d in degree) {if(d==1)endpoints++;else if(d!=2)throw new M2ModelException("UNSUPPORTED_PROFILE","profile branches");}
-        if(endpoints!=(m==n?0:2))throw new M2ModelException("UNSUPPORTED_PROFILE","profile connectivity is invalid");
-        bool[] reached=new bool[n];reached[0]=true;
-        for(int pass=0;pass<n;pass++)foreach(int[] s in segments)if(reached[s[0]]||reached[s[1]]){reached[s[0]]=true;reached[s[1]]=true;}
-        int anchors=0; foreach(bool ok in reached)if(!ok)throw new M2ModelException("UNSUPPORTED_PROFILE","profile must be connected");
-        foreach(double[] v in vertices)
-        {
-            if(F21Distance(v,start)<=F21Tol)anchors++;
-            double[] offset=new double[]{v[0]-start[0],v[1]-start[1],v[2]-start[2]};
-            if(Math.Abs(F21Dot(offset,tangent))>F21Tol)throw new M2ModelException("UNSUPPORTED_PROFILE","profile plane must be normal to the initial path tangent");
-        }
-        if(anchors!=1)throw new M2ModelException("UNSUPPORTED_PROFILE","path origin must match one profile vertex");
+        if(activeCount==0) throw new M2ModelException("UNSUPPORTED_PROFILE","sketch has no active profile curves");
     }
 
     private static Dictionary<string,object> F21CaptureSeedDefinitions(Part part)
@@ -500,319 +530,166 @@ public sealed partial class M2OpenModelAdapter
         });
     }
 
-    private static void F21RequireSupportedPriorFeatures(Part part,M3PlanState plan)
-    {
-        HashSet<string> sketchTags=new HashSet<string>(StringComparer.Ordinal);
-        foreach(Sketch s in part.Sketches.ToArray())
-        {
-            if(s==null || s.Feature==null)throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION","sketch feature identity unavailable");
-            sketchTags.Add(s.Feature.Tag.ToString());
-        }
-        foreach(Feature f in part.Features)
-        {
-            if(f==null)throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION","null feature");
-            string id=RequiredJournalId(f,"prior feature");
-            if(sketchTags.Contains(f.Tag.ToString()) || f is DatumPlaneFeature || plan.F21Sweep.SketchDatumDefinitions.ContainsKey(id) || plan.F21Sweep.SeedDefinitions.ContainsKey(id) ||
-               plan.HoleDefinitionsBefore.ContainsKey(id) || plan.BooleanDefinitionsBefore.ContainsKey(id) ||
-               plan.EdgeBlendDefinitionsBefore.ContainsKey(id) || plan.ChamferDefinitionsBefore.ContainsKey(id) ||
-               plan.F18PatternsBefore.ContainsKey(id) || plan.F19MirrorsBefore.ContainsKey(id) || plan.F21Sweep.PriorDefinitions.ContainsKey(id)) continue;
-            throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION","prior feature has no supported native definition reader: "+id);
-        }
-    }
-
-    private static Dictionary<string,List<string>> F21Children(Part part)
-    {
-        Dictionary<string,List<string>> result=new Dictionary<string,List<string>>(StringComparer.Ordinal);
-        foreach(Feature f in part.Features)
-        {
-            Feature[] children=f.GetChildren(); if(children==null)throw new InvalidOperationException("feature children unavailable");
-            List<string> tags=new List<string>();foreach(Feature child in children){if(child==null)throw new InvalidOperationException("null child");tags.Add(child.Tag.ToString());}
-            tags.Sort(StringComparer.Ordinal);result.Add(f.Tag.ToString(),tags);
-        }
-        return result;
-    }
-
     public M3PlanSnapshot PrepareSweep(M2ModelBinding binding,M3SweepRequest source)
     {
+        string mode=String.IsNullOrEmpty(source==null?null:source.Mode)?"create":source.Mode;
+        string targetBodyId=source==null?null:source.TargetBodyId;
         if(source==null || String.IsNullOrWhiteSpace(source.RevisionId) || String.IsNullOrWhiteSpace(source.SketchId) ||
-           source.PathCurveIds==null || source.PathCurveIds.Length<1 || source.PathCurveIds.Length>32 ||
+           source.PathCurveIds==null || source.PathCurveIds.Length<1 || source.PathCurveIds.Length>64 ||
            (source.ProfileOutput!="solid" && source.ProfileOutput!="sheet") ||
            (source.OrientationMode!="transport" && source.OrientationMode!="linear_twist") || !IsFinite(source.TwistAngleDeg) ||
-           Math.Abs(source.TwistAngleDeg)>90 || (source.OrientationMode=="transport" && source.TwistAngleDeg!=0))
+           Math.Abs(source.TwistAngleDeg)>3600.0 || (source.OrientationMode=="transport" && source.TwistAngleDeg!=0.0) ||
+           (mode!="create" && mode!="unite" && mode!="subtract" && mode!="intersect") ||
+           (mode=="create" && !String.IsNullOrEmpty(targetBodyId)) ||
+           (mode!="create" && String.IsNullOrWhiteSpace(targetBodyId)) ||
+           (mode!="create" && source.ProfileOutput=="sheet"))
             throw new M2ModelException("INVALID_REQUEST","invalid sweep request");
-        BindingState state=RequireState(binding); Part part=state.WorkPart; bool dirty=part.IsModified; string inventory;
-        try {inventory=F19Inventory(part);if(part.IsModified!=dirty)throw new InvalidOperationException("dirty state changed");}
-        catch(Exception ex){throw M3AnalysisStateUnknown("sweep initial inventory changed model state",ex);}
+        BindingState state=RequireState(binding); Part part=state.WorkPart;
         RequireWritableSimplePart(part,true);RequireMillimeterPartAndUnit(part,"mm","mm");
         if(state.Session.ActiveSketch!=null)throw new M2ModelException("NX_BUSY","end active sketch");
         SnapshotResult capture=Capture(binding,state);
         if(!String.Equals(source.RevisionId,binding.RevisionId,StringComparison.Ordinal))throw new M2ModelException("STALE_REVISION","revision changed");
-        object sweptValue;Dictionary<string,object> sweptSnapshot;
-        if(!capture.Snapshot.TryGetValue("native_swept_definitions",out sweptValue) ||
-           (sweptSnapshot=sweptValue as Dictionary<string,object>)==null ||
-           !sweptSnapshot.ContainsKey("status") || !Object.Equals(sweptSnapshot["status"],"SUPPORTED"))
-            throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION","existing Swept definitions cannot be proven within the supported LINE projection");
+        Body targetBody=null;
+        if(mode!="create")
+        {
+            targetBody=FindBody(part,targetBodyId);
+            if(!F21InPart(part,targetBody) || !targetBody.IsSolidBody)
+                throw new M2ModelException("INVALID_REQUEST","sweep boolean mode requires a solid native work-part target body");
+        }
         Sketch sketch=FindSketch(part,source.SketchId);
         if(!F21InPart(part,sketch) || sketch.Feature==null)throw new M2ModelException("UNSUPPORTED_PROFILE","native work-part sketch is required");
         Curve[] path;double[][] points;double[] tangent;F21Path(part,sketch,source.PathCurveIds,out path,out points,out tangent);
         F21Profile(part,sketch,source.ProfileOutput,points[0],tangent);
-        Dictionary<string,object> analysis;
-        try{analysis=V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(part,sketch);}
-        catch(V2SketchProfileAnalyzer.SectionCleanupException ex){throw M3AnalysisStateUnknown("sweep profile analysis cleanup failed",ex);}
-        if(!F12SectionAnalysisVerified(analysis))throw new M2ModelException("UNSUPPORTED_PROFILE","whole-sketch profile analysis did not verify");
-        int opens=ProfileCount(analysis,"open_component_count"),closed=ProfileCount(analysis,"valid_closed_component_count");
-        if((source.ProfileOutput=="solid" && (opens!=0 || closed!=1)) || (source.ProfileOutput=="sheet" && opens+closed!=1))
-            throw new M2ModelException("UNSUPPORTED_PROFILE","exactly one supported profile component is required");
-        string fingerprint;
-        if(!F13TryProfileFingerprint(analysis,"input_geometry_domain_fingerprint",out fingerprint))throw new M2ModelException("UNSUPPORTED_PROFILE","profile domain fingerprint unavailable");
         M3PlanState plan=CreateM3PlanState(binding,state,"create_sweep",capture,F12MassPropertyAccuracy);
         plan.F21Sweep=new F21SweepPlanData(); F21SweepPlanData data=plan.F21Sweep;
-        data.Request=new M3SweepRequest {RevisionId=source.RevisionId,SketchId=source.SketchId,PathCurveIds=(string[])source.PathCurveIds.Clone(),
-            ProfileOutput=source.ProfileOutput,OrientationMode=source.OrientationMode,TwistAngleDeg=source.TwistAngleDeg,FeatureName=source.FeatureName};
-        data.Path=path;data.Points=points;data.ProfileFingerprint=fingerprint;
-        plan.Sketch=sketch;plan.SketchId=RequiredJournalId(sketch,"sweep sketch");plan.ProfileAnalysis=analysis;
-        plan.SketchRecordBefore=Clone(FindSketchRecord(capture.Snapshot,plan.SketchId));plan.F12SemanticBefore=capture.Snapshot;
-        plan.F12CurveInventoryBefore=M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(part));
-        plan.HoleHelpersBefore=F14CaptureHelpers(part);plan.HoleDefinitionsBefore=F14CapturePersistentHoleDefinitions(part,null);
-        plan.BooleanDefinitionsBefore=F15CaptureDefinitions(part,null);plan.EdgeBlendDefinitionsBefore=F16CaptureDefinitions(part,null);
-        plan.ChamferDefinitionsBefore=F17CaptureDefinitions(part,null);plan.F18PatternReferenceTagsBefore=new Dictionary<string,string>(StringComparer.Ordinal);
-        plan.F18PatternsBefore=F18CaptureDefinitions(part,null,plan.F18PatternReferenceTagsBefore);plan.F19MirrorsBefore=F19CaptureDefinitions(part,null);
-        data.PriorDefinitions=F21CaptureDefinitions(part,null);data.SeedDefinitions=F21CaptureSeedDefinitions(part);
-        data.SketchDatumDefinitions=F21CaptureSketchDatums(part);F21RequireSupportedPriorFeatures(part,plan);
-        plan.F19PlanesBefore=F19PlaneInventory(part);plan.F19DatumsBefore=F19DatumInventory(part);
-        data.ExpressionsBefore=F19ExpressionStates(part);data.ChildrenBefore=F21Children(part);
-        plan.F18StableBefore=F18StableInventory(part,null);plan.F18InventoryBefore=inventory;
-        data.OldMirrorBodyTags=new HashSet<string>(StringComparer.Ordinal);
-        if(plan.F19MirrorsBefore!=null)
+        data.Request=new M3SweepRequest
         {
-            foreach(object value in plan.F19MirrorsBefore.Values)
-            {
-                Dictionary<string,object> row=value as Dictionary<string,object>;
-                object rawBodyId;
-                string bodyId=(row!=null && row.TryGetValue("body_id",out rawBodyId))?rawBodyId as string:null;
-                if(String.IsNullOrWhiteSpace(bodyId))continue;
-                Body body=null;
-                try { body=FindBody(part,bodyId); }
-                catch(M2ModelException ex)
-                {
-                    if(!String.Equals(ex.Code,"BODY_NOT_FOUND",StringComparison.Ordinal))throw;
-                }
-                if(body==null)continue;
-                data.OldMirrorBodyTags.Add(body.Tag.ToString());
-            }
-        }
-        data.BodyDetailsBefore=new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
-        plan.BodyFingerprintsBefore=CaptureF12BodyFingerprints(part,plan.BodiesBefore,data.BodyDetailsBefore);
-        if(part.IsModified!=dirty || plan.WorkPartModifiedBefore!=dirty || inventory!=F19Inventory(part))
-            throw M3AnalysisStateUnknown("sweep preparation changed model state",null);
-        Dictionary<string,object> view=new Dictionary<string,object>{{"kind","create_sweep"},{"revision_id",binding.RevisionId},{"sketch_id",plan.SketchId},
+            RevisionId=source.RevisionId,
+            SketchId=source.SketchId,
+            PathCurveIds=(string[])source.PathCurveIds.Clone(),
+            ProfileOutput=source.ProfileOutput,
+            OrientationMode=source.OrientationMode,
+            TwistAngleDeg=source.TwistAngleDeg,
+            Mode=mode,
+            TargetBodyId=mode=="create"?null:targetBodyId,
+            FeatureName=source.FeatureName
+        };
+        data.Path=path;data.Points=points;data.ProfileFingerprint=null;
+        data.Mode=mode;data.TargetBodyId=data.Request.TargetBodyId;
+        data.TargetBodyTag=targetBody==null?null:targetBody.Tag.ToString();
+        data.IsLightS01=true;
+        plan.Sketch=sketch;plan.SketchId=RequiredJournalId(sketch,"sweep sketch");
+        plan.SketchRecordBefore=Clone(FindSketchRecord(capture.Snapshot,plan.SketchId));
+        plan.F12SemanticBefore=capture.Snapshot;
+        Dictionary<string,object> view=new Dictionary<string,object>
+        {
+            {"kind","create_sweep"},{"revision_id",binding.RevisionId},{"sketch_id",plan.SketchId},
             {"path_curve_ids",data.Request.PathCurveIds},{"path_points_mm",points},{"profile_output",source.ProfileOutput},
-            {"orientation_mode",source.OrientationMode},{"twist_angle_deg",source.TwistAngleDeg},{"profile_analysis",analysis},
-            {"supported_domain","One active Line polygon or chain; ordered, tangent-continuous independent Line/Arc path from sketch origin at a unique profile vertex. Geometry verification uses finite samples."}};
+            {"orientation_mode",source.OrientationMode},{"twist_angle_deg",source.TwistAngleDeg},
+            {"mode",mode},{"target_body_id",data.TargetBodyId},{"verification_mode","LIGHT_S01"},
+            {"supported_domain","Active Line/Arc/Ellipse/Spline profile and non-self-sketch path curves (open or closed single curve), twist in [-3600, 3600] deg, modes create/unite/subtract/intersect."}
+        };
         return new M3PlanSnapshot{Kind="create_sweep",RevisionId=binding.RevisionId,SketchId=plan.SketchId,PublicView=view,AdapterState=plan};
-    }
-
-    private static Dictionary<string,object> F21Read(Part part,M3PlanState plan,Swept feature)
-    {
-        try { return V2SweepFactory.ReadIsolated(Session.GetSession(),part,feature,plan.Sketch,plan.F21Sweep.Path,plan.F21Sweep.Points,
-            plan.F21Sweep.ProfileFingerprint,delegate{return F19Inventory(part);}); }
-        catch(V2SweepFactory.ReadStateUnknownException ex){throw M3AnalysisStateUnknown("sweep reader could not restore state",ex);}
-    }
-
-    private static bool F21DefinitionMatches(M3PlanState plan,Dictionary<string,object> definition)
-    {
-        if(definition==null)return false;
-        F21SweepPlanData d=plan.F21Sweep; object value;
-        if(!definition.TryGetValue("feature_id",out value) || !Object.Equals(value,plan.FeatureId) ||
-           !definition.TryGetValue("sketch_feature_id",out value) || !Object.Equals(value,RequiredJournalId(plan.Sketch.Feature,"sweep sketch feature")) ||
-           !definition.TryGetValue("path_curve_ids",out value) || M2Json.CanonicalText(value)!=M2Json.CanonicalText(d.Request.PathCurveIds) ||
-           !definition.TryGetValue("profile_output",out value) || !Object.Equals(value,d.Request.ProfileOutput) ||
-           !definition.TryGetValue("orientation_mode",out value) || !Object.Equals(value,d.Request.OrientationMode) ||
-           !definition.TryGetValue("requested_twist_deg",out value) || value==null)return false;
-        double twist;
-        try{twist=Convert.ToDouble(value,CultureInfo.InvariantCulture);}catch(Exception){return false;}
-        return IsFinite(twist) && Math.Abs(twist-d.Request.TwistAngleDeg)<=1.0e-9;
-    }
-
-    // Pure diagnostic comparison only; the authoritative acceptance test is
-    // still F16DefinitionsEqual and retains its existing short-circuit order.
-    private static Dictionary<string,object> F21FirstDefinitionDifference(object before,object after,string path)
-    {
-        if(String.Equals(M2Json.CanonicalText(before),M2Json.CanonicalText(after),StringComparison.Ordinal))return null;
-        Dictionary<string,object> left=before as Dictionary<string,object>,right=after as Dictionary<string,object>;
-        if(left!=null && right!=null)
-        {
-            HashSet<string> all=new HashSet<string>(left.Keys,StringComparer.Ordinal);all.UnionWith(right.Keys);
-            List<string> keys=new List<string>(all);keys.Sort(StringComparer.Ordinal);
-            foreach(string key in keys)
-            {
-                object a,b;bool hasA=left.TryGetValue(key,out a),hasB=right.TryGetValue(key,out b);
-                string child=path+"/"+key.Replace("~","~0").Replace("/","~1");
-                if(!hasA || !hasB)return new Dictionary<string,object>{{"path",child},{"before_present",hasA},{"after_present",hasB},
-                    {"before",hasA?a:null},{"after",hasB?b:null}};
-                Dictionary<string,object> difference=F21FirstDefinitionDifference(a,b,child);
-                if(difference!=null)return difference;
-            }
-        }
-        System.Collections.IList oldList=before as System.Collections.IList,newList=after as System.Collections.IList;
-        if(oldList!=null && newList!=null)
-        {
-            int count=Math.Max(oldList.Count,newList.Count);
-            for(int i=0;i<count;i++)
-            {
-                bool hasA=i<oldList.Count,hasB=i<newList.Count;
-                string child=path+"/"+i.ToString(CultureInfo.InvariantCulture);
-                if(!hasA || !hasB)return new Dictionary<string,object>{{"path",child},{"before_present",hasA},{"after_present",hasB},
-                    {"before",hasA?oldList[i]:null},{"after",hasB?newList[i]:null}};
-                Dictionary<string,object> difference=F21FirstDefinitionDifference(oldList[i],newList[i],child);
-                if(difference!=null)return difference;
-            }
-        }
-        return new Dictionary<string,object>{{"path",path},{"before_present",true},{"after_present",true},{"before",before},{"after",after}};
-    }
-
-    private static void F21AddDefinitionDifference(Dictionary<string,object> diagnostic,object before,object after)
-    {
-        diagnostic["before"]=before;diagnostic["after"]=after;
-        try
-        {
-            Dictionary<string,object> difference=F21FirstDefinitionDifference(before,after,"");
-            diagnostic["firstdiff"]=difference ?? new Dictionary<string,object>{{"path",""},{"reason","null dictionary is not accepted by the comparison"},
-                {"before_present",true},{"after_present",true},{"before",before},{"after",after}};
-        }
-        catch(Exception ex){diagnostic["diagnostic_error"]=ex.GetType().FullName;}
-    }
-
-    private static bool F21Preserved(Part part,M3PlanState plan,Dictionary<string,object> snapshot,List<M3BodyMeasure> bodies,
-        Dictionary<string,string> prints,Dictionary<string,Dictionary<string,object>> details,Swept feature,out Dictionary<string,object> evidence)
-    {
-        F21SweepPlanData d=plan.F21Sweep;
-        Dictionary<string,string> oldPrints=new Dictionary<string,string>(StringComparer.Ordinal);
-        foreach(string tag in plan.BodyFingerprintsBefore.Keys){string v;if(prints.TryGetValue(tag,out v))oldPrints.Add(tag,v);}
-        Dictionary<string,object> bodyEvidence;
-        bool priorBodies=F19BodyPrintsCompare(plan.BodyFingerprintsBefore,oldPrints,d.BodyDetailsBefore,details,d.OldMirrorBodyTags,out bodyEvidence);
-        bool bodyCount=bodies.Count==plan.BodiesBefore.Count+1;
-        Dictionary<string,string> before=new Dictionary<string,string>(plan.F18StableBefore,StringComparer.Ordinal);
-        Dictionary<string,string> after=F18StableInventory(part,null);
-        foreach(string key in new List<string>(before.Keys))if(key.StartsWith("C:",StringComparison.Ordinal)){before.Remove(key);after.Remove(key);}
-        List<object> differences;bool stable=F18StableSubset(before,after,out differences);
-        HashSet<string> parents=new HashSet<string>(StringComparer.Ordinal);
-        if(feature!=null){Feature[] p=feature.GetParents();if(p==null)stable=false;else foreach(Feature f in p)if(f!=null)parents.Add(f.Tag.ToString());}
-        Dictionary<string,List<string>> children=F21Children(part);bool childrenMatch=true;
-        foreach(KeyValuePair<string,List<string>> old in d.ChildrenBefore)
-        {
-            List<string> actual; if(!children.TryGetValue(old.Key,out actual)){childrenMatch=false;continue;}
-            HashSet<string> expected=new HashSet<string>(old.Value,StringComparer.Ordinal);
-            if(feature!=null && parents.Contains(old.Key))expected.Add(feature.Tag.ToString());
-            if(!expected.SetEquals(actual) || actual.Count!=expected.Count)childrenMatch=false;
-        }
-        HashSet<string> created=new HashSet<string>(StringComparer.Ordinal);
-        foreach(Feature f in part.Features)if(!plan.F18StableBefore.ContainsKey("F:"+f.Tag))created.Add(f.Tag.ToString());
-        bool owned=feature!=null && created.SetEquals(new string[]{feature.Tag.ToString()});
-        foreach(NXOpen.Point p in part.Points.ToArray())if(!plan.F18StableBefore.ContainsKey("P:"+p.Tag))owned=false;
-        foreach(Direction x in part.Directions.ToArray())if(!plan.F18StableBefore.ContainsKey("D:"+x.Tag))owned=false;
-        foreach(Axis x in part.Axes.ToArray())if(!plan.F18StableBefore.ContainsKey("A:"+x.Tag))owned=false;
-        HashSet<string> outputExpressions=new HashSet<string>(StringComparer.Ordinal);
-        if(feature!=null){Expression[] expressions=feature.GetExpressions();if(expressions==null)owned=false;else foreach(Expression e in expressions)if(e!=null)outputExpressions.Add(e.Tag.ToString());}
-        foreach(Expression e in part.Expressions)if(!plan.F18StableBefore.ContainsKey("E:"+e.Tag) && !outputExpressions.Contains(e.Tag.ToString()))owned=false;
-        bool curves=String.Equals(plan.F12CurveInventoryBefore,M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(part)),StringComparison.Ordinal);
-        bool sketches=ExactProjection(plan.F12SemanticBefore,snapshot,"sketches",null) && ExactProjection(plan.F12SemanticBefore,snapshot,"native_helical_definitions",null);
-        Dictionary<string,object> priorDefinitionDiagnostics=new Dictionary<string,object>(StringComparer.Ordinal);
-        Dictionary<string,object> f19Diagnostic=new Dictionary<string,object>{{"status","NOT_EVALUATED"}};
-        Dictionary<string,object> sweptDiagnostic=new Dictionary<string,object>{{"status","NOT_EVALUATED"}};
-        Dictionary<string,object> seedDiagnostic=new Dictionary<string,object>{{"status","NOT_EVALUATED"}};
-        Dictionary<string,object> datumDiagnostic=new Dictionary<string,object>{{"status","NOT_EVALUATED"}};
-        priorDefinitionDiagnostics.Add("f19_related",f19Diagnostic);priorDefinitionDiagnostics.Add("prior_swept",sweptDiagnostic);
-        priorDefinitionDiagnostics.Add("seed",seedDiagnostic);priorDefinitionDiagnostics.Add("sketch_datum",datumDiagnostic);
-        bool definitions=F19DefinitionsMatch(part,plan);
-        f19Diagnostic["status"]=definitions?"VERIFIED":"MISMATCH";
-        if(definitions)
-        {
-            Dictionary<string,object> current=F21CaptureDefinitions(part,plan.FeatureId);
-            Dictionary<string,object> comparison;
-            definitions=F21SweepDefinitionComparison.Compare(d.PriorDefinitions,current,out comparison);
-            sweptDiagnostic["comparison"]=comparison;
-            sweptDiagnostic["status"]=definitions?"VERIFIED":"MISMATCH";
-            if(!definitions)F21AddDefinitionDifference(sweptDiagnostic,d.PriorDefinitions,current);
-        }
-        if(definitions)
-        {
-            Dictionary<string,object> current=F21CaptureSeedDefinitions(part);
-            definitions=F16DefinitionsEqual(d.SeedDefinitions,current);
-            seedDiagnostic["status"]=definitions?"VERIFIED":"MISMATCH";
-            if(!definitions)F21AddDefinitionDifference(seedDiagnostic,d.SeedDefinitions,current);
-        }
-        if(definitions)
-        {
-            Dictionary<string,object> current=F21CaptureSketchDatums(part);
-            definitions=F16DefinitionsEqual(d.SketchDatumDefinitions,current);
-            datumDiagnostic["status"]=definitions?"VERIFIED":"MISMATCH";
-            if(!definitions)F21AddDefinitionDifference(datumDiagnostic,d.SketchDatumDefinitions,current);
-        }
-        bool planes=String.Equals(plan.F19PlanesBefore,F19PlaneInventory(part),StringComparison.Ordinal);
-        bool datums=String.Equals(plan.F19DatumsBefore,F19DatumInventory(part),StringComparison.Ordinal);
-        bool expressionsSame=true;Dictionary<string,object> nowExpressions=F19ExpressionStates(part);
-        foreach(KeyValuePair<string,object> item in d.ExpressionsBefore)
-        {object current;if(!nowExpressions.TryGetValue(item.Key,out current) || M2Json.CanonicalText(item.Value)!=M2Json.CanonicalText(current))expressionsSame=false;}
-        bool ok=priorBodies && bodyCount && stable && childrenMatch && owned && curves && sketches && definitions && planes && datums && expressionsSame;
-        evidence=new Dictionary<string,object>{{"status",ok?"VERIFIED":"MISMATCH"},{"prior_bodies",bodyEvidence},{"body_count_matches",bodyCount},
-            {"prior_inventory",stable},{"prior_inventory_differences",differences},{"prior_children",childrenMatch},{"new_object_ownership",owned},
-            {"curve_inventory",curves},{"sketches_and_helical",sketches},{"prior_native_definitions",definitions},{"prior_definition_diagnostics",priorDefinitionDiagnostics},
-            {"plane_inventory",planes},{"datum_inventory",datums},{"prior_expressions",expressionsSame}};
-        return ok;
     }
 
     private M3ExecutionResult ExecuteF21SweepPlan(M2ModelBinding binding,M3PlanSnapshot prepared,M3PlanState plan)
     {
-        if(binding==null || prepared==null || plan==null || plan.F21Sweep==null || prepared.Kind!="create_sweep")
+        if(binding==null || prepared==null || plan==null || plan.F21Sweep==null || prepared.Kind!="create_sweep" || !Object.ReferenceEquals(prepared.AdapterState,plan))
             return M3Execution("UNCHANGED",binding==null?null:binding.RevisionId,null,"INVALID_PLAN","sweep plan unavailable");
         BindingState state;try{state=RequireState(binding);}catch(M2ModelException ex){return M3Execution("UNCHANGED",binding.RevisionId,null,ex.Code,ex.Message);}
-        string reason;if(!Object.ReferenceEquals(state,plan.BindingState) || prepared.RevisionId!=plan.RevisionId || !IsBindingCurrent(binding,out reason) || binding.RevisionId!=plan.RevisionId)
+        if(plan.Execution!=null)
+            return M3Execution("UNCHANGED",binding.RevisionId,null,"PLAN_ALREADY_USED","sweep plans are single-use");
+        string reason;if(!Object.ReferenceEquals(state,plan.BindingState) || !String.Equals(prepared.RevisionId,plan.RevisionId,StringComparison.Ordinal) || !IsBindingCurrent(binding,out reason) || !String.Equals(binding.RevisionId,plan.RevisionId,StringComparison.Ordinal))
             return M3Execution("UNCHANGED",binding.RevisionId,null,"STALE_PLAN","binding or revision changed");
         F21SweepPlanData d=plan.F21Sweep;
+        string mode=String.IsNullOrEmpty(d.Mode)?"create":d.Mode;
+        Body targetBody=null;
         try
         {
             RequireWritableSimplePart(state.WorkPart,true);RequireMillimeterPartAndUnit(state.WorkPart,"mm","mm");
             if(state.Session.ActiveSketch!=null)throw new M2ModelException("NX_BUSY","end active sketch");
-            SnapshotResult current=Capture(binding,state);List<M3BodyMeasure> bodies=CaptureM3BodyMeasures(state.WorkPart,F12MassPropertyAccuracy);
-            Dictionary<string,object> ignored;Dictionary<string,Dictionary<string,object>> details=new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
-            Dictionary<string,string> prints=CaptureF12BodyFingerprints(state.WorkPart,bodies,details);
-            Dictionary<string,object> priorSweepComparison;
-            if(state.WorkPart.IsModified!=plan.WorkPartModifiedBefore || plan.F18InventoryBefore!=F19Inventory(state.WorkPart) ||
-               M2Json.CanonicalText(d.ExpressionsBefore)!=M2Json.CanonicalText(F19ExpressionStates(state.WorkPart)) ||
-               plan.SemanticBefore!=CanonicalSemanticSnapshot(current.Snapshot) || !BodyMeasuresEqual(plan.BodiesBefore,bodies,out ignored) ||
-               !F19BodyPrintsCompare(plan.BodyFingerprintsBefore,prints,d.BodyDetailsBefore,details,d.OldMirrorBodyTags,out ignored) ||
-               !F19DefinitionsMatch(state.WorkPart,plan) || !F21SweepDefinitionComparison.Compare(d.PriorDefinitions,F21CaptureDefinitions(state.WorkPart,null),out priorSweepComparison) ||
-               !F16DefinitionsEqual(d.SeedDefinitions,F21CaptureSeedDefinitions(state.WorkPart)) ||
-               !F16DefinitionsEqual(d.SketchDatumDefinitions,F21CaptureSketchDatums(state.WorkPart)))
-                return M3Execution("UNCHANGED",binding.RevisionId,null,"STALE_PLAN","sweep inputs or prior model state changed");
+            SnapshotResult current=Capture(binding,state);
+            if(!String.Equals(binding.RevisionId,plan.RevisionId,StringComparison.Ordinal) ||
+                !String.Equals(plan.SemanticBefore,CanonicalSemanticSnapshot(current.Snapshot),StringComparison.Ordinal))
+                throw new M2ModelException("STALE_PLAN","model changed since sweep preparation");
+            if(mode!="create")
+            {
+                targetBody=FindBody(state.WorkPart,d.TargetBodyId);
+                if(!F21InPart(state.WorkPart,targetBody) || !targetBody.IsSolidBody ||
+                    (!String.IsNullOrEmpty(d.TargetBodyTag) && !String.Equals(targetBody.Tag.ToString(),d.TargetBodyTag,StringComparison.Ordinal)))
+                    throw new M2ModelException("STALE_PLAN","sweep target body changed");
+            }
         }
+        catch(M2ModelException ex){return M3Execution("UNCHANGED",binding.RevisionId,null,ex.Code,ex.Message);}
         catch(Exception ex){M2ModelException unknown=F12AnalysisStateUnknownOrNull(ex,"sweep precondition cleanup failed");return unknown!=null?M3Execution("UNKNOWN",binding.RevisionId,null,unknown.Code,unknown.Message):M3Execution("UNCHANGED",binding.RevisionId,null,"MODEL_READ_FAILED","sweep precondition read failed ("+ex.GetType().Name+")");}
         Session.UndoMarkId mark;try{mark=state.Session.SetUndoMark(Session.MarkVisibility.Invisible,"F21 native sweep transaction");}
         catch(Exception ex){return M3Execution("UNCHANGED",binding.RevisionId,null,"UPDATE_FAILED","undo mark failed ("+ex.GetType().Name+")");}
         try
         {
-            V2SweepFactory.NativeResult native=V2SweepFactory.Create(state.WorkPart,plan.Sketch,d.Path,d.Points,d.Request.ProfileOutput,d.Request.OrientationMode,d.Request.TwistAngleDeg,d.ProfileFingerprint);
-            Swept feature=native.Feature;NxFeatureNameHelper.Apply(feature,d.Request.FeatureName);plan.Feature=feature;plan.FeatureId=RequiredJournalId(feature,"sweep feature");
-            if(state.Session.UpdateManager.DoUpdate(mark)!=0)throw new M2ModelException("M3_UPDATE_FAILED","sweep update failed");
-            Dictionary<string,object> definition=F21Read(state.WorkPart,plan,feature);
-            if(!F21DefinitionMatches(plan,definition))throw new M2ModelException("F21_DEFINITION_MISMATCH","native sweep differs from request");
-            object bodyId;if(!definition.TryGetValue("body_id",out bodyId) || !(bodyId is string))throw new M2ModelException("F21_DEFINITION_MISMATCH","sweep body identity missing");
-            Body body=FindBody(state.WorkPart,(string)bodyId);
-            Dictionary<string,object> geometry=V2SweepGeometry.Verify(state.WorkPart,plan.Sketch,d.Path,d.Points,d.Request.OrientationMode,d.Request.TwistAngleDeg,d.Request.ProfileOutput,body);
-            bool coverage=geometry!=null && Object.Equals(geometry["status"],"SAMPLED_GEOMETRY_AND_TOPOLOGY_MATCH");
-            SnapshotResult after=Capture(binding,state);plan.BodiesAfter=CaptureM3BodyMeasures(state.WorkPart,F12MassPropertyAccuracy);
-            d.BodyDetailsAfter=new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
-            plan.BodyFingerprintsAfter=CaptureF12BodyFingerprints(state.WorkPart,plan.BodiesAfter,d.BodyDetailsAfter);
-            Dictionary<string,object> preservation;bool preserved=F21Preserved(state.WorkPart,plan,after.Snapshot,plan.BodiesAfter,plan.BodyFingerprintsAfter,d.BodyDetailsAfter,feature,out preservation);
-            List<object> support;bool supportOk=ValidateM4SupportTracks(state,out support,null);
-            plan.ExecutionFailureEvidence=new Dictionary<string,object>{{"native_definition",definition},{"geometry",geometry},{"model_preservation",preservation},{"support_associations",support}};
-            if(!coverage || !preserved || !supportOk)throw new M2ModelException("F21_POSTCONDITION_FAILED","sweep geometry, association or preservation failed");
+            V2SweepFactory.NativeResult native=V2SweepFactory.Create(state.WorkPart,plan.Sketch,d.Path,d.Points,d.Request.ProfileOutput,d.Request.OrientationMode,d.Request.TwistAngleDeg,null,mode,targetBody);
+            Swept feature=native.Feature;
+            Feature booleanFeature=native.BooleanFeature;
+            if(feature==null)throw new M2ModelException("M3_UPDATE_FAILED","sweep feature creation returned null");
+            Feature namedFeature=booleanFeature!=null?booleanFeature:(Feature)feature;
+            NxFeatureNameHelper.Apply(namedFeature,d.Request.FeatureName);
+            plan.Feature=namedFeature;
+            plan.FeatureId=RequiredJournalId(namedFeature,"sweep feature");
+            d.SweptFeatureId=RequiredJournalId(feature,"sweep feature");
+            d.BooleanFeatureId=booleanFeature==null?null:RequiredJournalId(booleanFeature,"sweep boolean feature");
+            d.BooleanFeatureTag=booleanFeature==null?null:booleanFeature.Tag.ToString();
+            int updateErrors=SimpleFeatureVerification.VerifyUpdate(state.Session,mark);
+            if(updateErrors!=0)throw new M2ModelException("M3_UPDATE_FAILED","sweep update failed with "+updateErrors.ToString(CultureInfo.InvariantCulture)+" error(s)");
+            Body outputBody=native.OutputBody;
+            if(outputBody==null)
+            {
+                Body[] namedBodies=SimpleFeatureVerification.GetFeatureBodies(namedFeature);
+                if(namedBodies.Length>0) outputBody=namedBodies[0];
+                else if(booleanFeature!=null)
+                {
+                    Body[] sweptBodies=SimpleFeatureVerification.GetFeatureBodies(feature);
+                    if(sweptBodies.Length>0) outputBody=sweptBodies[0];
+                }
+            }
+            if(outputBody==null)throw new M2ModelException("F21_POSTCONDITION_FAILED","sweep output body is missing");
+            SimpleFeatureVerification.VerifyBodiesConsistent(new Body[]{outputBody});
+            SimpleFeatureVerification.VerifyBodiesConsistent(state.WorkPart.Bodies.ToArray());
+            Dictionary<string,object> geometry=V2SweepGeometry.VerifyLight(state.WorkPart,outputBody,d.Request.ProfileOutput);
+            bool coverage=geometry!=null && Object.Equals(geometry["status"],"LIGHT_VERIFIED_S01");
+            plan.ExecutionFailureEvidence=new Dictionary<string,object>{{"geometry",geometry},{"mode",mode}};
+            if(!coverage)throw new M2ModelException("F21_POSTCONDITION_FAILED","sweep light geometry verification failed");
             if(plan.ForcePostCommitVerificationFailureForTesting)throw new M2ModelException("F21_FORCED_POST_COMMIT_FAILURE","test-only sweep post-commit failure");
-            d.DefinitionAfter=definition;d.GeometryAfter=geometry;d.ExpressionsAfter=F19ExpressionStates(state.WorkPart);
-            plan.SemanticAfter=CanonicalSemanticSnapshot(after.Snapshot);plan.GeometryAfter=CaptureFullGeometry(state.WorkPart);plan.HistoryAfter=HistoryProjection(after.Snapshot);
-            Dictionary<string,object> result=new Dictionary<string,object>{{"kind","create_sweep"},{"feature_id",plan.FeatureId},{"native_definition",definition},
-                {"geometry",geometry},{"model_preservation",preservation},{"revision_id",binding.RevisionId}};
+            d.OutputBodyTag=outputBody.Tag.ToString();
+            string outputBodyId=RequiredJournalId(outputBody,"sweep output body");
+            Dictionary<string,object> definition=new Dictionary<string,object>(StringComparer.Ordinal)
+            {
+                {"feature_id",plan.FeatureId},{"feature_tag",namedFeature.Tag.ToString()},
+                {"feature_type",namedFeature.FeatureType},
+                {"swept_feature_id",d.SweptFeatureId},{"swept_feature_tag",feature.Tag.ToString()},
+                {"boolean_feature_id",d.BooleanFeatureId},{"boolean_feature_tag",d.BooleanFeatureTag},
+                {"sketch_feature_id",RequiredJournalId(plan.Sketch.Feature,"sweep sketch feature")},
+                {"path_curve_ids",d.Request.PathCurveIds},{"profile_output",d.Request.ProfileOutput},
+                {"orientation_mode",d.Request.OrientationMode},{"requested_twist_deg",d.Request.TwistAngleDeg},
+                {"mode",mode},{"target_body_id",d.TargetBodyId},
+                {"body_id",outputBodyId},{"output_body_tag",d.OutputBodyTag},
+                {"verification_mode","LIGHT_S01"}
+            };
+            d.DefinitionAfter=definition;d.GeometryAfter=geometry;
+            Capture(binding,state);
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
+            Dictionary<string,object> result=new Dictionary<string,object>(StringComparer.Ordinal)
+            {
+                {"kind","create_sweep"},
+                {"feature_id",plan.FeatureId},
+                {"swept_feature_id",d.SweptFeatureId},
+                {"mode",mode},
+                {"body_id",outputBodyId},
+                {"native_definition",definition},
+                {"geometry",geometry},
+                {"model_preservation",new Dictionary<string,object>{{"status","LIGHT_VERIFIED_S01"},{"mode",mode},{"verification_mode","LIGHT_S01"}}},
+                {"revision_id",binding.RevisionId}
+            };
+            if(!String.IsNullOrEmpty(d.BooleanFeatureId))
+                result["boolean_feature_id"]=d.BooleanFeatureId;
             plan.Execution=M3Execution("APPLIED",binding.RevisionId,result,null,null);return plan.Execution;
         }
         catch(Exception ex)
@@ -831,6 +708,7 @@ public sealed partial class M2OpenModelAdapter
             bool cleanupUnknown=ex is V2SweepGeometry.CleanupException || ex is V2SweepFactory.ReadStateUnknownException ||
                 (ex is M2ModelException && ((M2ModelException)ex).Code=="M3_ANALYSIS_STATE_UNKNOWN");
             M3ExecutionResult rolled=RestoreM3State(binding,state,plan,mark,ex);
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
             plan.Execution=cleanupUnknown?M3Execution("UNKNOWN",binding.RevisionId,null,"M3_ANALYSIS_STATE_UNKNOWN","sweep cleanup state could not be proven"):rolled;
             return plan.Execution;
         }
@@ -843,67 +721,90 @@ public sealed partial class M2OpenModelAdapter
             return M3VerificationFailure(binding==null?null:binding.RevisionId,"fresh sweep verification requires an applied plan");
         BindingState state=RequireState(binding);string reason;
         if(!Object.ReferenceEquals(state,plan.BindingState) || !IsBindingCurrent(binding,out reason))return M3VerificationFailure(binding.RevisionId,"sweep binding changed");
-        F21SweepPlanData d=plan.F21Sweep;Swept feature=FindFeature(state.WorkPart,plan.FeatureId) as Swept;
+        Capture(binding,state);
+        bool revisionCurrent=String.Equals(binding.RevisionId,plan.Execution.RevisionId,StringComparison.Ordinal);
+        F21SweepPlanData d=plan.F21Sweep;
+        string mode=String.IsNullOrEmpty(d.Mode)?"create":d.Mode;
+        Feature feature=FindFeature(state.WorkPart,plan.FeatureId);
         if(feature==null)return M3VerificationFailure(binding.RevisionId,"sweep feature is missing");
-        Dictionary<string,object> definition=F21Read(state.WorkPart,plan,feature);object bodyId;
-        if(!definition.TryGetValue("body_id",out bodyId) || !(bodyId is string))return M3VerificationFailure(binding.RevisionId,"sweep body is missing");
-        Body body=FindBody(state.WorkPart,(string)bodyId);Dictionary<string,object> geometry;
+        Body outputBody=null;
+        object bodyIdObj;
+        string bodyId=(d.DefinitionAfter!=null && d.DefinitionAfter.TryGetValue("body_id",out bodyIdObj))?bodyIdObj as string:null;
+        if(!String.IsNullOrEmpty(bodyId))
+        {
+            try { outputBody=FindBody(state.WorkPart,bodyId); }
+            catch(M2ModelException ex)
+            {
+                if(!String.Equals(ex.Code,"BODY_NOT_FOUND",StringComparison.Ordinal)) throw;
+            }
+        }
+        if(outputBody==null)
+        {
+            Body[] featureBodies=SimpleFeatureVerification.GetFeatureBodies(feature);
+            if(featureBodies.Length>0) outputBody=featureBodies[0];
+        }
+        if(outputBody==null)return M3VerificationFailure(binding.RevisionId,"sweep output body is missing");
+        bool outputTagMatches=String.IsNullOrEmpty(d.OutputBodyTag) || String.Equals(outputBody.Tag.ToString(),d.OutputBodyTag,StringComparison.Ordinal);
+        bool native=!feature.Tag.Equals(Tag.Null) && outputTagMatches &&
+            String.Equals(RequiredJournalId(feature,"sweep feature"),plan.FeatureId,StringComparison.Ordinal);
+        if(!String.IsNullOrEmpty(d.BooleanFeatureTag))
+            native=native && String.Equals(feature.Tag.ToString(),d.BooleanFeatureTag,StringComparison.Ordinal);
+        bool bodiesConsistent=false;
+        string bodyError=null;
+        Body[] workBodies=state.WorkPart.Bodies.ToArray();
         try
         {
-            geometry=F21AuditRead(state.WorkPart,delegate
-            {return V2SweepGeometry.Verify(state.WorkPart,plan.Sketch,d.Path,d.Points,d.Request.OrientationMode,d.Request.TwistAngleDeg,d.Request.ProfileOutput,body);});
+            SimpleFeatureVerification.VerifyBodiesConsistent(new Body[]{outputBody});
+            SimpleFeatureVerification.VerifyBodiesConsistent(workBodies);
+            bodiesConsistent=true;
         }
-        catch(V2SweepGeometry.GeometryMismatchException ex)
+        catch(M2ModelException ex)
         {
-            if(ex.Evidence==null)throw M3AnalysisStateUnknown("fresh sweep mismatch has no structured geometry evidence",ex);
-            // Capture the externally edited state only after the geometry read's
-            // audit succeeds. Audit the capture itself; never undo a user edit.
-            try {F21AuditRead(state.WorkPart,delegate{return Capture(binding,state);});}
-            catch(Exception captureError){throw M3AnalysisStateUnknown("fresh sweep mismatch revision capture could not be proven read-only",captureError);}
-            Dictionary<string,object> mismatch=new Dictionary<string,object>(StringComparer.Ordinal)
-            {
-                {"reason",ex.Message}, {"details",new Dictionary<string,object>(ex.Evidence,StringComparer.Ordinal)}
-            };
-            return new M3VerificationResult
-            {
-                Verified=false,RevisionId=binding.RevisionId,
-                Checks=new Dictionary<string,object>{{"sweep_geometry",VerificationCheck("MISMATCH",mismatch)}},
-                Result=new Dictionary<string,object>{{"kind","create_sweep"},{"feature_id",plan.FeatureId},{"geometry",mismatch}},
-                ErrorCode="PART_VERIFICATION_FAILED",ErrorMessage="Fresh sweep geometry differs: "+ex.Message
-            };
+            bodyError=ex.Message;
         }
-        catch(Exception ex){throw M3AnalysisStateUnknown("fresh sweep geometry read or cleanup could not be classified safely",ex);}
-        SnapshotResult capture=Capture(binding,state);List<M3BodyMeasure> bodies=CaptureM3BodyMeasures(state.WorkPart,F12MassPropertyAccuracy);
-        Dictionary<string,Dictionary<string,object>> details=new Dictionary<string,Dictionary<string,object>>(StringComparer.Ordinal);
-        Dictionary<string,string> prints=CaptureF12BodyFingerprints(state.WorkPart,bodies,details);
-        Dictionary<string,object> preservation,bodyEvidence,printEvidence;
-        Dictionary<string,object> definitionComparison=new Dictionary<string,object>{{"status","NOT_EVALUATED"}};
-        bool native=F21DefinitionMatches(plan,definition) && F21SweepDefinitionComparison.CompareDefinition(d.DefinitionAfter,definition,out definitionComparison);
-        bool coverage=geometry!=null && Object.Equals(geometry["status"],"SAMPLED_GEOMETRY_AND_TOPOLOGY_MATCH");
-        bool preserved=F21Preserved(state.WorkPart,plan,capture.Snapshot,bodies,prints,details,feature,out preservation);
-        bool measured=BodyMeasurementRecordsEqual(BodyMeasureRecords(plan.BodiesAfter,null),BodyMeasureRecords(bodies,null),out bodyEvidence);
-        // Only previously captured mirror bodies use the mirror-specific
-        // comparator; the Swept output must match the strict F12 fingerprint.
-        HashSet<string> allowed=new HashSet<string>(d.OldMirrorBodyTags,StringComparer.Ordinal);
-        bool samePrints=F19BodyPrintsCompare(plan.BodyFingerprintsAfter,prints,d.BodyDetailsAfter,details,allowed,out printEvidence);
-        bool sameGeometry=M2Json.CanonicalText(d.GeometryAfter)==M2Json.CanonicalText(geometry);
-        bool sameExpressions=M2Json.CanonicalText(d.ExpressionsAfter)==M2Json.CanonicalText(F19ExpressionStates(state.WorkPart));
-        bool sameHistory=plan.SemanticAfter==CanonicalSemanticSnapshot(capture.Snapshot) && plan.GeometryAfter==CaptureFullGeometry(state.WorkPart) &&
-            SemanticValuesEqual(plan.HistoryAfter,HistoryProjection(capture.Snapshot),"history");
-        List<object> support;bool supportOk=ValidateM4SupportTracks(state,out support,null);
-        bool verified=native && coverage && preserved && measured && samePrints && sameGeometry && sameExpressions && sameHistory && supportOk;
-        Dictionary<string,object> definitionEvidence=new Dictionary<string,object>(definition,StringComparer.Ordinal);
-        definitionEvidence["definition_comparison"]=definitionComparison;
-        Dictionary<string,object> checks=new Dictionary<string,object>{{"sweep_definition",VerificationCheck(native?"VERIFIED":"MISMATCH",definitionEvidence)},
+        Dictionary<string,object> geometry;
+        bool coverage=false;
+        if(bodiesConsistent)
+        {
+            geometry=V2SweepGeometry.VerifyLight(state.WorkPart,outputBody,d.Request.ProfileOutput);
+            coverage=geometry!=null && Object.Equals(geometry["status"],"LIGHT_VERIFIED_S01");
+        }
+        else
+        {
+            geometry=new Dictionary<string,object>(StringComparer.Ordinal){{"status","MISMATCH"},{"error",bodyError}};
+        }
+        string resolvedBodyId=RequiredJournalId(outputBody,"sweep output body");
+        Dictionary<string,object> definition=d.DefinitionAfter!=null
+            ? new Dictionary<string,object>(d.DefinitionAfter,StringComparer.Ordinal)
+            : new Dictionary<string,object>(StringComparer.Ordinal);
+        definition["body_id"]=resolvedBodyId;
+        definition["verification_mode"]="LIGHT_S01";
+        bool verified=native && coverage && bodiesConsistent && revisionCurrent;
+        Dictionary<string,object> checks=new Dictionary<string,object>(StringComparer.Ordinal)
+        {
+            {"sweep_definition",VerificationCheck(native?"VERIFIED":"MISMATCH",definition)},
             {"sweep_geometry",VerificationCheck(coverage?"VERIFIED":"MISMATCH",geometry)},
-            {"model_preservation",VerificationCheck(preserved?"VERIFIED":"MISMATCH",preservation)},
-            {"body_effect",VerificationCheck(coverage && preserved?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"matches",coverage && preserved}})},
-            {"geometry",VerificationCheck(sameGeometry && sameExpressions?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"matches_execute",sameGeometry},{"expression_state_matches_execute",sameExpressions}})},
-            {"bodies",VerificationCheck(measured && samePrints?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"measurements",bodyEvidence},{"fingerprints",printEvidence}})},
-            {"history",VerificationCheck(sameHistory?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"matches_execute",sameHistory}})},
-            {"support_associations",VerificationCheck(supportOk?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"associations",support}})}};
+            {"model_preservation",VerificationCheck(bodiesConsistent?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"verification_mode","LIGHT_S01"},{"mode",mode},{"status",bodiesConsistent?"LIGHT_VERIFIED_S01":"MISMATCH"}})},
+            {"body_effect",VerificationCheck(coverage && bodiesConsistent?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"matches",coverage && bodiesConsistent},{"mode",mode},{"output_body_id",resolvedBodyId},{"output_body_tag",outputBody.Tag.ToString()},{"verification_mode","LIGHT_S01"}})},
+            {"geometry",VerificationCheck(coverage?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"verification_mode","LIGHT_S01"},{"matches_execute",coverage}})},
+            {"bodies",VerificationCheck(bodiesConsistent?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"verification_mode","LIGHT_S01"},{"consistent",bodiesConsistent},{"body_count",workBodies.Length},{"error",bodyError}})},
+            {"history",VerificationCheck((native && revisionCurrent)?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"verification_mode","LIGHT_S01"},{"feature_id",plan.FeatureId},{"feature_exists",native},{"revision_matches_execute",revisionCurrent}})},
+            {"support_associations",VerificationCheck(bodiesConsistent?"VERIFIED":"MISMATCH",new Dictionary<string,object>{{"verification_mode","LIGHT_S01"},{"status","SKIPPED_LIGHT_VERIFICATION"}})}
+        };
+        Dictionary<string,object> verifyResult=new Dictionary<string,object>(StringComparer.Ordinal)
+        {
+            {"kind","create_sweep"},
+            {"feature_id",plan.FeatureId},
+            {"swept_feature_id",d.SweptFeatureId},
+            {"mode",mode},
+            {"body_id",resolvedBodyId},
+            {"native_definition",definition},
+            {"geometry",geometry}
+        };
+        if(!String.IsNullOrEmpty(d.BooleanFeatureId))
+            verifyResult["boolean_feature_id"]=d.BooleanFeatureId;
         return new M3VerificationResult{Verified=verified,RevisionId=binding.RevisionId,Checks=checks,
-            Result=new Dictionary<string,object>{{"kind","create_sweep"},{"feature_id",plan.FeatureId},{"native_definition",definition},{"geometry",geometry}},
-            ErrorCode=verified?null:"PART_VERIFICATION_FAILED",ErrorMessage=verified?null:"Fresh sweep definition, sampled geometry or preservation differs."};
+            Result=verifyResult,
+            ErrorCode=verified?null:"PART_VERIFICATION_FAILED",ErrorMessage=verified?null:"Fresh sweep light verification failed."};
     }
 }

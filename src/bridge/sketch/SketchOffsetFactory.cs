@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.ExceptionServices;
 using NXOpen;
@@ -12,6 +13,9 @@ public sealed class V2SketchOffsetNativeResult
     public bool CommitReturnedNull;
     public string NativeCapType;
     public int SideEvaluations;
+    public string OutputCurvesSource;
+    public int CopyCount;
+    public bool IsSymmetric;
 }
 
 /// <summary>Creates native sketch offset curves using NX's SketchOffsetBuilder.</summary>
@@ -25,6 +29,25 @@ public static class V2SketchOffsetFactory
     public static V2SketchOffsetNativeResult Execute(Part part, Curve[] orderedCurves,
         Point3d chainStart, double distanceMm, string joinMode,
         Func<Curve[], bool> matchesRequestedSide)
+    {
+        if (matchesRequestedSide == null) throw new ArgumentNullException("matchesRequestedSide");
+        Func<Curve[], int> classifier = delegate(Curve[] curves)
+        {
+            return matchesRequestedSide(curves) ? 1 : -1;
+        };
+        return Execute(part, orderedCurves, chainStart, distanceMm, joinMode,
+            classifier, 1, false, null, null);
+    }
+
+    /// <summary>
+    /// Evaluates a native sketch offset with optional multi-copy, symmetry, best-effort
+    /// side classification (+1 matches, -1 opposite, 0 inconclusive), and post-commit
+    /// output curve resolution fallbacks.
+    /// </summary>
+    public static V2SketchOffsetNativeResult Execute(Part part, Curve[] orderedCurves,
+        Point3d chainStart, double distanceMm, string joinMode,
+        Func<Curve[], int> classifyRequestedSide, int copyCount, bool symmetric,
+        Sketch targetSketch, HashSet<string> baselineCurveTags)
     {
         if (part == null) throw new ArgumentNullException("part");
         if (orderedCurves == null) throw new ArgumentNullException("orderedCurves");
@@ -40,7 +63,9 @@ public static class V2SketchOffsetFactory
         RequirePositiveFinite(distanceMm, "distanceMm");
         if (joinMode != "extension" && joinMode != "arc")
             throw new ArgumentOutOfRangeException("joinMode", "joinMode must be extension or arc.");
-        if (matchesRequestedSide == null) throw new ArgumentNullException("matchesRequestedSide");
+        int effectiveCopyCount = copyCount <= 0 ? 1 : copyCount;
+        if (effectiveCopyCount > 64)
+            throw new ArgumentOutOfRangeException("copyCount", "copyCount must be between 1 and 64.");
 
         SketchOffsetBuilder builder = null;
         V2SketchOffsetNativeResult result = null;
@@ -54,46 +79,63 @@ public static class V2SketchOffsetFactory
             builder.ConvertToReference = false;
             builder.CreateConstraint = false;
             builder.CreateDimension = false;
-            builder.IsSymmetric = false;
-            builder.NumberOfCopies = 1;
+            builder.IsSymmetric = symmetric;
+            builder.NumberOfCopies = effectiveCopyCount;
             builder.Distance.RightHandSide = NumberText(distanceMm);
 
             Section section = builder.CreateSection();
             section.SetAllowedEntityTypes(Section.AllowTypes.OnlyCurves);
-            section.AllowSelfIntersection(false);
+            section.AllowSelfIntersection(true);
             SelectionIntentRule rule = part.ScRuleFactory.CreateRuleCurveDumb(chainCurves);
             section.AddToSection(new SelectionIntentRule[] { rule }, chainCurves[0],
                 null, null, chainStart, Section.Mode.Create, false);
 
             builder.UpdateLoopsAndCopies();
+            if (symmetric)
+                builder.UpdateSymmetry();
             builder.EvaluateOffset();
-            Curve[] evaluatedCurves = ReadOutputCurves(builder, "before side evaluation");
-            int sideEvaluations = 1;
+
+            int sideEvaluations = 0;
             bool reverseDirectionUsed = false;
-            bool matches = matchesRequestedSide((Curve[])evaluatedCurves.Clone());
-            if (!matches)
+            if (!symmetric && classifyRequestedSide != null)
             {
-                builder.ReverseOffsetDirectionOfChain(chainCurves[0]);
-                reverseDirectionUsed = true;
-                builder.EvaluateOffset();
-                evaluatedCurves = ReadOutputCurves(builder, "after reversing the chain direction");
-                sideEvaluations++;
-                matches = matchesRequestedSide((Curve[])evaluatedCurves.Clone());
-                if (!matches)
-                    throw new M2ModelException("OFFSET_SIDE_UNSUPPORTED",
-                        "NX could not produce offset curves on the requested side after one chain-direction reversal");
+                Curve[] evaluatedCurves = TryReadOutputCurves(builder);
+                if (evaluatedCurves != null && evaluatedCurves.Length > 0)
+                {
+                    sideEvaluations = 1;
+                    int sideClass = classifyRequestedSide((Curve[])evaluatedCurves.Clone());
+                    if (sideClass < 0)
+                    {
+                        builder.ReverseOffsetDirectionOfChain(chainCurves[0]);
+                        reverseDirectionUsed = true;
+                        builder.EvaluateOffset();
+                        evaluatedCurves = TryReadOutputCurves(builder);
+                        sideEvaluations++;
+                        if (evaluatedCurves != null && evaluatedCurves.Length > 0)
+                        {
+                            sideClass = classifyRequestedSide((Curve[])evaluatedCurves.Clone());
+                            if (sideClass < 0)
+                                throw new M2ModelException("OFFSET_SIDE_UNSUPPORTED",
+                                    "NX could not produce offset curves on the requested side after one chain-direction reversal");
+                        }
+                    }
+                }
             }
 
             string nativeCapType = builder.CapType.ToString();
             NXObject committed = builder.Commit();
-            Curve[] outputCurves = ReadOutputCurves(builder, "after commit");
+            string outputSource;
+            Curve[] outputCurves = ReadCommittedOutputCurves(builder, targetSketch, baselineCurveTags, out outputSource);
             result = new V2SketchOffsetNativeResult
             {
                 OutputCurves = outputCurves,
                 ReverseDirectionUsed = reverseDirectionUsed,
                 CommitReturnedNull = committed == null,
                 NativeCapType = nativeCapType,
-                SideEvaluations = sideEvaluations
+                SideEvaluations = sideEvaluations,
+                OutputCurvesSource = outputSource,
+                CopyCount = effectiveCopyCount,
+                IsSymmetric = symmetric
             };
         }
         catch (Exception ex)
@@ -118,22 +160,78 @@ public static class V2SketchOffsetFactory
         return result;
     }
 
-    private static Curve[] ReadOutputCurves(SketchOffsetBuilder builder, string stage)
+    private static Curve[] TryReadOutputCurves(SketchOffsetBuilder builder)
     {
         NXObject[] nativeObjects = builder.GetOutputCurvesOfOffset();
-        if (nativeObjects == null || nativeObjects.Length == 0)
-            throw new M2ModelException("OFFSET_OUTPUT_INVALID",
-                "NX returned no offset curves " + stage);
-        Curve[] curves = new Curve[nativeObjects.Length];
+        if (nativeObjects == null || nativeObjects.Length == 0) return new Curve[0];
+        List<Curve> curves = new List<Curve>();
+        HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < nativeObjects.Length; i++)
         {
-            curves[i] = nativeObjects[i] as Curve;
-            if (curves[i] == null)
-                throw new M2ModelException("OFFSET_OUTPUT_INVALID",
-                    "NX returned an invalid offset object " + stage + " (" +
-                    (nativeObjects[i] == null ? "null" : nativeObjects[i].GetType().FullName) + ")");
+            Curve curve = nativeObjects[i] as Curve;
+            if (curve == null) continue;
+            string tag = curve.Tag.ToString();
+            if (!String.IsNullOrEmpty(tag) && seen.Add(tag)) curves.Add(curve);
         }
-        return curves;
+        return curves.ToArray();
+    }
+
+    private static Curve[] ReadCommittedOutputCurves(SketchOffsetBuilder builder, Sketch targetSketch,
+        HashSet<string> baselineCurveTags, out string source)
+    {
+        Curve[] direct = TryReadOutputCurves(builder);
+        if (direct != null && direct.Length > 0)
+        {
+            source = "GetOutputCurvesOfOffset";
+            return direct;
+        }
+
+        List<Curve> resolved = new List<Curve>();
+        HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+        NXObject[] committedAll = builder.GetCommittedObjects();
+        if (committedAll != null)
+        {
+            for (int i = 0; i < committedAll.Length; i++)
+            {
+                Curve c = committedAll[i] as Curve;
+                if (c == null) continue;
+                string tag = c.Tag.ToString();
+                if (String.IsNullOrEmpty(tag)) continue;
+                if (baselineCurveTags != null && baselineCurveTags.Contains(tag)) continue;
+                if (seen.Add(tag)) resolved.Add(c);
+            }
+        }
+        if (resolved.Count > 0)
+        {
+            source = "GetCommittedObjects";
+            return resolved.ToArray();
+        }
+
+        if (targetSketch != null)
+        {
+            NXObject[] sketchGeom = targetSketch.GetAllGeometry();
+            if (sketchGeom != null)
+            {
+                for (int i = 0; i < sketchGeom.Length; i++)
+                {
+                    Curve c = sketchGeom[i] as Curve;
+                    if (c == null) continue;
+                    string tag = c.Tag.ToString();
+                    if (String.IsNullOrEmpty(tag)) continue;
+                    if (baselineCurveTags != null && baselineCurveTags.Contains(tag)) continue;
+                    if (seen.Add(tag)) resolved.Add(c);
+                }
+            }
+        }
+        if (resolved.Count > 0)
+        {
+            source = "Sketch.GetAllGeometry";
+            return resolved.ToArray();
+        }
+
+        throw new M2ModelException("OFFSET_OUTPUT_INVALID",
+            "NX returned no offset curves after commit (committed_objects=" +
+            (committedAll == null ? 0 : committedAll.Length) + ")");
     }
 
     private static string NumberText(double value)

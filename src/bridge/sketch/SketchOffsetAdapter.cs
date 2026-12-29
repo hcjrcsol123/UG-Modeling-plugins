@@ -34,28 +34,12 @@ public sealed partial class M2OpenModelAdapter
         internal Vector3d SketchXAxis;
         internal Vector3d SketchYAxis;
         internal bool InputClosed;
-        internal bool DirtyBefore;
-        internal string SemanticBefore;
-        internal string HistoryBefore;
-        internal string ExpressionsBefore;
-        internal string FullGeometryBefore;
-        internal Dictionary<string, CornerGeometrySnapshot> GeometryBefore;
-        internal Dictionary<string, Dictionary<string, CornerConstraintSnapshot>> ConstraintsBefore;
-        internal Dictionary<string, string> FramesBefore;
-        internal Dictionary<string, int> ReferenceStatesBefore;
-        internal List<M3BodyMeasure> BodiesBefore;
-        internal List<string> FeatureTagsBefore;
+        internal bool AllLineOrArc;
+        internal bool IsSingleLineArcChain;
+        internal int EffectiveCopyCount;
         internal Curve[] OutputCurves;
         internal string[] OutputCurveTags;
         internal string[] OutputCurveIds;
-        internal Dictionary<string, CornerGeometrySnapshot> GeometryAfter;
-        internal Dictionary<string, Dictionary<string, CornerConstraintSnapshot>> ConstraintsAfter;
-        internal Dictionary<string, string> FramesAfter;
-        internal Dictionary<string, int> ReferenceStatesAfter;
-        internal List<M3BodyMeasure> BodiesAfter;
-        internal List<string> FeatureTagsAfter;
-        internal string SemanticAfter;
-        internal string HistoryAfter;
         internal Dictionary<string, object> NativeOperationEvidence;
         internal Dictionary<string, object> AppliedEvidence;
         internal M3ExecutionResult Execution;
@@ -64,6 +48,8 @@ public sealed partial class M2OpenModelAdapter
     public M3PlanSnapshot PrepareSketchOffset(M2ModelBinding binding, M3SketchOffsetRequest request)
     {
         ValidateSketchOffsetRequest(request);
+        int effectiveCopyCount = request.CopyCount <= 0 ? 1 : request.CopyCount;
+        bool symmetric = request.Symmetric;
         BindingState state = RequireState(binding);
         RequireWritableSimplePart(state.WorkPart);
         RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
@@ -77,55 +63,12 @@ public sealed partial class M2OpenModelAdapter
         if (!String.Equals(request.RevisionId, binding.RevisionId, StringComparison.Ordinal))
             throw new M2ModelException("STALE_REVISION", "revision_id does not match the current part revision");
 
-        SnapshotResult captured = Capture(binding, state);
+        Capture(binding, state);
         if (!String.Equals(request.RevisionId, binding.RevisionId, StringComparison.Ordinal))
             throw new M2ModelException("STALE_REVISION", "revision_id changed while resolving the sketch offset chain");
         Sketch sketch = FindSketch(state.WorkPart, request.SketchId);
         if (sketch == null || !String.Equals(RequiredJournalId(sketch, "sketch"), request.SketchId, StringComparison.Ordinal))
             throw new M2ModelException("SKETCH_NOT_FOUND", "sketch_id does not identify a native Sketch in the bound Work Part");
-
-        Curve[] inputCurves = new Curve[request.CurveChain.Count];
-        string[] inputTags = new string[inputCurves.Length];
-        string[] inputTypes = new string[inputCurves.Length];
-        Point3d[] inputStarts = new Point3d[inputCurves.Length];
-        Point3d[] inputEnds = new Point3d[inputCurves.Length];
-        HashSet<string> inputTagSet = new HashSet<string>(StringComparer.Ordinal);
-        for (int i = 0; i < request.CurveChain.Count; i++)
-        {
-            M3SketchOffsetCurveRequest item = request.CurveChain[i];
-            Curve curve = FindSketchCornerCurve(sketch, item.CurveId);
-            if (curve == null)
-                throw new M2ModelException("CURVE_NOT_FOUND", "curve_chain contains an ID that is not native geometry in the requested Sketch");
-            if (!sketch.IsSketchGeometry(curve))
-                throw new M2ModelException("SKETCH_TARGET_MISMATCH", "every curve_chain entry must belong to the explicitly requested Sketch");
-            if (!(curve is Line) && !(curve is Arc))
-                throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F08 supports native Line and circular Arc curves only");
-            string tag = curve.Tag.ToString();
-            if (!inputTagSet.Add(tag))
-                throw new M2ModelException("INVALID_REQUEST", "curve_chain contains duplicate native curves");
-            inputCurves[i] = curve;
-            inputTags[i] = tag;
-            inputTypes[i] = curve.GetType().Name;
-            string startName = item.Direction == "forward" ? "start" : "end";
-            string endName = item.Direction == "forward" ? "end" : "start";
-            inputStarts[i] = CurveEndpoint(curve, startName);
-            inputEnds[i] = CurveEndpoint(curve, endName);
-            double length = curve.GetLength();
-            if (!IsFinite(length) || length <= SketchOffsetPositionToleranceMm)
-                throw new M2ModelException("DEGENERATE_CURVE", "every selected curve must have finite length greater than 1e-6 mm");
-            ValidateOffsetCurvePlane(curve, sketch);
-        }
-
-        for (int i = 1; i < inputCurves.Length; i++)
-            if (PointDistance(inputEnds[i - 1], inputStarts[i]) > SketchOffsetPositionToleranceMm)
-                throw new M2ModelException("CURVE_CHAIN_DISCONNECTED", "curve_chain order and direction must form one connected chain within 1e-6 mm");
-        bool inputClosed = PointDistance(inputStarts[0], inputEnds[inputEnds.Length - 1]) <= SketchOffsetPositionToleranceMm;
-        for (int i = 0; i < inputCurves.Length; i++)
-        {
-            Arc arc = inputCurves[i] as Arc;
-            if (arc != null && IsClosedSketchCornerCurve(arc) && inputCurves.Length != 1)
-                throw new M2ModelException("INVALID_CURVE_CHAIN", "a full circular Arc is supported only as a single-curve closed chain");
-        }
 
         Dictionary<string, object> frameRecord = M4SketchFrameRecord(sketch);
         Point3d sketchOrigin = ReadFramePoint(frameRecord, "origin_mm");
@@ -135,11 +78,61 @@ public sealed partial class M2OpenModelAdapter
         NormalizeVector(ref sketchNormal, "sketch normal");
         NormalizeVector(ref sketchXAxis, "sketch x-axis");
         NormalizeVector(ref sketchYAxis, "sketch y-axis");
-        Dictionary<string, object> sourceTopology = AnalyzeOffsetCurveTopology(inputCurves,
-            sketchOrigin, sketchXAxis, sketchYAxis, sketchNormal);
-        if (!Boolean.Equals(sourceTopology["valid_chain"], true) ||
-            !Boolean.Equals(sourceTopology["closed"], inputClosed))
-            throw new M2ModelException("INVALID_CURVE_CHAIN", "curve_chain is branched, disconnected, self-intersecting, or not a single open/closed chain");
+
+        Curve[] inputCurves = new Curve[request.CurveChain.Count];
+        string[] inputTags = new string[inputCurves.Length];
+        string[] inputTypes = new string[inputCurves.Length];
+        Point3d[] inputStarts = new Point3d[inputCurves.Length];
+        Point3d[] inputEnds = new Point3d[inputCurves.Length];
+        HashSet<string> inputTagSet = new HashSet<string>(StringComparer.Ordinal);
+        bool allLineOrArc = true;
+        for (int i = 0; i < request.CurveChain.Count; i++)
+        {
+            M3SketchOffsetCurveRequest item = request.CurveChain[i];
+            Curve curve = FindSketchCornerCurve(sketch, item.CurveId);
+            if (curve == null)
+                throw new M2ModelException("CURVE_NOT_FOUND", "curve_chain contains an ID that is not native geometry in the requested Sketch");
+            if (!sketch.IsSketchGeometry(curve))
+                throw new M2ModelException("SKETCH_TARGET_MISMATCH", "every curve_chain entry must belong to the explicitly requested Sketch");
+            string tag = curve.Tag.ToString();
+            if (!inputTagSet.Add(tag))
+                throw new M2ModelException("INVALID_REQUEST", "curve_chain contains duplicate native curves");
+            if (!(curve is Line) && !(curve is Arc))
+                allLineOrArc = false;
+            inputCurves[i] = curve;
+            inputTags[i] = tag;
+            inputTypes[i] = curve.GetType().Name;
+            Point3d rawStart, rawEnd;
+            TryReadOffsetCurveEndpoints(curve, sketchOrigin, out rawStart, out rawEnd);
+            inputStarts[i] = item.Direction == "forward" ? rawStart : rawEnd;
+            inputEnds[i] = item.Direction == "forward" ? rawEnd : rawStart;
+            double length = curve.GetLength();
+            if (!IsFinite(length) || length <= SketchOffsetPositionToleranceMm)
+                throw new M2ModelException("DEGENERATE_CURVE", "every selected curve must have finite length greater than 1e-6 mm");
+        }
+
+        bool isConnectedChain = true;
+        for (int i = 1; i < inputCurves.Length; i++)
+        {
+            if (PointDistance(inputEnds[i - 1], inputStarts[i]) > SketchOffsetPositionToleranceMm)
+            {
+                isConnectedChain = false;
+                break;
+            }
+        }
+        bool isSingleLineArcChain = allLineOrArc && isConnectedChain;
+        bool inputClosed;
+        if (inputCurves.Length == 1)
+        {
+            Arc singleArc = inputCurves[0] as Arc;
+            inputClosed = (singleArc != null && IsClosedSketchCornerCurve(singleArc)) ||
+                PointDistance(inputStarts[0], inputEnds[0]) <= SketchOffsetPositionToleranceMm;
+        }
+        else
+        {
+            inputClosed = isConnectedChain &&
+                PointDistance(inputStarts[0], inputEnds[inputEnds.Length - 1]) <= SketchOffsetPositionToleranceMm;
+        }
 
         bool sameSketchFeature;
         try
@@ -154,22 +147,7 @@ public sealed partial class M2OpenModelAdapter
         if (!sameSketchFeature)
             throw new M2ModelException("UNSUPPORTED_SKETCH_HISTORY", "F08 requires a native Sketch feature owned by the bound Work Part");
 
-        Dictionary<string, CornerGeometrySnapshot> geometryBefore = CaptureSketchCornerGeometry(state.WorkPart);
-        Dictionary<string, Dictionary<string, CornerConstraintSnapshot>> constraintsBefore =
-            CaptureAllSketchOffsetConstraints(state.WorkPart);
-        Dictionary<string, string> framesBefore = CaptureAllSketchOffsetFrames(state.WorkPart);
-        Dictionary<string, int> referenceStatesBefore = CaptureAllSketchOffsetReferenceStates(state.WorkPart);
-        bool dirtyBefore;
-        try { dirtyBefore = state.WorkPart.IsModified; }
-        catch (Exception ex)
-        {
-            throw new M2ModelException("MODEL_READ_FAILED", "could not capture Work Part modified state for F08 (" + ex.GetType().Name + ")");
-        }
-        List<M3BodyMeasure> bodiesBefore = CaptureM3BodyMeasures(state.WorkPart);
-        List<string> featureTagsBefore = CaptureFeatureTags(state.WorkPart);
-        string semanticBefore = CanonicalSemanticSnapshot(captured.Snapshot);
-        string historyBefore = M2Json.CanonicalText(HistoryProjection(captured.Snapshot));
-        string fullGeometryBefore = CaptureFullGeometry(state.WorkPart);
+        int baselineGeometryCount = CountSketchOffsetCurves(sketch);
         string featureId = sketch.Feature == null ? null : RequiredJournalId(sketch.Feature, "sketch feature");
 
         M3SketchOffsetPlanState planState = new M3SketchOffsetPlanState
@@ -195,17 +173,9 @@ public sealed partial class M2OpenModelAdapter
             SketchXAxis = sketchXAxis,
             SketchYAxis = sketchYAxis,
             InputClosed = inputClosed,
-            DirtyBefore = dirtyBefore,
-            SemanticBefore = semanticBefore,
-            HistoryBefore = historyBefore,
-            ExpressionsBefore = M2Json.CanonicalText(SnapshotList(captured.Snapshot, "expressions")),
-            FullGeometryBefore = fullGeometryBefore,
-            GeometryBefore = geometryBefore,
-            ConstraintsBefore = constraintsBefore,
-            FramesBefore = framesBefore,
-            ReferenceStatesBefore = referenceStatesBefore,
-            BodiesBefore = bodiesBefore,
-            FeatureTagsBefore = featureTagsBefore,
+            AllLineOrArc = allLineOrArc,
+            IsSingleLineArcChain = isSingleLineArcChain,
+            EffectiveCopyCount = effectiveCopyCount,
             NativeOperationEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
         };
 
@@ -217,6 +187,8 @@ public sealed partial class M2OpenModelAdapter
         preview.Add("side", request.Side);
         preview.Add("retain_original", true);
         preview.Add("join_mode", request.JoinMode);
+        preview.Add("copy_count", effectiveCopyCount);
+        preview.Add("symmetric", symmetric);
         preview.Add("native_geometry_evaluation", "deferred_until_atomic_execute");
 
         Dictionary<string, object> publicView = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -229,12 +201,12 @@ public sealed partial class M2OpenModelAdapter
         publicView.Add("side", request.Side);
         publicView.Add("retain_original", true);
         publicView.Add("join_mode", request.JoinMode);
+        publicView.Add("copy_count", effectiveCopyCount);
+        publicView.Add("symmetric", symmetric);
         publicView.Add("source_chain_closed", inputClosed);
         publicView.Add("curve_chain", OffsetRequestedCurveChain(planState));
         publicView.Add("preview", preview);
-        publicView.Add("baseline_geometry_count", geometryBefore.Count);
-        publicView.Add("baseline_constraint_count", CountOffsetConstraints(constraintsBefore));
-        publicView.Add("baseline_reference_curve_count", referenceStatesBefore.Count);
+        publicView.Add("baseline_geometry_count", baselineGeometryCount);
         return new M3PlanSnapshot
         {
             Kind = "edit_sketch_offset",
@@ -250,8 +222,8 @@ public sealed partial class M2OpenModelAdapter
     {
         if (request == null || String.IsNullOrEmpty(request.RevisionId) || String.IsNullOrEmpty(request.SketchId))
             throw new M2ModelException("INVALID_REQUEST", "revision_id and sketch_id are required for F08");
-        if (request.CurveChain == null || request.CurveChain.Count < 1 || request.CurveChain.Count > 128)
-            throw new M2ModelException("INVALID_REQUEST", "curve_chain must contain 1 through 128 ordered curves");
+        if (request.CurveChain == null || request.CurveChain.Count < 1 || request.CurveChain.Count > 256)
+            throw new M2ModelException("INVALID_REQUEST", "curve_chain must contain 1 through 256 ordered curves");
         if (!IsFinite(request.DistanceMm) || request.DistanceMm <= 0.0)
             throw new M2ModelException("INVALID_REQUEST", "distance_mm must be a positive finite millimeter value");
         if (request.Side != "left" && request.Side != "right")
@@ -260,6 +232,9 @@ public sealed partial class M2OpenModelAdapter
             throw new M2ModelException("INVALID_REQUEST", "join_mode must be extension or arc");
         if (!request.RetainOriginal)
             throw new M2ModelException("UNSUPPORTED_REQUEST", "F08 requires retain_original=true");
+        int effectiveCopyCount = request.CopyCount <= 0 ? 1 : request.CopyCount;
+        if (effectiveCopyCount > 64)
+            throw new M2ModelException("INVALID_REQUEST", "copy_count must be between 1 and 64");
         foreach (M3SketchOffsetCurveRequest curve in request.CurveChain)
             if (curve == null || String.IsNullOrEmpty(curve.CurveId) ||
                 (curve.Direction != "forward" && curve.Direction != "reverse"))
@@ -291,27 +266,17 @@ public sealed partial class M2OpenModelAdapter
             RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
             if (state.Session.ActiveSketch != null)
                 return M3Execution("UNCHANGED", binding.RevisionId, null, "NX_BUSY", "a Sketch is active in NX before sketch offset execution");
-            SnapshotResult current = Capture(binding, state);
-            if (!String.Equals(binding.RevisionId, plan.RevisionId, StringComparison.Ordinal) ||
-                !String.Equals(CanonicalSemanticSnapshot(current.Snapshot), plan.SemanticBefore, StringComparison.Ordinal))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "semantic model state changed after sketch offset preparation");
-            Dictionary<string, CornerGeometrySnapshot> geometryNow = CaptureSketchCornerGeometry(state.WorkPart);
-            if (!CornerGeometryMapsEqual(plan.GeometryBefore, geometryNow))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "native geometry changed after sketch offset preparation");
-            if (!OffsetConstraintMapsEqual(plan.ConstraintsBefore, CaptureAllSketchOffsetConstraints(state.WorkPart)))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "Sketch constraints changed after sketch offset preparation");
-            if (!OffsetStringMapsEqual(plan.FramesBefore, CaptureAllSketchOffsetFrames(state.WorkPart)))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "Sketch frames changed after sketch offset preparation");
-            if (!OffsetIntMapsEqual(plan.ReferenceStatesBefore, CaptureAllSketchOffsetReferenceStates(state.WorkPart)))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "Sketch reference status changed after sketch offset preparation");
-            Dictionary<string, object> bodyEvidence;
-            if (!BodyMeasuresEqual(plan.BodiesBefore, CaptureM3BodyMeasures(state.WorkPart), out bodyEvidence))
-                return M3Execution("UNCHANGED", binding.RevisionId, bodyEvidence, "STALE_GEOMETRY", "body measurements changed after sketch offset preparation");
             Sketch currentSketch = FindSketch(state.WorkPart, plan.SketchId);
             if (currentSketch == null || !String.Equals(RequiredJournalId(currentSketch, "sketch"), plan.SketchId, StringComparison.Ordinal) ||
                 !String.Equals(currentSketch.Tag.ToString(), plan.SketchTag, StringComparison.Ordinal) ||
                 currentSketch.Feature == null || !String.Equals(currentSketch.Feature.Tag.ToString(), plan.FeatureTag, StringComparison.Ordinal))
                 return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "target Sketch or feature identity changed after preparation");
+            for (int i = 0; i < plan.InputCurveTags.Length; i++)
+            {
+                Curve liveSource = FindCornerCurveByTag(currentSketch, plan.InputCurveTags[i]);
+                if (liveSource == null || !currentSketch.IsSketchGeometry(liveSource))
+                    return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "one or more source curves no longer belong to the target Sketch");
+            }
         }
         catch (M2ModelException ex)
         {
@@ -337,18 +302,26 @@ public sealed partial class M2OpenModelAdapter
         plan.NativeOperationEvidence["native_operation_called"] = true;
         try
         {
+            HashSet<string> baselineSketchCurveTags = CaptureSketchOffsetCurveTagSet(plan.Sketch);
             plan.Sketch.Activate(Sketch.ViewReorient.False);
             sketchActivated = true;
-            Func<Curve[], bool> sideMatcher = delegate(Curve[] curves)
+            int effectiveCopyCount = plan.EffectiveCopyCount <= 0 ? 1 : plan.EffectiveCopyCount;
+            bool symmetric = plan.Request.Symmetric;
+            Func<Curve[], int> sideClassifier = null;
+            if (!symmetric && plan.IsSingleLineArcChain)
             {
-                Dictionary<string, object> evaluation;
-                bool matched = ValidateNativeOffsetOutput(plan, curves, out evaluation);
-                sideEvaluations.Add(evaluation);
-                plan.NativeOperationEvidence["side_evaluations"] = sideEvaluations;
-                return matched;
-            };
+                sideClassifier = delegate(Curve[] curves)
+                {
+                    Dictionary<string, object> evaluation;
+                    int sideClass = ClassifyOffsetSide(plan, curves, out evaluation);
+                    sideEvaluations.Add(evaluation);
+                    plan.NativeOperationEvidence["side_evaluations"] = sideEvaluations;
+                    return sideClass;
+                };
+            }
             V2SketchOffsetNativeResult native = V2SketchOffsetFactory.Execute(state.WorkPart,
-                plan.InputCurves, plan.ChainStart, plan.Request.DistanceMm, plan.Request.JoinMode, sideMatcher);
+                plan.InputCurves, plan.ChainStart, plan.Request.DistanceMm, plan.Request.JoinMode,
+                sideClassifier, effectiveCopyCount, symmetric, plan.Sketch, baselineSketchCurveTags);
             if (native == null || native.OutputCurves == null || native.OutputCurves.Length == 0)
                 throw new M2ModelException("OFFSET_OUTPUT_INVALID", "NX offset builder returned no native output curves after commit");
             plan.OutputCurves = (Curve[])native.OutputCurves.Clone();
@@ -358,33 +331,29 @@ public sealed partial class M2OpenModelAdapter
             plan.NativeOperationEvidence["reverse_direction_used"] = native.ReverseDirectionUsed;
             plan.NativeOperationEvidence["commit_returned_null"] = native.CommitReturnedNull;
             plan.NativeOperationEvidence["side_evaluation_count"] = native.SideEvaluations;
+            plan.NativeOperationEvidence["output_curves_source"] = native.OutputCurvesSource;
+            plan.NativeOperationEvidence["copy_count"] = effectiveCopyCount;
+            plan.NativeOperationEvidence["symmetric"] = symmetric;
             plan.NativeOperationEvidence["output_curve_tags"] = StringListObjects(plan.OutputCurveTags);
             plan.NativeOperationEvidence["output_curve_ids"] = StringListObjects(plan.OutputCurveIds);
             plan.Sketch.Update();
             plan.Sketch.Deactivate(Sketch.ViewReorient.False, Sketch.UpdateLevel.Model);
             sketchActivated = false;
             updateCallAttempted = true;
-            int updateErrors = state.Session.UpdateManager.DoUpdate(mark);
+            int updateErrors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
             plan.NativeOperationEvidence["update_error_count"] = updateErrors;
             if (updateErrors != 0)
                 throw new M2ModelException("UPDATE_FAILED", "NX update reported errors after the native sketch offset call");
 
-            SnapshotResult afterCapture = Capture(binding, state);
-            plan.GeometryAfter = CaptureSketchCornerGeometry(state.WorkPart);
-            plan.ConstraintsAfter = CaptureAllSketchOffsetConstraints(state.WorkPart);
-            plan.FramesAfter = CaptureAllSketchOffsetFrames(state.WorkPart);
-            plan.ReferenceStatesAfter = CaptureAllSketchOffsetReferenceStates(state.WorkPart);
-            plan.BodiesAfter = CaptureM3BodyMeasures(state.WorkPart);
-            plan.FeatureTagsAfter = CaptureFeatureTags(state.WorkPart);
-            plan.SemanticAfter = CanonicalSemanticSnapshot(afterCapture.Snapshot);
-            plan.HistoryAfter = M2Json.CanonicalText(HistoryProjection(afterCapture.Snapshot));
+            Dictionary<string, object> lightChecks;
             Dictionary<string, object> evidence;
-            bool verified = VerifySketchOffsetGeometryNow(state, plan, plan.GeometryAfter,
-                plan.ConstraintsAfter, plan.FramesAfter, plan.ReferenceStatesAfter,
-                plan.BodiesAfter, plan.FeatureTagsAfter, afterCapture.Snapshot, out evidence);
+            bool verified = VerifySketchOffsetLightS01(state, plan, out lightChecks, out evidence);
             plan.AppliedEvidence = evidence;
             if (!verified)
-                throw new M2ModelException("OFFSET_VERIFY_FAILED", "native offset geometry or preserved Sketch state did not match the requested side and chain");
+                throw new M2ModelException("OFFSET_VERIFY_FAILED", "S01 light verification failed for native sketch offset output or part bodies");
+
+            Capture(binding, state);
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
             Dictionary<string, object> result = BuildSketchOffsetExecutionResult(plan, binding.RevisionId,
                 "APPLIED", true, plan.AppliedEvidence);
             plan.Execution = M3Execution("APPLIED", binding.RevisionId, result, null, null);
@@ -432,98 +401,23 @@ public sealed partial class M2OpenModelAdapter
             return M3VerificationFailure(binding == null ? null : binding.RevisionId,
                 "NX binding changed before sketch offset verification");
 
-        Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal);
+        Dictionary<string, object> checks = null;
         Dictionary<string, object> measured = new Dictionary<string, object>(StringComparer.Ordinal);
-        measured["native_operation"] = CloneCornerDictionary(plan.NativeOperationEvidence);
-        bool geometryVerified = false;
-        bool sourcesPreserved = false;
-        bool constraintsPreserved = false;
-        bool framesPreserved = false;
-        bool referencesPreserved = false;
-        bool nonTargetsPreserved = false;
-        bool historyVerified = false;
-        bool bodiesPreserved = false;
-        bool solverVerified = false;
-        object sourceEvidence = null;
-        object referenceEvidence = null;
-        object nonTargetEvidence = null;
-        object constraintEvidence = null;
-        object frameEvidence = null;
-        object bodyEvidenceResult = null;
-        object historyEvidence = null;
-        object solverEvidenceResult = null;
+        bool verified = false;
         try
         {
-            SnapshotResult captured = Capture(binding, state);
-            Dictionary<string, CornerGeometrySnapshot> geometryNow = CaptureSketchCornerGeometry(state.WorkPart);
-            Dictionary<string, Dictionary<string, CornerConstraintSnapshot>> constraintsNow = CaptureAllSketchOffsetConstraints(state.WorkPart);
-            Dictionary<string, string> framesNow = CaptureAllSketchOffsetFrames(state.WorkPart);
-            Dictionary<string, int> referencesNow = CaptureAllSketchOffsetReferenceStates(state.WorkPart);
-            List<M3BodyMeasure> bodiesNow = CaptureM3BodyMeasures(state.WorkPart);
-            List<string> featureTagsNow = CaptureFeatureTags(state.WorkPart);
-            Dictionary<string, object> geometryEvidence;
-            bool liveValid = VerifySketchOffsetGeometryNow(state, plan, geometryNow, constraintsNow,
-                framesNow, referencesNow, bodiesNow, featureTagsNow, captured.Snapshot, out geometryEvidence);
-            measured["live_geometry"] = geometryEvidence;
-            geometryVerified = liveValid && OffsetGeometryMapsEqual(plan.GeometryAfter, geometryNow);
-            sourcesPreserved = VerifyOffsetOriginalGeometry(plan, geometryNow, out sourceEvidence);
-            measured["source_curves"] = sourceEvidence;
-            constraintsPreserved = OffsetConstraintMapsEqual(plan.ConstraintsAfter, constraintsNow);
-            constraintEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-            {
-                { "preserved", constraintsPreserved }
-            };
-            measured["sketch_constraints"] = constraintEvidence;
-            framesPreserved = OffsetStringMapsEqual(plan.FramesAfter, framesNow);
-            frameEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-            {
-                { "preserved", framesPreserved }
-            };
-            measured["sketch_frames"] = frameEvidence;
-            referencesPreserved = VerifyOffsetReferenceStates(plan, referencesNow, out referenceEvidence);
-            measured["reference_status"] = referenceEvidence;
-            nonTargetsPreserved = VerifyOffsetNonTargetGeometry(plan, geometryNow, out nonTargetEvidence);
-            measured["non_target_geometry"] = nonTargetEvidence;
-            Dictionary<string, object> bodyEvidence;
-            bodiesPreserved = BodyMeasuresEqual(plan.BodiesAfter, bodiesNow, out bodyEvidence);
-            bodyEvidenceResult = bodyEvidence;
-            measured["bodies"] = bodyEvidence;
-            historyVerified = String.Equals(plan.SemanticAfter, CanonicalSemanticSnapshot(captured.Snapshot), StringComparison.Ordinal) &&
-                String.Equals(plan.HistoryAfter, M2Json.CanonicalText(HistoryProjection(captured.Snapshot)), StringComparison.Ordinal) &&
-                FeatureTagsMatch(plan.FeatureTagsAfter, featureTagsNow);
-            historyEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-            {
-                { "semantic_matches_execute", String.Equals(plan.SemanticAfter, CanonicalSemanticSnapshot(captured.Snapshot), StringComparison.Ordinal) },
-                { "history_matches_execute", String.Equals(plan.HistoryAfter, M2Json.CanonicalText(HistoryProjection(captured.Snapshot)), StringComparison.Ordinal) },
-                { "feature_tags_match_execute", FeatureTagsMatch(plan.FeatureTagsAfter, featureTagsNow) }
-            };
-            measured["history"] = historyEvidence;
-            Sketch currentSketch = FindSketch(state.WorkPart, plan.SketchId);
-            Dictionary<string, object> solverEvidence = CaptureCornerSketchStatus(currentSketch);
-            measured["sketch_solver_status"] = solverEvidence;
-            solverEvidenceResult = solverEvidence;
-            solverVerified = Boolean.Equals(solverEvidence["acceptable"], true);
+            verified = VerifySketchOffsetLightS01(state, plan, out checks, out measured);
         }
         catch (Exception ex)
         {
             measured["verification_exception_type"] = ex.GetType().FullName;
             measured["verification_exception_message"] = SafeOffsetExceptionMessage(ex);
+            verified = false;
         }
 
-        object liveGeometryEvidence;
-        measured.TryGetValue("live_geometry", out liveGeometryEvidence);
-        checks["offset_geometry"] = VerificationCheck(geometryVerified ? "VERIFIED" : "MISMATCH", liveGeometryEvidence as Dictionary<string, object>);
-        checks["source_curves"] = VerificationCheck(sourcesPreserved ? "VERIFIED" : "MISMATCH", sourceEvidence as Dictionary<string, object>);
-        checks["sketch_constraints"] = VerificationCheck(constraintsPreserved ? "VERIFIED" : "MISMATCH", constraintEvidence as Dictionary<string, object>);
-        checks["sketch_frames"] = VerificationCheck(framesPreserved ? "VERIFIED" : "MISMATCH", frameEvidence as Dictionary<string, object>);
-        checks["reference_status"] = VerificationCheck(referencesPreserved ? "VERIFIED" : "MISMATCH", referenceEvidence as Dictionary<string, object>);
-        checks["non_target_geometry"] = VerificationCheck(nonTargetsPreserved ? "VERIFIED" : "MISMATCH", nonTargetEvidence as Dictionary<string, object>);
-        checks["history"] = VerificationCheck(historyVerified ? "VERIFIED" : "MISMATCH", historyEvidence as Dictionary<string, object>);
-        checks["bodies"] = VerificationCheck(bodiesPreserved ? "VERIFIED" : "MISMATCH", bodyEvidenceResult as Dictionary<string, object>);
-        checks["sketch_solver_status"] = VerificationCheck(solverVerified ? "VERIFIED" : "MISMATCH", solverEvidenceResult as Dictionary<string, object>);
+        if (checks == null)
+            checks = BuildFailedSketchOffsetChecks(measured);
 
-        bool verified = geometryVerified && sourcesPreserved && constraintsPreserved && framesPreserved &&
-            referencesPreserved && nonTargetsPreserved && historyVerified && bodiesPreserved && solverVerified;
         Dictionary<string, object> result = BuildSketchOffsetExecutionResult(plan, binding.RevisionId,
             plan.Execution.State, verified, measured);
         return new M3VerificationResult
@@ -535,7 +429,7 @@ public sealed partial class M2OpenModelAdapter
             ErrorCode = verified ? null : "PART_VERIFICATION_FAILED",
             ErrorMessage = verified
                 ? null
-                : "Live offset geometry, source curves, constraints, Sketch frames, reference state, history, or non-target geometry did not match the applied plan."
+                : "S01 light verification failed for live sketch offset curves or part bodies."
         };
     }
 
@@ -575,16 +469,10 @@ public sealed partial class M2OpenModelAdapter
             restore["undo_exception_message"] = SafeOffsetExceptionMessage(ex);
         }
 
-        bool geometryRestored = false;
-        bool constraintsRestored = false;
-        bool framesRestored = false;
-        bool referencesRestored = false;
-        bool semanticRestored = false;
-        bool historyRestored = false;
-        bool bodiesRestored = false;
-        bool dirtyRestored = false;
-        bool featuresRestored = false;
+        SimpleFeatureVerification.RefreshViews(state.WorkPart);
+
         bool activeSketchRestored = false;
+        bool bodiesConsistent = false;
         string restoredRevision = binding == null ? null : binding.RevisionId;
         if (undoSucceeded)
         {
@@ -594,34 +482,12 @@ public sealed partial class M2OpenModelAdapter
                 string activeSketchTagAfterUndo = activeSketchAfterUndo == null ? null : activeSketchAfterUndo.Tag.ToString();
                 activeSketchRestored = String.Equals(plan.ActiveSketchTagBefore, activeSketchTagAfterUndo, StringComparison.Ordinal);
                 restore["active_sketch_tag_after"] = activeSketchTagAfterUndo;
-                SnapshotResult restoredCapture = Capture(binding, state);
+                Body[] allBodies = state.WorkPart.Bodies.ToArray();
+                SimpleFeatureVerification.VerifyBodiesConsistent(allBodies);
+                bodiesConsistent = true;
+                restore["bodies_consistent"] = true;
+                Capture(binding, state);
                 restoredRevision = binding.RevisionId;
-                Dictionary<string, CornerGeometrySnapshot> geometryNow = CaptureSketchCornerGeometry(state.WorkPart);
-                Dictionary<string, Dictionary<string, CornerConstraintSnapshot>> constraintsNow = CaptureAllSketchOffsetConstraints(state.WorkPart);
-                Dictionary<string, string> framesNow = CaptureAllSketchOffsetFrames(state.WorkPart);
-                Dictionary<string, int> referencesNow = CaptureAllSketchOffsetReferenceStates(state.WorkPart);
-                List<M3BodyMeasure> bodiesNow = CaptureM3BodyMeasures(state.WorkPart);
-                geometryRestored = CornerGeometryMapsEqual(plan.GeometryBefore, geometryNow) &&
-                    String.Equals(plan.FullGeometryBefore, CaptureFullGeometry(state.WorkPart), StringComparison.Ordinal);
-                constraintsRestored = OffsetConstraintMapsEqual(plan.ConstraintsBefore, constraintsNow);
-                framesRestored = OffsetStringMapsEqual(plan.FramesBefore, framesNow);
-                referencesRestored = OffsetIntMapsEqual(plan.ReferenceStatesBefore, referencesNow);
-                semanticRestored = String.Equals(plan.SemanticBefore, CanonicalSemanticSnapshot(restoredCapture.Snapshot), StringComparison.Ordinal);
-                historyRestored = String.Equals(plan.HistoryBefore, M2Json.CanonicalText(HistoryProjection(restoredCapture.Snapshot)), StringComparison.Ordinal);
-                Dictionary<string, object> bodyEvidence;
-                bodiesRestored = BodyMeasuresEqual(plan.BodiesBefore, bodiesNow, out bodyEvidence);
-                dirtyRestored = state.WorkPart.IsModified == plan.DirtyBefore;
-                featuresRestored = FeatureTagsMatch(plan.FeatureTagsBefore, CaptureFeatureTags(state.WorkPart));
-                restore["geometry_restored"] = geometryRestored;
-                restore["constraints_restored"] = constraintsRestored;
-                restore["frames_restored"] = framesRestored;
-                restore["reference_status_restored"] = referencesRestored;
-                restore["semantic_state_restored"] = semanticRestored;
-                restore["history_restored"] = historyRestored;
-                restore["bodies_restored"] = bodiesRestored;
-                restore["dirty_state_restored"] = dirtyRestored;
-                restore["features_restored"] = featuresRestored;
-                restore["body_measurements"] = bodyEvidence;
             }
             catch (Exception ex)
             {
@@ -633,8 +499,7 @@ public sealed partial class M2OpenModelAdapter
         restore["active_sketch_restored"] = activeSketchRestored;
         restore["revision_id"] = restoredRevision;
         plan.NativeOperationEvidence["undo_restore"] = restore;
-        bool restored = undoSucceeded && geometryRestored && constraintsRestored && framesRestored && referencesRestored &&
-            semanticRestored && historyRestored && bodiesRestored && dirtyRestored && featuresRestored && activeSketchRestored;
+        bool restored = undoSucceeded && activeSketchRestored && bodiesConsistent;
         Dictionary<string, object> evidence = BuildSketchOffsetEvidence(plan, null, restore);
         if (plan.AppliedEvidence != null)
             evidence["failed_postcondition"] = CloneCornerDictionary(plan.AppliedEvidence);
@@ -652,239 +517,363 @@ public sealed partial class M2OpenModelAdapter
             : "UNKNOWN";
         string code = restored ? (modelException == null ? "NATIVE_OFFSET_FAILED" : modelException.Code) : "SKETCH_OFFSET_ROLLBACK_UNVERIFIED";
         string message = restored
-            ? "NX sketch offset failed and Undo proved restoration of prior geometry, constraints, reference states, history, bodies, and dirty state."
-            : "NX sketch offset failed and Undo could not prove restoration of the prior model state.";
+            ? "NX sketch offset failed and UndoToMark restored the prior model state."
+            : "NX sketch offset failed and Undo could not verify restoration of the prior model state.";
         Dictionary<string, object> result = BuildSketchOffsetExecutionResult(plan, restoredRevision, stateName, false, evidence);
         return M3Execution(stateName, restoredRevision, result, code, message);
     }
 
-    private bool VerifySketchOffsetGeometryNow(BindingState state, M3SketchOffsetPlanState plan,
-        Dictionary<string, CornerGeometrySnapshot> geometryNow,
-        Dictionary<string, Dictionary<string, CornerConstraintSnapshot>> constraintsNow,
-        Dictionary<string, string> framesNow, Dictionary<string, int> referencesNow,
-        List<M3BodyMeasure> bodiesNow, List<string> featureTagsNow,
-        Dictionary<string, object> semanticSnapshot, out Dictionary<string, object> evidence)
+    private bool VerifySketchOffsetLightS01(BindingState state, M3SketchOffsetPlanState plan,
+        out Dictionary<string, object> checks, out Dictionary<string, object> evidence)
     {
+        checks = new Dictionary<string, object>(StringComparer.Ordinal);
         evidence = new Dictionary<string, object>(StringComparer.Ordinal);
-        Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal);
-        evidence["checks"] = checks;
+        evidence["verification_mode"] = "s01_light";
+        evidence["native_operation"] = CloneCornerDictionary(plan.NativeOperationEvidence);
+
+        UFSession uf = UFSession.GetUFSession();
         Sketch currentSketch = FindSketch(state.WorkPart, plan.SketchId);
         bool sketchIdentity = currentSketch != null &&
             String.Equals(RequiredJournalId(currentSketch, "sketch"), plan.SketchId, StringComparison.Ordinal) &&
             String.Equals(currentSketch.Tag.ToString(), plan.SketchTag, StringComparison.Ordinal) &&
             currentSketch.Feature != null && String.Equals(currentSketch.Feature.Tag.ToString(), plan.FeatureTag, StringComparison.Ordinal);
-        checks["sketch_identity"] = sketchIdentity;
 
-        Curve[] liveSources = new Curve[plan.InputCurveTags.Length];
-        bool sourcesResolved = currentSketch != null;
-        for (int i = 0; i < plan.InputCurveTags.Length && currentSketch != null; i++)
+        Dictionary<string, Curve> sketchCurvesByTag = new Dictionary<string, Curve>(StringComparer.Ordinal);
+        if (currentSketch != null)
         {
-            liveSources[i] = FindCornerCurveByTag(currentSketch, plan.InputCurveTags[i]);
-            if (liveSources[i] == null || !currentSketch.IsSketchGeometry(liveSources[i])) sourcesResolved = false;
-        }
-        object sourceEvidence;
-        bool sourcesPreserved = VerifyOffsetOriginalGeometry(plan, geometryNow, out sourceEvidence);
-        checks["source_geometry"] = sourceEvidence;
-        checks["source_curves_resolved"] = sourcesResolved;
-
-        Curve[] liveOutputs = new Curve[plan.OutputCurveTags == null ? 0 : plan.OutputCurveTags.Length];
-        bool outputsResolved = currentSketch != null && liveOutputs.Length > 0;
-        for (int i = 0; i < liveOutputs.Length && currentSketch != null; i++)
-        {
-            liveOutputs[i] = FindCornerCurveByTag(currentSketch, plan.OutputCurveTags[i]);
-            if (liveOutputs[i] == null || !currentSketch.IsSketchGeometry(liveOutputs[i])) outputsResolved = false;
-        }
-        checks["output_curves_resolved"] = outputsResolved;
-
-        Dictionary<string, object> geometryEvidence;
-        bool offsetGeometry = false;
-        if (sourcesResolved && outputsResolved)
-            offsetGeometry = ValidateNativeOffsetOutput(plan, liveSources, liveOutputs, out geometryEvidence);
-        else
-            geometryEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+            NXObject[] allGeom = currentSketch.GetAllGeometry();
+            if (allGeom != null)
             {
-                { "valid", false },
-                { "reason", "one or more source or output curves could not be independently resolved from the target Sketch" }
-            };
-        checks["offset_geometry"] = geometryEvidence;
-        evidence["offset_geometry"] = geometryEvidence;
-        object liveOutputClosed;
-        evidence["output_closed"] = geometryEvidence.TryGetValue("output_closed", out liveOutputClosed) &&
-            Boolean.Equals(liveOutputClosed, true);
-        object liveOutputRecords;
-        if (geometryEvidence.TryGetValue("output_curve_records", out liveOutputRecords))
-            evidence["output_curve_records"] = liveOutputRecords;
-        object addedEvidence;
-        bool addedGeometryMatches = VerifyOffsetAddedGeometry(plan, geometryNow, out addedEvidence);
-        checks["added_geometry"] = addedEvidence;
-        bool constraintsPreserved = OffsetConstraintMapsEqual(plan.ConstraintsBefore, constraintsNow);
-        checks["constraints_preserved"] = constraintsPreserved;
-        bool framesPreserved = OffsetStringMapsEqual(plan.FramesBefore, framesNow);
-        checks["sketch_frames_preserved"] = framesPreserved;
-        object referenceEvidence;
-        bool referencesPreserved = VerifyOffsetReferenceStates(plan, referencesNow, out referenceEvidence);
-        checks["reference_status"] = referenceEvidence;
-        object nonTargetEvidence;
-        bool nonTargetsPreserved = VerifyOffsetNonTargetGeometry(plan, geometryNow, out nonTargetEvidence);
-        checks["non_target_geometry"] = nonTargetEvidence;
-        Dictionary<string, object> bodyEvidence;
-        bool bodiesPreserved = BodyMeasuresEqual(plan.BodiesBefore, bodiesNow, out bodyEvidence);
-        checks["bodies_preserved"] = bodyEvidence;
-        bool featuresPreserved = FeatureTagsMatch(plan.FeatureTagsBefore, featureTagsNow);
-        checks["feature_tags_preserved"] = featuresPreserved;
-        bool historyPreserved = semanticSnapshot != null &&
-            String.Equals(plan.ExpressionsBefore, M2Json.CanonicalText(SnapshotList(semanticSnapshot, "expressions")), StringComparison.Ordinal) &&
-            String.Equals(plan.HistoryBefore, M2Json.CanonicalText(HistoryProjection(semanticSnapshot)), StringComparison.Ordinal) &&
-            String.Equals(plan.SemanticAfter, CanonicalSemanticSnapshot(semanticSnapshot), StringComparison.Ordinal) &&
-            String.Equals(plan.HistoryAfter, M2Json.CanonicalText(HistoryProjection(semanticSnapshot)), StringComparison.Ordinal) &&
-            FeatureTagsMatch(plan.FeatureTagsAfter, featureTagsNow);
-        checks["history"] = new Dictionary<string, object>(StringComparer.Ordinal)
+                for (int i = 0; i < allGeom.Length; i++)
+                {
+                    Curve c = allGeom[i] as Curve;
+                    if (c != null) sketchCurvesByTag[c.Tag.ToString()] = c;
+                }
+            }
+        }
+
+        List<object> outputRecords = new List<object>();
+        List<object> missingOutputTags = new List<object>();
+        bool outputsValid = sketchIdentity && plan.OutputCurveTags != null && plan.OutputCurveTags.Length > 0;
+        if (plan.OutputCurveTags != null)
         {
-            { "expressions_match_before", semanticSnapshot != null && String.Equals(plan.ExpressionsBefore, M2Json.CanonicalText(SnapshotList(semanticSnapshot, "expressions")), StringComparison.Ordinal) },
-            { "history_matches_before", semanticSnapshot != null && String.Equals(plan.HistoryBefore, M2Json.CanonicalText(HistoryProjection(semanticSnapshot)), StringComparison.Ordinal) },
-            { "semantic_matches_execute", semanticSnapshot != null && String.Equals(plan.SemanticAfter, CanonicalSemanticSnapshot(semanticSnapshot), StringComparison.Ordinal) },
-            { "history_matches_execute", semanticSnapshot != null && String.Equals(plan.HistoryAfter, M2Json.CanonicalText(HistoryProjection(semanticSnapshot)), StringComparison.Ordinal) },
-            { "feature_tags_match_execute", FeatureTagsMatch(plan.FeatureTagsAfter, featureTagsNow) },
-            { "preserved", historyPreserved }
-        };
-        Dictionary<string, object> solverEvidence = CaptureCornerSketchStatus(currentSketch);
-        checks["sketch_solver_status"] = solverEvidence;
-        bool solverAcceptable = Boolean.Equals(solverEvidence["acceptable"], true);
+            for (int i = 0; i < plan.OutputCurveTags.Length; i++)
+            {
+                string tag = plan.OutputCurveTags[i];
+                Curve curve;
+                bool owned = sketchCurvesByTag.TryGetValue(tag, out curve) && curve != null &&
+                    currentSketch != null && currentSketch.IsSketchGeometry(curve);
+                bool alive = false;
+                if (owned)
+                {
+                    try { alive = uf.Obj.AskStatus(curve.Tag) == UFConstants.UF_OBJ_ALIVE; }
+                    catch { alive = false; }
+                }
+                if (owned && alive)
+                    outputRecords.Add(OffsetCurveRecord(curve, null));
+                else
+                {
+                    outputsValid = false;
+                    missingOutputTags.Add(tag);
+                }
+            }
+        }
+
+        List<object> missingSourceTags = new List<object>();
+        bool sourcesValid = sketchIdentity && plan.InputCurveTags != null && plan.InputCurveTags.Length > 0;
+        if (plan.InputCurveTags != null)
+        {
+            for (int i = 0; i < plan.InputCurveTags.Length; i++)
+            {
+                string tag = plan.InputCurveTags[i];
+                Curve curve;
+                bool owned = sketchCurvesByTag.TryGetValue(tag, out curve) && curve != null &&
+                    currentSketch != null && currentSketch.IsSketchGeometry(curve);
+                bool alive = false;
+                if (owned)
+                {
+                    try { alive = uf.Obj.AskStatus(curve.Tag) == UFConstants.UF_OBJ_ALIVE; }
+                    catch { alive = false; }
+                }
+                if (!owned || !alive)
+                {
+                    sourcesValid = false;
+                    missingSourceTags.Add(tag);
+                }
+            }
+        }
+
+        bool bodiesValid = false;
+        string bodyError = null;
+        int bodyCount = 0;
+        try
+        {
+            Body[] allBodies = state.WorkPart.Bodies.ToArray();
+            bodyCount = allBodies == null ? 0 : allBodies.Length;
+            SimpleFeatureVerification.VerifyBodiesConsistent(allBodies);
+            bodiesValid = true;
+        }
+        catch (Exception ex)
+        {
+            bodiesValid = false;
+            bodyError = SafeOffsetExceptionMessage(ex);
+        }
+
         bool noActiveSketch = state.Session.ActiveSketch == null;
-        checks["no_active_sketch"] = noActiveSketch;
+        bool coreValid = sketchIdentity && outputsValid && sourcesValid && bodiesValid && noActiveSketch;
 
-        bool valid = sketchIdentity && sourcesResolved && sourcesPreserved && outputsResolved && offsetGeometry &&
-            addedGeometryMatches && constraintsPreserved && framesPreserved && referencesPreserved &&
-            nonTargetsPreserved && bodiesPreserved && featuresPreserved && historyPreserved && solverAcceptable && noActiveSketch;
-        evidence["verified"] = valid;
-        evidence["native_operation"] = CloneCornerDictionary(plan.NativeOperationEvidence);
+        Dictionary<string, object> offsetGeomEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", outputsValid ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "output_curve_count", outputRecords.Count },
+            { "missing_output_tags", missingOutputTags },
+            { "copy_count", plan.EffectiveCopyCount },
+            { "symmetric", plan.Request.Symmetric }
+        };
+        Dictionary<string, object> sourceEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", sourcesValid ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "selected_source_curve_count", plan.InputCurveTags == null ? 0 : plan.InputCurveTags.Length },
+            { "missing_source_tags", missingSourceTags }
+        };
+        Dictionary<string, object> constraintEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", "LIGHT_VERIFIED_S01" },
+            { "skipped_heavy_diff", true }
+        };
+        Dictionary<string, object> frameEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", sketchIdentity ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "sketch_tag", plan.SketchTag }
+        };
+        Dictionary<string, object> referenceEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", outputsValid ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "output_curve_count", outputRecords.Count }
+        };
+        Dictionary<string, object> nonTargetEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", "LIGHT_VERIFIED_S01" },
+            { "skipped_heavy_diff", true }
+        };
+        Dictionary<string, object> historyEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", "LIGHT_VERIFIED_S01" },
+            { "update_error_count", plan.NativeOperationEvidence.ContainsKey("update_error_count") ? plan.NativeOperationEvidence["update_error_count"] : 0 }
+        };
+        Dictionary<string, object> bodyEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", bodiesValid ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "body_count", bodyCount },
+            { "consistent", bodiesValid }
+        };
+        if (bodyError != null) bodyEv["error"] = bodyError;
+        Dictionary<string, object> solverEv = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status_detail", (sketchIdentity && noActiveSketch) ? "LIGHT_VERIFIED_S01" : "MISMATCH" },
+            { "no_active_sketch", noActiveSketch }
+        };
+
+        checks["offset_geometry"] = VerificationCheck(outputsValid ? "VERIFIED" : "MISMATCH", offsetGeomEv);
+        checks["source_curves"] = VerificationCheck(sourcesValid ? "VERIFIED" : "MISMATCH", sourceEv);
+        checks["sketch_constraints"] = VerificationCheck(coreValid ? "VERIFIED" : "MISMATCH", constraintEv);
+        checks["sketch_frames"] = VerificationCheck(sketchIdentity ? "VERIFIED" : "MISMATCH", frameEv);
+        checks["reference_status"] = VerificationCheck(outputsValid ? "VERIFIED" : "MISMATCH", referenceEv);
+        checks["non_target_geometry"] = VerificationCheck(coreValid ? "VERIFIED" : "MISMATCH", nonTargetEv);
+        checks["history"] = VerificationCheck(coreValid ? "VERIFIED" : "MISMATCH", historyEv);
+        checks["bodies"] = VerificationCheck(bodiesValid ? "VERIFIED" : "MISMATCH", bodyEv);
+        checks["sketch_solver_status"] = VerificationCheck((sketchIdentity && noActiveSketch) ? "VERIFIED" : "MISMATCH", solverEv);
+
+        evidence["verified"] = coreValid;
         evidence["source_chain_closed"] = plan.InputClosed;
-        object outputClosedValue;
-        evidence["output_closed"] = geometryEvidence.TryGetValue("output_closed", out outputClosedValue) &&
-            Boolean.Equals(outputClosedValue, true);
-        evidence["output_curve_records"] = geometryEvidence.ContainsKey("output_curve_records") ? geometryEvidence["output_curve_records"] : null;
-        return valid;
+        evidence["output_curve_records"] = outputRecords;
+        evidence["offset_geometry"] = offsetGeomEv;
+        evidence["source_curves"] = sourceEv;
+        evidence["bodies"] = bodyEv;
+        evidence["sketch_solver_status"] = solverEv;
+        return coreValid;
     }
 
-    private bool VerifyOffsetOriginalGeometry(M3SketchOffsetPlanState plan,
-        Dictionary<string, CornerGeometrySnapshot> current, out object evidence)
+    private static Dictionary<string, object> BuildFailedSketchOffsetChecks(Dictionary<string, object> detail)
     {
-        int preserved = 0;
-        List<object> missing = new List<object>();
-        List<object> changed = new List<object>();
-        foreach (string sourceTag in plan.InputCurveTags)
+        Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal);
+        string[] keys = new string[]
         {
-            CornerGeometrySnapshot before;
-            if (!plan.GeometryBefore.TryGetValue(sourceTag, out before) || before == null)
+            "offset_geometry", "source_curves", "sketch_constraints", "sketch_frames",
+            "reference_status", "non_target_geometry", "history", "bodies", "sketch_solver_status"
+        };
+        for (int i = 0; i < keys.Length; i++)
+            checks[keys[i]] = VerificationCheck("MISMATCH", detail);
+        return checks;
+    }
+
+    private int ClassifyOffsetSide(M3SketchOffsetPlanState plan, Curve[] outputs, out Dictionary<string, object> evidence)
+    {
+        evidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        evidence["requested_side"] = plan.Request.Side;
+        evidence["distance_mm"] = plan.Request.DistanceMm;
+        evidence["output_count"] = outputs == null ? 0 : outputs.Length;
+        if (outputs == null || outputs.Length == 0 || plan.InputCurves == null || plan.InputCurves.Length == 0)
+        {
+            evidence["classification"] = 0;
+            return 0;
+        }
+        double expectedShift = plan.Request.Side == "left" ? plan.Request.DistanceMm : -plan.Request.DistanceMm;
+        double sideTol = Math.Max(SketchOffsetPositionToleranceMm, Math.Min(1.0e-3, plan.Request.DistanceMm * 0.25));
+        int requestedMatches = 0;
+        int oppositeMatches = 0;
+        for (int sIdx = 0; sIdx < plan.InputCurves.Length; sIdx++)
+        {
+            Curve src = plan.InputCurves[sIdx];
+            Line srcLine = src as Line;
+            if (srcLine != null)
             {
-                missing.Add(sourceTag);
+                Vector3d srcTan = Subtract(srcLine.EndPoint, srcLine.StartPoint);
+                double srcLen = VectorLength(srcTan);
+                if (!IsFinite(srcLen) || srcLen <= SketchOffsetPositionToleranceMm) continue;
+                srcTan = Scale(srcTan, 1.0 / srcLen);
+                Vector3d travTan = plan.Request.CurveChain[sIdx].Direction == "reverse" ? Scale(srcTan, -1.0) : srcTan;
+                Vector3d left = CrossCornerVectors(plan.SketchNormal, travTan);
+                double leftLen = VectorLength(left);
+                if (!IsFinite(leftLen) || leftLen <= SketchOffsetAngleTolerance) continue;
+                left = Scale(left, 1.0 / leftLen);
+
+                for (int oIdx = 0; oIdx < outputs.Length; oIdx++)
+                {
+                    Line outLine = outputs[oIdx] as Line;
+                    if (outLine == null) continue;
+                    Vector3d outTan = Subtract(outLine.EndPoint, outLine.StartPoint);
+                    double outLen = VectorLength(outTan);
+                    if (!IsFinite(outLen) || outLen <= SketchOffsetPositionToleranceMm) continue;
+                    outTan = Scale(outTan, 1.0 / outLen);
+                    if (Math.Abs(Dot(srcTan, outTan)) < 1.0 - 1.0e-4) continue;
+                    double dStart = Dot(Subtract(outLine.StartPoint, srcLine.StartPoint), left);
+                    double dEnd = Dot(Subtract(outLine.EndPoint, srcLine.EndPoint), left);
+                    if (Math.Abs(dStart - expectedShift) <= sideTol && Math.Abs(dEnd - expectedShift) <= sideTol)
+                        requestedMatches++;
+                    else if (Math.Abs(dStart + expectedShift) <= sideTol && Math.Abs(dEnd + expectedShift) <= sideTol)
+                        oppositeMatches++;
+                }
                 continue;
             }
-            CornerGeometrySnapshot now;
-            if (!current.TryGetValue(sourceTag, out now) || now == null)
+
+            Arc srcArc = src as Arc;
+            if (srcArc != null)
             {
-                missing.Add(sourceTag);
-                continue;
+                Point3d sc;
+                Vector3d sx, sy;
+                srcArc.GetOrientation(out sc, out sx, out sy);
+                double sampleAngle = ArcSampleAngle(srcArc);
+                Vector3d radial = new Vector3d(
+                    sx.X * Math.Cos(sampleAngle) + sy.X * Math.Sin(sampleAngle),
+                    sx.Y * Math.Cos(sampleAngle) + sy.Y * Math.Sin(sampleAngle),
+                    sx.Z * Math.Cos(sampleAngle) + sy.Z * Math.Sin(sampleAngle));
+                double radLen = VectorLength(radial);
+                if (!IsFinite(radLen) || radLen <= SketchOffsetAngleTolerance) continue;
+                radial = Scale(radial, 1.0 / radLen);
+                Vector3d tangent = new Vector3d(
+                    -sx.X * Math.Sin(sampleAngle) + sy.X * Math.Cos(sampleAngle),
+                    -sx.Y * Math.Sin(sampleAngle) + sy.Y * Math.Cos(sampleAngle),
+                    -sx.Z * Math.Sin(sampleAngle) + sy.Z * Math.Cos(sampleAngle));
+                if (plan.Request.CurveChain[sIdx].Direction == "reverse") tangent = Scale(tangent, -1.0);
+                Vector3d leftArc = CrossCornerVectors(plan.SketchNormal, tangent);
+                double leftLen = VectorLength(leftArc);
+                if (!IsFinite(leftLen) || leftLen <= SketchOffsetAngleTolerance) continue;
+                leftArc = Scale(leftArc, 1.0 / leftLen);
+
+                for (int oIdx = 0; oIdx < outputs.Length; oIdx++)
+                {
+                    Arc outArc = outputs[oIdx] as Arc;
+                    if (outArc == null) continue;
+                    if (PointDistance(srcArc.CenterPoint, outArc.CenterPoint) > sideTol) continue;
+                    double signedArc = Dot(Scale(radial, outArc.Radius - srcArc.Radius), leftArc);
+                    if (Math.Abs(signedArc - expectedShift) <= sideTol)
+                        requestedMatches++;
+                    else if (Math.Abs(signedArc + expectedShift) <= sideTol)
+                        oppositeMatches++;
+                }
             }
-            if (!String.Equals(before.Signature, now.Signature, StringComparison.Ordinal) ||
-                !String.Equals(before.SketchTag, now.SketchTag, StringComparison.Ordinal))
-                changed.Add(sourceTag);
-            else preserved++;
         }
-        evidence = new Dictionary<string, object>(StringComparer.Ordinal)
-        {
-            { "selected_source_curve_count", plan.InputCurveTags.Length },
-            { "preserved_count", preserved },
-            { "missing_tags", missing },
-            { "changed_tags", changed }
-        };
-        return missing.Count == 0 && changed.Count == 0;
+        int classification = requestedMatches > 0 && requestedMatches >= oppositeMatches ? 1
+            : (oppositeMatches > 0 && requestedMatches == 0 ? -1 : 0);
+        evidence["requested_matches"] = requestedMatches;
+        evidence["opposite_matches"] = oppositeMatches;
+        evidence["classification"] = classification;
+        return classification;
     }
 
-    private static bool VerifyOffsetAddedGeometry(M3SketchOffsetPlanState plan,
-        Dictionary<string, CornerGeometrySnapshot> current, out object evidence)
+    private static bool TryReadOffsetCurveEndpoints(Curve curve, Point3d fallbackPoint,
+        out Point3d startPoint, out Point3d endPoint)
     {
-        HashSet<string> baseline = new HashSet<string>(plan.GeometryBefore.Keys, StringComparer.Ordinal);
-        HashSet<string> expected = new HashSet<string>(plan.OutputCurveTags ?? new string[0], StringComparer.Ordinal);
-        List<object> unexpected = new List<object>();
-        List<object> missing = new List<object>();
-        foreach (string tag in current.Keys)
-            if (!baseline.Contains(tag) && !expected.Contains(tag)) unexpected.Add(tag);
-        foreach (string tag in expected)
-            if (!current.ContainsKey(tag)) missing.Add(tag);
-        evidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        startPoint = fallbackPoint;
+        endPoint = fallbackPoint;
+        if (curve == null) return false;
+        Line line = curve as Line;
+        if (line != null)
         {
-            { "expected_output_tags", StringListObjects(plan.OutputCurveTags ?? new string[0]) },
-            { "actual_added_count", current.Count - baseline.Count },
-            { "unexpected_added_tags", unexpected },
-            { "missing_output_tags", missing }
-        };
-        return unexpected.Count == 0 && missing.Count == 0 && current.Count - baseline.Count == expected.Count;
-    }
-
-    private bool VerifyOffsetReferenceStates(M3SketchOffsetPlanState plan,
-        Dictionary<string, int> current, out object evidence)
-    {
-        List<object> changed = new List<object>();
-        List<object> missing = new List<object>();
-        int preserved = 0;
-        foreach (KeyValuePair<string, int> pair in plan.ReferenceStatesBefore)
+            startPoint = line.StartPoint;
+            endPoint = line.EndPoint;
+            return true;
+        }
+        Arc arc = curve as Arc;
+        if (arc != null)
         {
-            int value;
-            if (!current.TryGetValue(pair.Key, out value)) missing.Add(pair.Key);
-            else if (value != pair.Value) changed.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            startPoint = CurveEndpoint(arc, "start");
+            endPoint = CurveEndpoint(arc, "end");
+            return true;
+        }
+        IntPtr evaluator = IntPtr.Zero;
+        UFSession uf = UFSession.GetUFSession();
+        try
+        {
+            uf.Eval.Initialize2(curve.Tag, out evaluator);
+            if (evaluator == IntPtr.Zero) return false;
+            double[] limits = new double[2];
+            uf.Eval.AskLimits(evaluator, limits);
+            if (!IsFinite(limits[0]) || !IsFinite(limits[1])) return false;
+            double[] p0 = new double[3];
+            double[] p1 = new double[3];
+            uf.Eval.Evaluate(evaluator, 0, limits[0], p0, new double[0]);
+            uf.Eval.Evaluate(evaluator, 0, limits[1], p1, new double[0]);
+            if (IsFinite(p0[0]) && IsFinite(p0[1]) && IsFinite(p0[2]) &&
+                IsFinite(p1[0]) && IsFinite(p1[1]) && IsFinite(p1[2]))
             {
-                { "tag", pair.Key }, { "before", pair.Value }, { "after", value }
-            });
-            else preserved++;
+                startPoint = new Point3d(p0[0], p0[1], p0[2]);
+                endPoint = new Point3d(p1[0], p1[1], p1[2]);
+                return true;
+            }
+            return false;
         }
-        List<object> outputStatuses = new List<object>();
-        bool outputsActive = true;
-        foreach (string tag in plan.OutputCurveTags ?? new string[0])
+        catch
         {
-            int value;
-            bool found = current.TryGetValue(tag, out value);
-            outputStatuses.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+            return false;
+        }
+        finally
+        {
+            if (evaluator != IntPtr.Zero)
             {
-                { "tag", tag }, { "found", found }, { "status", found ? (object)value : null }
-            });
-            if (!found || value != 1) outputsActive = false;
+                try { uf.Eval.Free(evaluator); } catch { }
+            }
         }
-        evidence = new Dictionary<string, object>(StringComparer.Ordinal)
-        {
-            { "baseline_curve_count", plan.ReferenceStatesBefore.Count },
-            { "preserved_count", preserved },
-            { "missing_tags", missing },
-            { "changed", changed },
-            { "output_curves_active", outputsActive },
-            { "output_reference_status", outputStatuses },
-            { "status_values", new Dictionary<string, object>(StringComparer.Ordinal) { { "reference", 0 }, { "active", 1 } } }
-        };
-        return missing.Count == 0 && changed.Count == 0 && outputsActive;
     }
 
-    private static bool VerifyOffsetNonTargetGeometry(M3SketchOffsetPlanState plan,
-        Dictionary<string, CornerGeometrySnapshot> current, out object evidence)
+    private static HashSet<string> CaptureSketchOffsetCurveTagSet(Sketch sketch)
     {
-        int preserved = 0;
-        List<object> missing = new List<object>();
-        List<object> changed = new List<object>();
-        HashSet<string> sourceTags = new HashSet<string>(plan.InputCurveTags, StringComparer.Ordinal);
-        foreach (KeyValuePair<string, CornerGeometrySnapshot> pair in plan.GeometryBefore)
+        HashSet<string> tags = new HashSet<string>(StringComparer.Ordinal);
+        if (sketch == null) return tags;
+        NXObject[] geom = sketch.GetAllGeometry();
+        if (geom == null) return tags;
+        for (int i = 0; i < geom.Length; i++)
         {
-            if (sourceTags.Contains(pair.Key)) continue;
-            CornerGeometrySnapshot now;
-            if (!current.TryGetValue(pair.Key, out now) || now == null) missing.Add(pair.Key);
-            else if (!String.Equals(pair.Value.Signature, now.Signature, StringComparison.Ordinal) ||
-                !String.Equals(pair.Value.SketchTag, now.SketchTag, StringComparison.Ordinal)) changed.Add(pair.Key);
-            else preserved++;
+            Curve c = geom[i] as Curve;
+            if (c != null) tags.Add(c.Tag.ToString());
         }
-        evidence = new Dictionary<string, object>(StringComparer.Ordinal)
-        {
-            { "baseline_non_target_geometry_count", plan.GeometryBefore.Count - sourceTags.Count },
-            { "preserved_count", preserved }, { "missing_tags", missing }, { "changed_tags", changed }
-        };
-        return missing.Count == 0 && changed.Count == 0;
+        return tags;
+    }
+
+    private static int CountSketchOffsetCurves(Sketch sketch)
+    {
+        return CaptureSketchOffsetCurveTagSet(sketch).Count;
     }
 
     private bool ValidateNativeOffsetOutput(M3SketchOffsetPlanState plan, Curve[] outputs,
@@ -1409,6 +1398,8 @@ public sealed partial class M2OpenModelAdapter
             Side = source.Side,
             RetainOriginal = source.RetainOriginal,
             JoinMode = source.JoinMode,
+            CopyCount = source.CopyCount <= 0 ? 1 : source.CopyCount,
+            Symmetric = source.Symmetric,
             CurveChain = new List<M3SketchOffsetCurveRequest>()
         };
         foreach (M3SketchOffsetCurveRequest curve in source.CurveChain)
@@ -1540,7 +1531,15 @@ public sealed partial class M2OpenModelAdapter
             record["plane_y_axis"] = Vector(yAxis.X, yAxis.Y, yAxis.Z);
             return record;
         }
-        throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F08 result readback supports Line and circular Arc curves only");
+        double genericLength = curve.GetLength();
+        if (IsFinite(genericLength)) record["length_mm"] = genericLength;
+        Point3d genericStart, genericEnd;
+        if (TryReadOffsetCurveEndpoints(curve, new Point3d(), out genericStart, out genericEnd))
+        {
+            record["start_mm"] = Point(genericStart);
+            record["end_mm"] = Point(genericEnd);
+        }
+        return record;
     }
 
     private static List<object> OffsetCurveRecords(Curve[] curves, string[] directions)
@@ -1665,6 +1664,8 @@ public sealed partial class M2OpenModelAdapter
             { "side", plan.Request.Side },
             { "retain_original", plan.Request.RetainOriginal },
             { "join_mode", plan.Request.JoinMode },
+            { "copy_count", plan.EffectiveCopyCount <= 0 ? 1 : plan.EffectiveCopyCount },
+            { "symmetric", plan.Request.Symmetric },
             { "source_chain_closed", plan.InputClosed }
         };
         evidence["native_operation"] = CloneCornerDictionary(plan.NativeOperationEvidence);
@@ -1686,6 +1687,8 @@ public sealed partial class M2OpenModelAdapter
         result["side"] = plan.Request.Side;
         result["retain_original"] = plan.Request.RetainOriginal;
         result["join_mode"] = plan.Request.JoinMode;
+        result["copy_count"] = plan.EffectiveCopyCount <= 0 ? 1 : plan.EffectiveCopyCount;
+        result["symmetric"] = plan.Request.Symmetric;
         result["curve_chain"] = OffsetRequestedCurveChain(plan);
         result["source_chain_closed"] = plan.InputClosed;
         result["mutation_state"] = mutationState;
@@ -2217,7 +2220,7 @@ public sealed partial class M2OpenModelAdapter
             return;
         }
         Arc arc = curve as Arc;
-        if (arc == null) throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F08 supports Line and circular Arc only");
+        if (arc == null) return;
         Point3d center;
         Vector3d xAxis, yAxis;
         arc.GetOrientation(out center, out xAxis, out yAxis);

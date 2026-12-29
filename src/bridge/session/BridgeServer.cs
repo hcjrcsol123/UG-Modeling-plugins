@@ -2117,7 +2117,7 @@ namespace NxSketchMcp.M2
                         operation.Result = result;
                         operation.Error = ErrorObject(
                             String.IsNullOrEmpty(verification.ErrorCode) ? "VERIFY_MISMATCH" : verification.ErrorCode,
-                            String.IsNullOrEmpty(verification.ErrorMessage) ? "NX applied the corner but independent verification did not match" : verification.ErrorMessage);
+                            String.IsNullOrEmpty(verification.ErrorMessage) ? "NX applied the offset but independent verification did not match" : verification.ErrorMessage);
                     }
                     return result;
                 }
@@ -3297,6 +3297,17 @@ namespace NxSketchMcp.M2
                 throw new M2ModelException("PLAN_TARGET_MISMATCH", "NX revolve adapter resolved a different Sketch than requested");
             if (sweepRequest != null && !String.Equals(snapshot.SketchId, sweepRequest.SketchId, StringComparison.Ordinal))
                 throw new M2ModelException("PLAN_TARGET_MISMATCH", "NX sweep adapter resolved a different Sketch than requested");
+            if (sweepRequest != null && !String.IsNullOrEmpty(sweepRequest.Mode) &&
+                !String.Equals(sweepRequest.Mode, "create", StringComparison.Ordinal))
+            {
+                object sweepTarget;
+                bool hasPublicTarget = snapshot.PublicView.TryGetValue("target_body_id", out sweepTarget);
+                bool targetMatched = hasPublicTarget
+                    ? String.Equals(sweepTarget as string, sweepRequest.TargetBodyId, StringComparison.Ordinal)
+                    : String.Equals(snapshot.BodyId, sweepRequest.TargetBodyId, StringComparison.Ordinal);
+                if (!targetMatched)
+                    throw new M2ModelException("PLAN_TARGET_MISMATCH", "NX sweep adapter resolved a different target body than requested");
+            }
             object booleanTarget;
             if (booleanRequest != null && (!snapshot.PublicView.TryGetValue("target_body_id", out booleanTarget) ||
                 !String.Equals(booleanTarget as string, booleanRequest.TargetBodyId, StringComparison.Ordinal)))
@@ -3836,8 +3847,8 @@ namespace NxSketchMcp.M2
 
             object chainValue;
             List<object> chain = args.TryGetValue("curve_chain", out chainValue) ? chainValue as List<object> : null;
-            if (chain == null || chain.Count < 1 || chain.Count > 128)
-                throw new BridgeException("INVALID_REQUEST", "curve_chain must contain 1 to 128 ordered curve entries");
+            if (chain == null || chain.Count < 1 || chain.Count > 256)
+                throw new BridgeException("INVALID_REQUEST", "curve_chain must contain 1 to 256 ordered curve entries");
             request.CurveChain = new List<M3SketchOffsetCurveRequest>();
             HashSet<string> seenCurveIds = new HashSet<string>(StringComparer.Ordinal);
             List<object> canonicalChain = new List<object>();
@@ -3860,9 +3871,21 @@ namespace NxSketchMcp.M2
                 });
             }
 
-            RequireExactKeys(args, new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id",
-                "sketch_id", "curve_chain", "distance_mm", "side", "retain_original", "join_mode" },
-                "operation.prepare_sketch_offset params");
+            int copyCount = 1;
+            object copyCountRaw;
+            if (args.TryGetValue("copy_count", out copyCountRaw) && copyCountRaw != null)
+            {
+                if (!M2Json.TryGetInt(args, "copy_count", out copyCount) || copyCount < 1 || copyCount > 64)
+                    throw new BridgeException("INVALID_REQUEST", "copy_count must be an integer between 1 and 64");
+            }
+            request.CopyCount = copyCount;
+            request.Symmetric = OptionalBool(args, "symmetric", false);
+
+            List<string> keys = new List<string>(new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id",
+                "sketch_id", "curve_chain", "distance_mm", "side", "retain_original", "join_mode" });
+            if (args.ContainsKey("copy_count")) keys.Add("copy_count");
+            if (args.ContainsKey("symmetric")) keys.Add("symmetric");
+            RequireExactKeys(args, keys.ToArray(), "operation.prepare_sketch_offset params");
             normalized = new Dictionary<string, object>(StringComparer.Ordinal);
             normalized.Add("ownership_id", owner);
             normalized.Add("binding_epoch", epoch);
@@ -3873,6 +3896,8 @@ namespace NxSketchMcp.M2
             normalized.Add("side", request.Side);
             normalized.Add("retain_original", request.RetainOriginal);
             normalized.Add("join_mode", request.JoinMode);
+            normalized.Add("copy_count", request.CopyCount);
+            normalized.Add("symmetric", request.Symmetric);
             return request;
         }
 
@@ -3937,17 +3962,15 @@ namespace NxSketchMcp.M2
                 request.DirectionYXY = RequiredNumberArray(args, "direction_y_xy", 2);
                 if ((request.DirectionXXY[0] == 0.0 && request.DirectionXXY[1] == 0.0) ||
                     (request.DirectionYXY[0] == 0.0 && request.DirectionYXY[1] == 0.0) ||
-                    !AreOrthogonalVectors2D(request.DirectionXXY, request.DirectionYXY))
-                    throw new BridgeException("INVALID_REQUEST", "direction_x_xy and direction_y_xy must be nonzero and orthogonal");
+                    !AreNonCollinearVectors2D(request.DirectionXXY, request.DirectionYXY))
+                    throw new BridgeException("INVALID_REQUEST", "direction_x_xy and direction_y_xy must be nonzero and non-collinear");
                 request.SpacingXmm = RequiredPositiveNumber(args, "spacing_x_mm");
                 request.SpacingYmm = RequiredPositiveNumber(args, "spacing_y_mm");
                 request.CountX = RequiredPositiveInt(args, "count_x");
                 request.CountY = RequiredPositiveInt(args, "count_y");
-                if (request.CountX < 2 || request.CountY < 2)
-                    throw new BridgeException("INVALID_REQUEST", "count_x and count_y must each be at least 2 including the source position");
                 long positionProduct = (long)request.CountX * request.CountY;
-                if (positionProduct > 256)
-                    throw new BridgeException("INVALID_REQUEST", "count_x * count_y must not exceed 256 total positions");
+                if (positionProduct < 2 || positionProduct > 256)
+                    throw new BridgeException("INVALID_REQUEST", "count_x and count_y must each be at least 1 with count_x * count_y between 2 and 256 total positions");
                 totalPositions = (int)positionProduct;
                 normalized.Add("direction_x_xy", request.DirectionXXY);
                 normalized.Add("direction_y_xy", request.DirectionYXY);
@@ -3989,13 +4012,38 @@ namespace NxSketchMcp.M2
             }
             else
             {
-                expected = new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
-                    "source_curve_ids", "mode", "axis_curve_id" };
-                request.AxisCurveId = NormalizeRequiredString(RequiredString(args, "axis_curve_id"), "axis_curve_id", 4096);
-                if (seenSources.Contains(request.AxisCurveId))
-                    throw new BridgeException("INVALID_REQUEST", "axis_curve_id must not occur among source_curve_ids");
+                bool hasAxisCurve = args.ContainsKey("axis_curve_id");
+                bool hasAxisOrigin = args.ContainsKey("axis_origin_xy");
+                bool hasAxisDirection = args.ContainsKey("axis_direction_xy");
+                if ((hasAxisCurve && (hasAxisOrigin || hasAxisDirection)) ||
+                    (!hasAxisCurve && !(hasAxisOrigin && hasAxisDirection)))
+                    throw new BridgeException("INVALID_REQUEST", "mirror mode requires either axis_curve_id or both axis_origin_xy and axis_direction_xy");
+                if (hasAxisCurve)
+                {
+                    expected = new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
+                        "source_curve_ids", "mode", "axis_curve_id" };
+                    request.AxisCurveId = NormalizeRequiredString(RequiredString(args, "axis_curve_id"), "axis_curve_id", 4096);
+                    if (seenSources.Contains(request.AxisCurveId))
+                        throw new BridgeException("INVALID_REQUEST", "axis_curve_id must not occur among source_curve_ids");
+                    normalized.Add("axis_curve_id", request.AxisCurveId);
+                }
+                else
+                {
+                    expected = new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
+                        "source_curve_ids", "mode", "axis_origin_xy", "axis_direction_xy" };
+                    request.AxisOriginXY = RequiredNumberArray(args, "axis_origin_xy", 2);
+                    double[] axisDirection = RequiredNumberArray(args, "axis_direction_xy", 2);
+                    double dirScale = Math.Max(Math.Abs(axisDirection[0]), Math.Abs(axisDirection[1]));
+                    double axisNorm = dirScale == 0.0 ? 0.0 : dirScale * Math.Sqrt(
+                        (axisDirection[0] / dirScale) * (axisDirection[0] / dirScale) +
+                        (axisDirection[1] / dirScale) * (axisDirection[1] / dirScale));
+                    if (Double.IsNaN(axisNorm) || Double.IsInfinity(axisNorm) || axisNorm <= 1e-9)
+                        throw new BridgeException("INVALID_REQUEST", "axis_direction_xy must be a finite vector with norm greater than 1e-9");
+                    request.AxisDirectionXY = axisDirection;
+                    normalized.Add("axis_origin_xy", CanonicalNumberList(args["axis_origin_xy"], 2, "axis_origin_xy"));
+                    normalized.Add("axis_direction_xy", CanonicalNumberList(args["axis_direction_xy"], 2, "axis_direction_xy"));
+                }
                 totalPositions = 2;
-                normalized.Add("axis_curve_id", request.AxisCurveId);
             }
             RequireExactKeys(args, expected, "operation.prepare_sketch_pattern params");
             if ((long)totalPositions * request.SourceCurveIds.Count > 4096)
@@ -4003,7 +4051,7 @@ namespace NxSketchMcp.M2
             return request;
         }
 
-        private static bool AreOrthogonalVectors2D(double[] first, double[] second)
+        private static bool AreNonCollinearVectors2D(double[] first, double[] second)
         {
             double firstScale = Math.Max(Math.Abs(first[0]), Math.Abs(first[1]));
             double secondScale = Math.Max(Math.Abs(second[0]), Math.Abs(second[1]));
@@ -4014,9 +4062,10 @@ namespace NxSketchMcp.M2
             double secondY = second[1] / secondScale;
             double firstNorm = Math.Sqrt(firstX * firstX + firstY * firstY);
             double secondNorm = Math.Sqrt(secondX * secondX + secondY * secondY);
-            double normalizedDot = firstX / firstNorm * (secondX / secondNorm) +
-                firstY / firstNorm * (secondY / secondNorm);
-            return Math.Abs(normalizedDot) <= 1e-9;
+            if (firstNorm <= 0.0 || secondNorm <= 0.0 || Double.IsNaN(firstNorm) || Double.IsNaN(secondNorm)) return false;
+            double normalizedCross = (firstX / firstNorm) * (secondY / secondNorm) -
+                (firstY / firstNorm) * (secondX / secondNorm);
+            return Math.Abs(normalizedCross) > 1e-6;
         }
 
         private static M3SketchProjectionRequest ParseM3SketchProjectionRequest(
@@ -4032,8 +4081,8 @@ namespace NxSketchMcp.M2
             request.SketchId = NormalizeRequiredString(RequiredString(args, "sketch_id"), "sketch_id", 4096);
             object sourceValue;
             List<object> sourceIds = args.TryGetValue("source_curve_ids", out sourceValue) ? sourceValue as List<object> : null;
-            if (sourceIds == null || sourceIds.Count < 1 || sourceIds.Count > 128)
-                throw new BridgeException("INVALID_REQUEST", "source_curve_ids must contain 1 to 128 explicit curve or edge IDs");
+            if (sourceIds == null || sourceIds.Count < 1 || sourceIds.Count > 256)
+                throw new BridgeException("INVALID_REQUEST", "source_curve_ids must contain 1 to 256 explicit curve or edge IDs");
             request.SourceCurveIds = new List<string>();
             List<object> canonicalSourceIds = new List<object>();
             HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
@@ -4248,6 +4297,28 @@ namespace NxSketchMcp.M2
             return request;
         }
 
+        private static string[] ParseOptionalCurveIds(Dictionary<string, object> args)
+        {
+            object raw;
+            if (!args.TryGetValue("curve_ids", out raw) || raw == null) return null;
+            System.Collections.IList values = raw as System.Collections.IList;
+            if (values == null || values.Count < 1 || values.Count > 256)
+                throw new BridgeException("INVALID_REQUEST", "curve_ids must contain 1 to 256 unique non-empty curve IDs");
+            List<string> ids = new List<string>(values.Count);
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (object value in values)
+            {
+                string id = value as string;
+                if (id == null)
+                    throw new BridgeException("INVALID_REQUEST", "curve_ids entries must be strings");
+                id = NormalizeRequiredString(id, "curve_ids", 4096);
+                if (!seen.Add(id))
+                    throw new BridgeException("INVALID_REQUEST", "curve_ids must be unique");
+                ids.Add(id);
+            }
+            return ids.ToArray();
+        }
+
         private static M3ExtrudeRequest ParseM3ExtrudeRequest(Dictionary<string, object> args,
             string revisionId, string owner, int epoch, out Dictionary<string, object> normalized)
         {
@@ -4276,9 +4347,17 @@ namespace NxSketchMcp.M2
             bool hasDepth = args.ContainsKey("depth_mm");
             bool hasStart = args.ContainsKey("start_offset_mm");
             bool hasEnd = args.ContainsKey("end_offset_mm");
+            bool hasDraft = args.ContainsKey("draft_angle_deg");
+            bool hasProfileOffsetStart = args.ContainsKey("offset_start_mm");
+            bool hasProfileOffsetEnd = args.ContainsKey("offset_end_mm");
+            bool hasCurveIds = args.ContainsKey("curve_ids");
             if (hasDepth) keys.Add("depth_mm");
             if (hasStart) keys.Add("start_offset_mm");
             if (hasEnd) keys.Add("end_offset_mm");
+            if (hasDraft) keys.Add("draft_angle_deg");
+            if (hasProfileOffsetStart) keys.Add("offset_start_mm");
+            if (hasProfileOffsetEnd) keys.Add("offset_end_mm");
+            if (hasCurveIds) keys.Add("curve_ids");
             if (mode != "create") keys.Add("target_body_id");
             RequireExactKeysWithOptionalFeatureName(args, keys.ToArray(), "operation.prepare_extrude params");
 
@@ -4316,6 +4395,28 @@ namespace NxSketchMcp.M2
                 startOffsetMm = hasStart ? RequiredFiniteNumber(args, "start_offset_mm") : 0.0;
             }
 
+            double? draftAngleDeg = null;
+            if (hasDraft && args["draft_angle_deg"] != null)
+            {
+                double draftValue = RequiredFiniteNumber(args, "draft_angle_deg");
+                if (Math.Abs(draftValue) >= 90.0)
+                    throw new BridgeException("INVALID_REQUEST", "draft_angle_deg must be a finite number with absolute value less than 90 degrees");
+                draftAngleDeg = draftValue;
+            }
+            double? profileOffsetStartMm = null;
+            if (hasProfileOffsetStart && args["offset_start_mm"] != null)
+                profileOffsetStartMm = RequiredFiniteNumber(args, "offset_start_mm");
+            double? profileOffsetEndMm = null;
+            if (hasProfileOffsetEnd && args["offset_end_mm"] != null)
+                profileOffsetEndMm = RequiredFiniteNumber(args, "offset_end_mm");
+            if (profileOffsetStartMm.HasValue && profileOffsetEndMm.HasValue)
+            {
+                double offsetSpan = profileOffsetEndMm.Value - profileOffsetStartMm.Value;
+                if (Double.IsNaN(offsetSpan) || Double.IsInfinity(offsetSpan) || Math.Abs(offsetSpan) <= 1e-6)
+                    throw new BridgeException("INVALID_REQUEST", "offset_end_mm and offset_start_mm must differ by more than 1e-6 mm");
+            }
+            string[] curveIds = ParseOptionalCurveIds(args);
+
             M3ExtrudeRequest request = new M3ExtrudeRequest();
             request.RevisionId = revisionId;
             request.SketchId = NormalizeRequiredString(RequiredString(args, "sketch_id"), "sketch_id", 4096);
@@ -4326,6 +4427,10 @@ namespace NxSketchMcp.M2
             request.DepthMm = depthMm;
             request.StartOffsetMm = startOffsetMm;
             request.EndOffsetMm = endOffsetMm;
+            request.DraftAngleDeg = draftAngleDeg;
+            request.OffsetStartMm = profileOffsetStartMm;
+            request.OffsetEndMm = profileOffsetEndMm;
+            request.CurveIds = curveIds;
             request.TargetBodyId = mode == "create" ? null : NormalizeRequiredString(RequiredString(args, "target_body_id"), "target_body_id", 4096);
             request.FeatureName = OptionalFeatureName(args);
             normalized = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -4339,6 +4444,10 @@ namespace NxSketchMcp.M2
             normalized.Add("profile_output", profileOutput);
             normalized.Add("start_offset_mm", NormalizeNumberField(startOffsetMm, "start_offset_mm"));
             if (extent == "finite") normalized.Add("end_offset_mm", NormalizeNumberField(endOffsetMm, "end_offset_mm"));
+            if (request.DraftAngleDeg.HasValue) normalized.Add("draft_angle_deg", NormalizeNumberField(args["draft_angle_deg"], "draft_angle_deg"));
+            if (request.OffsetStartMm.HasValue) normalized.Add("offset_start_mm", NormalizeNumberField(args["offset_start_mm"], "offset_start_mm"));
+            if (request.OffsetEndMm.HasValue) normalized.Add("offset_end_mm", NormalizeNumberField(args["offset_end_mm"], "offset_end_mm"));
+            if (request.CurveIds != null) normalized.Add("curve_ids", request.CurveIds);
             if (request.TargetBodyId != null) normalized.Add("target_body_id", request.TargetBodyId);
             if (request.FeatureName != null) normalized.Add("feature_name", request.FeatureName);
             return request;
@@ -4362,6 +4471,7 @@ namespace NxSketchMcp.M2
                 "axis_point_mm", "axis_direction", "start_angle_deg", "end_angle_deg"
             });
             if (args.ContainsKey("profile_output")) allowed.Add("profile_output");
+            if (args.ContainsKey("curve_ids")) allowed.Add("curve_ids");
             if (mode != "create") allowed.Add("target_body_id");
             RequireExactKeysWithOptionalFeatureName(args, allowed.ToArray(), "operation.prepare_revolve params");
 
@@ -4388,6 +4498,7 @@ namespace NxSketchMcp.M2
             double span = end - start;
             if (Double.IsNaN(span) || Double.IsInfinity(span) || Math.Abs(span) <= 1.0e-9 || Math.Abs(span) > 360.0)
                 throw new BridgeException("INVALID_REQUEST", "signed angle span must be nonzero and have magnitude at most 360 degrees");
+            string[] curveIds = ParseOptionalCurveIds(args);
 
             M3RevolveRequest request = new M3RevolveRequest();
             request.RevisionId = revisionId;
@@ -4398,6 +4509,7 @@ namespace NxSketchMcp.M2
             request.AxisDirection = direction;
             request.StartAngleDeg = start;
             request.EndAngleDeg = end;
+            request.CurveIds = curveIds;
             request.TargetBodyId = mode == "create" ? null : NormalizeRequiredString(RequiredString(args, "target_body_id"), "target_body_id", 4096);
             request.FeatureName = OptionalFeatureName(args);
             normalized = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -4413,6 +4525,7 @@ namespace NxSketchMcp.M2
                 { "start_angle_deg", NormalizeNumberField(start, "start_angle_deg") },
                 { "end_angle_deg", NormalizeNumberField(end, "end_angle_deg") }
             };
+            if (request.CurveIds != null) normalized.Add("curve_ids", request.CurveIds);
             if (request.TargetBodyId != null) normalized.Add("target_body_id", request.TargetBodyId);
             if (request.FeatureName != null) normalized.Add("feature_name", request.FeatureName);
             return request;
@@ -4421,14 +4534,24 @@ namespace NxSketchMcp.M2
         private static M3SweepRequest ParseM3SweepRequest(Dictionary<string, object> args,
             string revisionId, string owner, int epoch, out Dictionary<string, object> normalized)
         {
-            RequireExactKeysWithOptionalFeatureName(args, new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
-                "path_curve_ids", "profile_output", "orientation_mode", "twist_angle_deg" }, "operation.prepare_sweep params");
+            string mode = args.ContainsKey("mode") ? RequiredString(args, "mode") : "create";
+            if (mode != "create" && mode != "unite" && mode != "subtract" && mode != "intersect")
+                throw new BridgeException("INVALID_REQUEST", "mode must be create, unite, subtract, or intersect");
+            if (mode == "create" && args.ContainsKey("target_body_id"))
+                throw new BridgeException("INVALID_REQUEST", "target_body_id is not allowed when mode is create");
+            List<string> keys = new List<string>(new string[] {
+                "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
+                "path_curve_ids", "profile_output", "orientation_mode", "twist_angle_deg"
+            });
+            if (args.ContainsKey("mode")) keys.Add("mode");
+            if (mode != "create") keys.Add("target_body_id");
+            RequireExactKeysWithOptionalFeatureName(args, keys.ToArray(), "operation.prepare_sweep params");
             string sketch = NormalizeRequiredString(RequiredString(args, "sketch_id"), "sketch_id", 4096);
             object raw;
             if (!args.TryGetValue("path_curve_ids", out raw)) throw new BridgeException("INVALID_REQUEST", "path_curve_ids is required");
             System.Collections.IList values = raw as System.Collections.IList;
-            if (values == null || values.Count < 1 || values.Count > 32)
-                throw new BridgeException("INVALID_REQUEST", "path_curve_ids must contain 1 to 32 IDs");
+            if (values == null || values.Count < 1 || values.Count > 64)
+                throw new BridgeException("INVALID_REQUEST", "path_curve_ids must contain 1 to 64 IDs");
             List<string> ids = new List<string>();
             HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (object value in values)
@@ -4441,18 +4564,23 @@ namespace NxSketchMcp.M2
             }
             string profile = RequiredString(args, "profile_output");
             if (profile != "solid" && profile != "sheet") throw new BridgeException("INVALID_REQUEST", "profile_output must be solid or sheet");
+            if (profile == "sheet" && mode != "create")
+                throw new BridgeException("INVALID_REQUEST", "sheet output is supported only for create sweep operations");
             string orientation = RequiredString(args, "orientation_mode");
             if (orientation != "transport" && orientation != "linear_twist") throw new BridgeException("INVALID_REQUEST", "orientation_mode must be transport or linear_twist");
             double twist = RequiredFiniteNumber(args, "twist_angle_deg");
-            if (twist < -90.0 || twist > 90.0) throw new BridgeException("INVALID_REQUEST", "twist_angle_deg must be in [-90, 90]");
+            if (twist < -3600.0 || twist > 3600.0) throw new BridgeException("INVALID_REQUEST", "twist_angle_deg must be in [-3600, 3600]");
             if (orientation == "transport" && twist != 0.0) throw new BridgeException("INVALID_REQUEST", "transport orientation requires twist_angle_deg to be zero");
+            string targetBodyId = mode == "create" ? null : NormalizeRequiredString(RequiredString(args, "target_body_id"), "target_body_id", 4096);
             string featureName = OptionalFeatureName(args);
             M3SweepRequest request = new M3SweepRequest { RevisionId = revisionId, SketchId = sketch, PathCurveIds = ids.ToArray(),
-                ProfileOutput = profile, OrientationMode = orientation, TwistAngleDeg = twist, FeatureName = featureName };
+                Mode = mode, TargetBodyId = targetBodyId, ProfileOutput = profile, OrientationMode = orientation,
+                TwistAngleDeg = twist, FeatureName = featureName };
             normalized = new Dictionary<string, object>(StringComparer.Ordinal) { { "ownership_id", owner }, { "binding_epoch", epoch },
                 { "revision_id", revisionId }, { "sketch_id", sketch }, { "path_curve_ids", ids.ToArray() },
-                { "profile_output", profile }, { "orientation_mode", orientation },
+                { "mode", mode }, { "profile_output", profile }, { "orientation_mode", orientation },
                 { "twist_angle_deg", NormalizeNumberField(args["twist_angle_deg"], "twist_angle_deg") } };
+            if (targetBodyId != null) normalized.Add("target_body_id", targetBodyId);
             if (featureName != null) normalized.Add("feature_name", featureName);
             return request;
         }
@@ -5872,6 +6000,8 @@ namespace NxSketchMcp.M2
                     binding.Identity["part_tag"] = binding.PartTag;
                     binding.Identity["revision_id"] = binding.RevisionId;
                     binding.Identity["binding_epoch"] = _bindingEpoch;
+                    binding.Identity["session_epoch"] = _sessionEpoch;
+                    binding.Identity["load_instance_id"] = _loadInstanceId;
                 }
                 else
                 {
@@ -6088,6 +6218,7 @@ namespace NxSketchMcp.M2
                 bool geometryChanged = execution.Evidence != null &&
                     execution.Evidence.TryGetValue("geometry_before", out beforeGeometry) &&
                     execution.Evidence.TryGetValue("geometry_after", out afterGeometry) &&
+                    beforeGeometry != null && afterGeometry != null &&
                     !String.Equals(M2Json.CanonicalText(beforeGeometry), M2Json.CanonicalText(afterGeometry), StringComparison.Ordinal);
                 bool expressionChanged = false;
                 if (execution.Evidence != null)
@@ -6095,6 +6226,8 @@ namespace NxSketchMcp.M2
                     Dictionary<string, object> beforeExpr = ReadBeforeAfter(execution.Evidence, "before");
                     Dictionary<string, object> afterExpr = ReadBeforeAfter(execution.Evidence, "after");
                     if (beforeExpr != null && afterExpr != null &&
+                        HasExpressionReadbackValue(beforeExpr) &&
+                        HasExpressionReadbackValue(afterExpr) &&
                         !String.Equals(M2Json.CanonicalText(beforeExpr), M2Json.CanonicalText(afterExpr), StringComparison.Ordinal))
                     {
                         expressionChanged = true;
@@ -6105,6 +6238,7 @@ namespace NxSketchMcp.M2
                         object afterExprObj;
                         if (execution.Evidence.TryGetValue("expression_before", out beforeExprObj) &&
                             execution.Evidence.TryGetValue("expression_after", out afterExprObj) &&
+                            beforeExprObj != null && afterExprObj != null &&
                             !String.Equals(M2Json.CanonicalText(beforeExprObj), M2Json.CanonicalText(afterExprObj), StringComparison.Ordinal))
                         {
                             expressionChanged = true;
@@ -6423,6 +6557,16 @@ namespace NxSketchMcp.M2
             result.Add("revision_id", execution.RevisionId);
             result.Add("evidence", Clone(evidence));
             return result;
+        }
+
+        private static bool HasExpressionReadbackValue(Dictionary<string, object> expr)
+        {
+            if (expr == null) return false;
+            object value;
+            if (expr.TryGetValue("value", out value) && value != null) return true;
+            if (expr.TryGetValue("expression_rhs", out value) && value != null) return true;
+            if (expr.TryGetValue("rhs", out value) && value != null) return true;
+            return false;
         }
 
         private static Dictionary<string, object> ReadBeforeAfter(Dictionary<string, object> evidence, string prefix)

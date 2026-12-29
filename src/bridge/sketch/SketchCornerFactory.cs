@@ -69,15 +69,70 @@ public static class V2SketchCornerFactory
             Sketch.TrimInputOption.True, Sketch.CreateDimensionOption.False,
             alternateSolution ? Sketch.AlternateSolutionOption.True : Sketch.AlternateSolutionOption.False,
             out constraints);
-        if (arcs == null || arcs.Length != 1 || arcs[0] == null)
-            throw new InvalidOperationException("NX sketch fillet did not return exactly one Arc.");
+        if (arcs == null || arcs.Length == 0)
+            throw new InvalidOperationException("NX sketch fillet did not return any Arc.");
+
+        Arc selectedArc = SelectClosestFilletArc(arcs, helpPoint1, helpPoint2);
+        if (selectedArc == null)
+            throw new InvalidOperationException("NX sketch fillet returned no non-null Arc.");
 
         return new V2SketchFilletResult
         {
-            Geometry = arcs[0],
+            Geometry = selectedArc,
             Constraints = constraints ?? new SketchConstraint[0],
             NativeConstraintsReturnedCount = constraints == null ? 0 : constraints.Length
         };
+    }
+
+    private static Arc SelectClosestFilletArc(Arc[] arcs, Point3d helpPoint1, Point3d helpPoint2)
+    {
+        if (arcs == null || arcs.Length == 0) return null;
+        Arc single = null;
+        int nonNullCount = 0;
+        for (int i = 0; i < arcs.Length; i++)
+        {
+            if (arcs[i] != null)
+            {
+                single = arcs[i];
+                nonNullCount++;
+            }
+        }
+        if (nonNullCount <= 1) return single;
+
+        Point3d target = new Point3d(
+            (helpPoint1.X + helpPoint2.X) * 0.5,
+            (helpPoint1.Y + helpPoint2.Y) * 0.5,
+            (helpPoint1.Z + helpPoint2.Z) * 0.5);
+        Arc best = null;
+        double bestDistSq = Double.PositiveInfinity;
+        for (int i = 0; i < arcs.Length; i++)
+        {
+            Arc arc = arcs[i];
+            if (arc == null) continue;
+            Point3d center;
+            Vector3d xAxis, yAxis;
+            arc.GetOrientation(out center, out xAxis, out yAxis);
+            double start = arc.StartAngle;
+            double end = arc.EndAngle;
+            if (end < start) end += 2.0 * Math.PI;
+            double mid = (start + end) * 0.5;
+            double r = arc.Radius;
+            double cosM = Math.Cos(mid);
+            double sinM = Math.Sin(mid);
+            double px = center.X + r * (xAxis.X * cosM + yAxis.X * sinM);
+            double py = center.Y + r * (xAxis.Y * cosM + yAxis.Y * sinM);
+            double pz = center.Z + r * (xAxis.Z * cosM + yAxis.Z * sinM);
+            double dx = px - target.X;
+            double dy = py - target.Y;
+            double dz = pz - target.Z;
+            double distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq < bestDistSq)
+            {
+                bestDistSq = distSq;
+                best = arc;
+            }
+        }
+        return best ?? single;
     }
 
     /// <summary>

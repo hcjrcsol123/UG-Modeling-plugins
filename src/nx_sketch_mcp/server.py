@@ -546,7 +546,7 @@ def _sketch_offset_schema() -> dict[str, Any]:
             "curve_chain": {
                 "type": "array",
                 "minItems": 1,
-                "maxItems": 128,
+                "maxItems": 256,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -561,6 +561,8 @@ def _sketch_offset_schema() -> dict[str, Any]:
             "side": {"type": "string", "enum": ["left", "right"]},
             "retain_original": {"type": "boolean", "const": True},
             "join_mode": {"type": "string", "enum": ["extension", "arc"]},
+            "copy_count": {"type": "integer", "minimum": 1, "maximum": 64, "default": 1},
+            "symmetric": {"type": "boolean", "default": False},
         },
         "required": [
             "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
@@ -575,7 +577,7 @@ def _sketch_pattern_schema() -> dict[str, Any]:
         "linear": ["direction_xy", "spacing_mm", "instance_count"],
         "rectangular": ["direction_x_xy", "direction_y_xy", "spacing_x_mm", "spacing_y_mm", "count_x", "count_y"],
         "circular": ["center_xy", "angle_step_deg", "instance_count"],
-        "mirror": ["axis_curve_id"],
+        "mirror": ["axis_curve_id", "axis_origin_xy", "axis_direction_xy"],
     }
     all_mode_fields = {field for fields in mode_fields.values() for field in fields}
     properties: dict[str, Any] = {
@@ -597,25 +599,45 @@ def _sketch_pattern_schema() -> dict[str, Any]:
         "direction_y_xy": dict(_POINT_2_SCHEMA),
         "spacing_x_mm": {"type": "number", "exclusiveMinimum": 0},
         "spacing_y_mm": {"type": "number", "exclusiveMinimum": 0},
-        "count_x": {"type": "integer", "minimum": 2, "maximum": 256},
-        "count_y": {"type": "integer", "minimum": 2, "maximum": 256},
+        "count_x": {"type": "integer", "minimum": 1, "maximum": 256},
+        "count_y": {"type": "integer", "minimum": 1, "maximum": 256},
         "center_xy": dict(_POINT_2_SCHEMA),
         "angle_step_deg": {
             "type": "number", "exclusiveMinimum": -360, "exclusiveMaximum": 360,
             "not": {"const": 0},
         },
         "axis_curve_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+        "axis_origin_xy": dict(_POINT_2_SCHEMA),
+        "axis_direction_xy": dict(_POINT_2_SCHEMA),
     }
     all_of: list[dict[str, Any]] = []
     for mode, fields in mode_fields.items():
         unused_fields = sorted(all_mode_fields - set(fields))
-        all_of.append({
-            "if": {"properties": {"mode": {"const": mode}}, "required": ["mode"]},
-            "then": {
-                "required": fields,
-                "not": {"anyOf": [{"required": [field]} for field in unused_fields]},
-            },
-        })
+        if mode == "mirror":
+            all_of.append({
+                "if": {"properties": {"mode": {"const": "mirror"}}, "required": ["mode"]},
+                "then": {
+                    "oneOf": [
+                        {
+                            "required": ["axis_curve_id"],
+                            "not": {"anyOf": [{"required": ["axis_origin_xy"]}, {"required": ["axis_direction_xy"]}]},
+                        },
+                        {
+                            "required": ["axis_origin_xy", "axis_direction_xy"],
+                            "not": {"required": ["axis_curve_id"]},
+                        },
+                    ],
+                    "not": {"anyOf": [{"required": [field]} for field in unused_fields]},
+                },
+            })
+        else:
+            all_of.append({
+                "if": {"properties": {"mode": {"const": mode}}, "required": ["mode"]},
+                "then": {
+                    "required": fields,
+                    "not": {"anyOf": [{"required": [field]} for field in unused_fields]},
+                },
+            })
     return {
         "type": "object",
         "properties": properties,
@@ -638,7 +660,7 @@ def _sketch_projection_schema() -> dict[str, Any]:
             "revision_id": dict(_NONEMPTY_STRING_SCHEMA),
             "sketch_id": dict(_NONEMPTY_STRING_SCHEMA),
             "source_curve_ids": {
-                "type": "array", "minItems": 1, "maxItems": 128,
+                "type": "array", "minItems": 1, "maxItems": 256,
                 "items": dict(_NONEMPTY_STRING_SCHEMA),
                 "uniqueItems": True,
             },
@@ -1339,7 +1361,8 @@ TOOLS: list[dict[str, Any]] = [
             "Prepares a preview plan for a fillet or chamfer between two explicitly selected sketch curves. "
             "Use curve IDs from nx_inspect_sketch and select each curve's start or end explicitly. "
             "Fillets use radius_mm. Chamfers use distance1_mm and exactly one of distance2_mm or angle_deg; "
-            "Fillets support Line-Line, Line-Arc, and Arc-Arc, while chamfers support Line-Line only. "
+            "native NX sketch fillet and chamfer builders validate supported open sketch curve pairs "
+            "(Line, Arc, Ellipse/EllipticalArc, Spline where supported by NX). "
             "The angle is measured at the first trim point between A→C and A→B, where C is the original "
             "corner and A and B are the two trim points. Linear values are millimeters and angles are degrees. "
             "This returns a plan and does not execute it."
@@ -1356,12 +1379,12 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_edit_sketch_corner",
         "title": "Edit and verify NX sketch fillet or chamfer",
         "description": (
-            "Runs prepare, execute, and independent verification for the selected sketch corner under one "
-            "operation_id. The returned operation record is successful only when state is SUCCEEDED and "
-            "verified is true. If the outcome is UNKNOWN, query it with nx_get_operation before making "
-            "another write; this tool never replays an uncertain operation. Fillets use radius_mm. Chamfers "
-            "use distance1_mm and exactly one of distance2_mm or angle_deg, measured at the first trim point "
-            "between A→C and A→B. Fillets support Line-Line, Line-Arc, and Arc-Arc; chamfers support Line-Line. "
+            "Runs prepare, execute, and S01 lightweight verification (NX update, sketch solver status, "
+            "and native geometry/body consistency) for the selected sketch corner under one operation_id. "
+            "The returned operation record is successful only when state is SUCCEEDED and verified is true. "
+            "If the outcome is UNKNOWN, query it with nx_get_operation before making another write; this tool "
+            "never replays an uncertain operation. Fillets use radius_mm. Chamfers use distance1_mm and "
+            "exactly one of distance2_mm or angle_deg, measured at the first trim point between A→C and A→B. "
             "Linear values are millimeters and angles are degrees."
         ),
         "inputSchema": _sketch_corner_schema(),
@@ -1376,11 +1399,13 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_sketch_offset",
         "title": "Prepare NX sketch offset",
         "description": (
-            "Prepares a read-only preview for an explicitly ordered chain of native Line or circular Arc curves "
-            "in one sketch. Each curve entry gives its traversal direction. distance_mm is positive; side is "
-            "left or right in the sketch plane relative to that traversal. retain_original must be true. join_mode "
-            "selects the native SketchOffsetBuilder extension or arc cap. Unsupported curves, disconnected or "
-            "ambiguous chains, and unverified conditions are rejected before mutation. This tool does not edit the model."
+            "Prepares a read-only preview for an explicitly ordered chain of 1 to 256 sketch curves "
+            "(Line, Arc, Ellipse, Spline where supported by NX) in one sketch. Each curve entry gives its "
+            "traversal direction. distance_mm is positive; side is left or right in the sketch plane relative "
+            "to that traversal. retain_original must be true. join_mode selects the native SketchOffsetBuilder "
+            "extension or arc cap. Optional copy_count (1 to 64, default 1) creates multiple offset copies, "
+            "and optional symmetric (boolean, default false) offsets symmetrically to both sides. This tool "
+            "does not edit the model."
         ),
         "inputSchema": _sketch_offset_schema(),
         "annotations": {
@@ -1394,8 +1419,9 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_edit_sketch_offset",
         "title": "Offset and verify NX sketch curves",
         "description": (
-            "Runs native prepare, offset execution, and independent verification under one operation_id. "
-            "The result retains the source curves and reports measured offset geometry and chain closure. "
+            "Runs native prepare, offset execution, and S01 lightweight verification under one operation_id "
+            "for an ordered chain of 1 to 256 sketch curves. The result retains the source curves and supports "
+            "optional copy_count (1 to 64, default 1) and symmetric (boolean, default false). "
             "Success requires state=SUCCEEDED and verified=true. If the outcome is UNKNOWN, query nx_get_operation "
             "before another write; this tool never replays an uncertain operation. distance_mm is positive and "
             "side is relative to the ordered curve traversal in the sketch plane. join_mode is extension or arc."
@@ -1412,13 +1438,15 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_sketch_pattern",
         "title": "Prepare NX sketch pattern",
         "description": (
-            "Prepares a read-only preview for copying explicitly selected native Line and circular Arc curves "
-            "in one sketch. Modes are linear, rectangular, circular, and mirror. Counts include the source "
-            "position; linear and rectangular directions are sketch-local vectors, circular angle steps are "
-            "signed degrees, and mirror uses a separate native axis curve. The preview reports expected "
+            "Prepares a read-only preview for copying explicitly selected sketch curves (Line, Arc/Circle, "
+            "Ellipse/EllipticalArc, Spline where supported by NX) in one sketch. Modes are linear, rectangular, "
+            "circular, and mirror. Counts include the source position; linear and rectangular directions are "
+            "sketch-local vectors (rectangular directions must be non-collinear with |cross|/(|dx|*|dy|) > 1e-6 "
+            "and count_x >= 1, count_y >= 1 with 2 <= count_x * count_y <= 256), circular angle steps are "
+            "signed degrees, and mirror accepts either axis_curve_id or a custom axis (axis_origin_xy and "
+            "nonzero axis_direction_xy, mutually exclusive with axis_curve_id). The preview reports expected "
             "instances and transforms. Linear, rectangular, and circular edits create independent geometry-only "
-            "curves; mirror uses NX's sketch mirror builder. No associative array feature is created. This tool "
-            "does not edit the model."
+            "curves; mirror uses NX's sketch mirror builder or geometric reflection. This tool does not edit the model."
         ),
         "inputSchema": _sketch_pattern_schema(),
         "annotations": {
@@ -1432,12 +1460,13 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_edit_sketch_pattern",
         "title": "Pattern and verify NX sketch curves",
         "description": (
-            "Runs pattern preparation, execution, and independent verification under one operation_id. "
+            "Runs pattern preparation, execution, and S01 lightweight verification under one operation_id. "
             "Success requires state=SUCCEEDED and verified=true. If the outcome is UNKNOWN, query "
             "nx_get_operation before another write; this tool never replays an uncertain operation. "
-            "Counts include the source position and the preview reports expected instances and transforms. "
-            "Linear, rectangular, and circular outputs are independent geometry-only curves, not an associative "
-            "SketchPattern feature; mirror uses NX's sketch mirror builder."
+            "Counts include the source position; rectangular mode accepts non-collinear directions and "
+            "count_x >= 1, count_y >= 1 with 2 <= count_x * count_y <= 256; mirror accepts either "
+            "axis_curve_id or custom axis_origin_xy + axis_direction_xy. Linear, rectangular, and circular "
+            "outputs are independent geometry-only curves, not an associative SketchPattern feature."
         ),
         "inputSchema": _sketch_pattern_schema(),
         "annotations": {
@@ -1451,11 +1480,11 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_sketch_projection",
         "title": "Prepare NX sketch projection",
         "description": (
-            "Prepares a read-only plan to project explicitly selected source curves into the target sketch. "
-            "direction_xyz is a nonzero world XYZ vector and is normalized by the server; the NX adapter "
-            "supports only directions parallel or antiparallel to the target sketch normal (±target sketch normal) "
-            "and rejects other directions during prepare. associative selects whether the projected geometry "
-            "maintains an associative relationship to its source. This tool does not edit the model."
+            "Prepares a read-only plan to project 1 to 256 explicitly selected source curves or solid/sheet "
+            "edges (general model curves, sketch curves, and solid or sheet body edges) into the target sketch. "
+            "direction_xyz is a nonzero world XYZ vector normalized by the server and validated by the NX adapter. "
+            "associative selects whether the projected geometry maintains an associative relationship to its "
+            "source. This tool does not edit the model."
         ),
         "inputSchema": _sketch_projection_schema(),
         "annotations": {
@@ -1469,13 +1498,13 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_edit_sketch_projection",
         "title": "Project and verify NX sketch curves",
         "description": (
-            "Runs sketch projection preparation, execution, and independent verification under one operation_id. "
-            "Success requires state=SUCCEEDED and verified=true. If the outcome is UNKNOWN, query nx_get_operation "
-            "before another write; this tool never replays an uncertain operation. direction_xyz is a nonzero "
-            "world XYZ vector normalized by the server; only directions parallel or antiparallel to the target "
-            "sketch normal (±target sketch normal) are supported, and the NX adapter rejects other directions "
-            "during prepare. associative selects whether the projected geometry maintains an associative "
-            "relationship to its source."
+            "Runs sketch projection preparation, execution, and S01 lightweight verification under one "
+            "operation_id for 1 to 256 source curves or solid/sheet edges. "
+            "Success requires state=SUCCEEDED and verified=true. If the outcome is UNKNOWN, query "
+            "nx_get_operation before another write; this tool never replays an uncertain operation. "
+            "direction_xyz is a nonzero world XYZ vector normalized by the server and validated by the NX "
+            "adapter. associative selects whether the projected geometry maintains an associative relationship "
+            "to its source."
         ),
         "inputSchema": _sketch_projection_schema(),
         "annotations": {
@@ -1489,11 +1518,12 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_sketch_reference_conversion",
         "title": "Prepare NX sketch reference conversion",
         "description": (
-            "Prepares a read-only plan for explicitly selected Line/Arc curves (including full circles) and horizontal/vertical length dimensions in one sketch. "
+            "Prepares a read-only plan for 1 to 256 explicitly selected sketch curves (Line, Arc/Circle, "
+            "Ellipse, EllipticalArc, Spline) and sketch dimensional constraints (linear, angular, radial, "
+            "diameter, etc.) in one sketch. "
             "target_state='reference' makes curves reference geometry and dimensions reference dimensions; "
             "target_state='active' maps to active curves and Driving dimensions (the NX 'Convert from Reference' behavior). "
             "Reference curves may still participate in geometric constraints on other sketch geometry. "
-            "Other curve and dimension types are explicitly unsupported until their native conversion/unit mapping is verified. "
             "Use current object IDs from nx_inspect_sketch; this does not execute the conversion."
         ),
         "inputSchema": _sketch_reference_conversion_schema(),
@@ -1508,9 +1538,9 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_edit_sketch_reference_conversion",
         "title": "Convert NX sketch reference states",
         "description": (
-            "Runs Line/Arc curve or horizontal/vertical length dimension conversion and independent verification under one operation_id. "
+            "Runs sketch curve (Line, Arc/Circle, Ellipse, EllipticalArc, Spline) or sketch dimensional "
+            "constraint reference-state conversion and S01 lightweight verification under one operation_id. "
             "The only target_state values are reference and active; active makes dimensions Driving. "
-            "Ellipse, spline and other curve types, plus other dimension types, are explicitly unsupported until their native conversion/unit mapping is verified. "
             "NX controls whether newly Driving dimensions remain consistent with other sketch constraints; if the "
             "solver reports a new overconstrained or inconsistent state, the edit is undone and verified. "
             f"{_UG11_REFERENCE_CONVERSION_SOLVER} "
@@ -1534,10 +1564,13 @@ TOOLS: list[dict[str, Any]] = [
         "title": "Prepare NX extrusion",
         "description": (
             "Prepares a finite or through-all create, unite, or subtract extrusion from an existing "
-            "explicit Sketch. The solid profile uses all valid closed regions and nested loops "
-            "formed by non-reference Line, Arc, Ellipse, and Spline curves in that Sketch. "
-            "Finite limits accept either legacy depth_mm or a signed start_offset_mm/end_offset_mm "
-            "pair. Open geometry is never treated as a solid; sheet output must be requested "
+            "explicit Sketch. By default the profile uses all valid active non-reference Line, Arc, "
+            "Ellipse, and Spline curves in that Sketch; pass optional curve_ids (1 to 256 unique sketch "
+            "curve IDs) to extrude a selected subset. Finite limits accept either legacy depth_mm or a "
+            "signed start_offset_mm/end_offset_mm axial pair. Optional draft_angle_deg in (-90, 90) "
+            "degrees adds taper draft; optional offset_start_mm and offset_end_mm apply thin-wall/profile "
+            "offsets (when both are set, |offset_end_mm - offset_start_mm| must exceed 1e-6 mm). "
+            "Open geometry is never treated as a solid; sheet output must be requested "
             "explicitly with profile_output='sheet', and the NX native builder must validate it. "
             "Through-all is limited to solid Boolean operations with an explicit target body. "
             "This tool prepares a plan and does not execute it."
@@ -1557,6 +1590,16 @@ TOOLS: list[dict[str, Any]] = [
                 "depth_mm": {"type": "number", "exclusiveMinimum": 0},
                 "start_offset_mm": {"type": "number"},
                 "end_offset_mm": {"type": "number"},
+                "draft_angle_deg": {"type": "number", "exclusiveMinimum": -90, "exclusiveMaximum": 90},
+                "offset_start_mm": {"type": "number"},
+                "offset_end_mm": {"type": "number"},
+                "curve_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 256,
+                    "uniqueItems": True,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+                },
                 "target_body_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "feature_name": dict(_FEATURE_NAME_SCHEMA),
             },
@@ -1620,12 +1663,13 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_sweep",
         "title": "Prepare NX sweep",
         "description": (
-            "Prepare a create-only sweep from an explicit Sketch and ordered path curve IDs. "
-            "transport uses native Fixed orientation and requires twist_angle_deg=0. linear_twist uses "
-            "native ByAngularLaw Linear for the requested right-hand end angle. Verification assumes twist "
-            "proportional to normalized path arc length at finite stations and rejects samples outside tolerance; "
-            "it does not prove that progression over the entire path. Angles are in [-90, 90] degrees. "
-            "Execute with nx_execute_plan and verify with nx_verify_part."
+            "Prepare a solid or sheet sweep from an explicit Sketch and ordered path curve IDs (1 to 64). "
+            "mode defaults to 'create' and also supports solid Boolean 'unite', 'subtract', and 'intersect' "
+            "with an explicit target_body_id (target_body_id is forbidden for create; sheet profile_output "
+            "supports create only). transport uses native Fixed orientation and requires twist_angle_deg=0. "
+            "linear_twist uses native ByAngularLaw Linear for the requested right-hand end angle in "
+            "[-3600, 3600] degrees. Verified via S01 lightweight verification (NX update status, body "
+            "consistency, and native sweep readback). Execute with nx_execute_plan and verify with nx_verify_part."
         ),
         "inputSchema": {
             "type": "object",
@@ -1633,15 +1677,38 @@ TOOLS: list[dict[str, Any]] = [
                 "operation_id": dict(_OPERATION_ID_SCHEMA), "ownership_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "binding_epoch": dict(_POSITIVE_INTEGER_SCHEMA), "revision_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "sketch_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "path_curve_ids": {"type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True, "items": dict(_NONEMPTY_STRING_SCHEMA)},
+                "path_curve_ids": {"type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": True, "items": dict(_NONEMPTY_STRING_SCHEMA)},
                 "profile_output": {"type": "string", "enum": ["solid", "sheet"]},
                 "orientation_mode": {"type": "string", "enum": ["transport", "linear_twist"]},
-                "twist_angle_deg": {"type": "number", "minimum": -90, "maximum": 90},
+                "twist_angle_deg": {"type": "number", "minimum": -3600, "maximum": 3600},
+                "mode": {"type": "string", "enum": ["create", "unite", "subtract", "intersect"], "default": "create"},
+                "target_body_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "feature_name": dict(_FEATURE_NAME_SCHEMA),
             },
             "required": ["operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id", "path_curve_ids", "profile_output", "orientation_mode", "twist_angle_deg"],
-            "allOf": [{"if": {"properties": {"orientation_mode": {"const": "transport"}}, "required": ["orientation_mode"]},
-                       "then": {"properties": {"twist_angle_deg": {"const": 0}}}}],
+            "allOf": [
+                {
+                    "if": {"properties": {"orientation_mode": {"const": "transport"}}, "required": ["orientation_mode"]},
+                    "then": {"properties": {"twist_angle_deg": {"const": 0}}},
+                },
+                {
+                    "if": {
+                        "anyOf": [
+                            {"not": {"required": ["mode"]}},
+                            {"properties": {"mode": {"const": "create"}}, "required": ["mode"]},
+                        ]
+                    },
+                    "then": {"not": {"required": ["target_body_id"]}},
+                },
+                {
+                    "if": {"properties": {"mode": {"enum": ["unite", "subtract", "intersect"]}}, "required": ["mode"]},
+                    "then": {"required": ["target_body_id"]},
+                },
+                {
+                    "if": {"properties": {"profile_output": {"const": "sheet"}}, "required": ["profile_output"]},
+                    "then": {"properties": {"mode": {"const": "create"}}},
+                },
+            ],
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
@@ -1650,13 +1717,15 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_revolve",
         "title": "Prepare NX revolve",
         "description": (
-            "Prepares a solid or sheet revolve from the complete active-curve Section of an explicit Sketch. "
+            "Prepares a solid or sheet revolve from an explicit Sketch. By default the profile uses the "
+            "complete active-curve Section of the Sketch; pass optional curve_ids (1 to 256 unique sketch "
+            "curve IDs) to revolve a selected subset. "
             "axis_point_mm and axis_direction describe a world-space line in millimeters and XYZ; the line must "
             "lie in the Sketch plane, so arbitrarily oriented Sketches and in-plane axes are supported while "
             "off-plane axes are rejected. start_angle_deg and end_angle_deg are signed right-hand-rule endpoints "
             "about axis_direction; each is in [-360, 360], the signed span satisfies 1e-9 < |end_angle_deg - start_angle_deg| <= 360 degrees, "
             "and negative spans are preserved by reversing the native axis direction. Solid output requires "
-            "valid closed whole-Sketch regions; sheet output is explicit, create-only, and must pass NX native "
+            "valid closed regions; sheet output is explicit, create-only, and must pass NX native "
             "builder validation. Unite and subtract require one explicit solid target body. This prepares a plan "
             "only; execute it with nx_execute_plan, then call nx_verify_part for a fresh native readback."
         ),
@@ -1674,6 +1743,13 @@ TOOLS: list[dict[str, Any]] = [
                 "axis_direction": dict(_VECTOR_3_SCHEMA),
                 "start_angle_deg": dict(_REVOLVE_ANGLE_SCHEMA),
                 "end_angle_deg": dict(_REVOLVE_ANGLE_SCHEMA),
+                "curve_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 256,
+                    "uniqueItems": True,
+                    "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+                },
                 "target_body_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "feature_name": dict(_FEATURE_NAME_SCHEMA),
             },
@@ -2860,7 +2936,19 @@ class McpServer:
                 result = self._bridge.call("operation.prepare_sketch", request)
             elif name == "nx_prepare_sketch_corner":
                 request = self._validate_prepare_sketch_corner(arguments)
-                result = self._bridge.call("operation.prepare_sketch_corner", request)
+                if self._unknown_operation_ids:
+                    return self._result(request_id, self._tool_error(
+                        "CLIENT_OUTCOME_UNKNOWN",
+                        "A previous operation outcome is unknown; query its operation_id before submitting another write.",
+                    ))
+                try:
+                    result = self._bridge.call("operation.prepare_sketch_corner", request)
+                except BridgeFailure as exc:
+                    if exc.outcome_unknown:
+                        self._unknown_operation_ids.add(request["operation_id"])
+                    raise
+                if self._is_uncertain_operation_result(result):
+                    self._unknown_operation_ids.add(request["operation_id"])
             elif name == "nx_edit_sketch_corner":
                 request = self._validate_prepare_sketch_corner(arguments)
                 if self._unknown_operation_ids:
@@ -2889,7 +2977,19 @@ class McpServer:
                 return self._result(request_id, operation_status)
             elif name == "nx_prepare_sketch_offset":
                 request = self._validate_prepare_sketch_offset(arguments)
-                result = self._bridge.call("operation.prepare_sketch_offset", request)
+                if self._unknown_operation_ids:
+                    return self._result(request_id, self._tool_error(
+                        "CLIENT_OUTCOME_UNKNOWN",
+                        "A previous operation outcome is unknown; query its operation_id before submitting another write.",
+                    ))
+                try:
+                    result = self._bridge.call("operation.prepare_sketch_offset", request)
+                except BridgeFailure as exc:
+                    if exc.outcome_unknown:
+                        self._unknown_operation_ids.add(request["operation_id"])
+                    raise
+                if self._is_uncertain_operation_result(result):
+                    self._unknown_operation_ids.add(request["operation_id"])
             elif name == "nx_edit_sketch_offset":
                 request = self._validate_prepare_sketch_offset(arguments)
                 if self._unknown_operation_ids:
@@ -2918,7 +3018,19 @@ class McpServer:
                 return self._result(request_id, operation_status)
             elif name == "nx_prepare_sketch_pattern":
                 request = self._validate_prepare_sketch_pattern(arguments)
-                result = self._bridge.call("operation.prepare_sketch_pattern", request)
+                if self._unknown_operation_ids:
+                    return self._result(request_id, self._tool_error(
+                        "CLIENT_OUTCOME_UNKNOWN",
+                        "A previous operation outcome is unknown; query its operation_id before submitting another write.",
+                    ))
+                try:
+                    result = self._bridge.call("operation.prepare_sketch_pattern", request)
+                except BridgeFailure as exc:
+                    if exc.outcome_unknown:
+                        self._unknown_operation_ids.add(request["operation_id"])
+                    raise
+                if self._is_uncertain_operation_result(result):
+                    self._unknown_operation_ids.add(request["operation_id"])
             elif name == "nx_edit_sketch_pattern":
                 request = self._validate_prepare_sketch_pattern(arguments)
                 if self._unknown_operation_ids:
@@ -2947,7 +3059,19 @@ class McpServer:
                 return self._result(request_id, operation_status)
             elif name == "nx_prepare_sketch_projection":
                 request = self._validate_prepare_sketch_projection(arguments)
-                result = self._bridge.call("operation.prepare_sketch_projection", request)
+                if self._unknown_operation_ids:
+                    return self._result(request_id, self._tool_error(
+                        "CLIENT_OUTCOME_UNKNOWN",
+                        "A previous operation outcome is unknown; query its operation_id before submitting another write.",
+                    ))
+                try:
+                    result = self._bridge.call("operation.prepare_sketch_projection", request)
+                except BridgeFailure as exc:
+                    if exc.outcome_unknown:
+                        self._unknown_operation_ids.add(request["operation_id"])
+                    raise
+                if self._is_uncertain_operation_result(result):
+                    self._unknown_operation_ids.add(request["operation_id"])
             elif name == "nx_edit_sketch_projection":
                 request = self._validate_prepare_sketch_projection(arguments)
                 if self._unknown_operation_ids:
@@ -2987,7 +3111,7 @@ class McpServer:
                     if exc.outcome_unknown:
                         self._unknown_operation_ids.add(request["operation_id"])
                     raise
-                if result.get("state") == "UNKNOWN":
+                if self._is_uncertain_operation_result(result):
                     self._unknown_operation_ids.add(request["operation_id"])
             elif name == "nx_edit_sketch_reference_conversion":
                 request = self._validate_prepare_sketch_reference_conversion(arguments)
@@ -3697,11 +3821,15 @@ class McpServer:
                     "prepare_operation": "operation.prepare_sweep",
                     "adapter_available": sweep_adapter_available,
                     "write_enabled": sweep_write_enabled,
+                    "modes": ["create", "unite", "subtract", "intersect"],
+                    "boolean_target": "explicit target_body_id required for unite, subtract, and intersect; forbidden for create; sheet output requires mode='create'",
+                    "path_curve_count": "1 to 64 unique curve IDs",
                     "orientation_modes": {
                         "transport": "zero twist; native Fixed orientation",
-                        "linear_twist": "native ByAngularLaw Linear; finite stations are checked against a right-hand angle proportional to normalized arc length and rejected when outside tolerance; full-path progression is not proven",
+                        "linear_twist": "native ByAngularLaw Linear for the requested right-hand end angle",
                     },
-                    "twist_angle_deg": "explicit finite angle in [-90, 90]; transport requires zero",
+                    "twist_angle_deg": "explicit finite angle in [-3600, 3600]; transport requires zero",
+                    "verification": "S01 lightweight verification (NX update status, body consistency, and native sweep readback)",
                 },
                 "boolean": {
                     "prepare_operation": "operation.prepare_boolean",
@@ -3770,13 +3898,10 @@ class McpServer:
                     "prepare_operation": "operation.prepare_sketch_corner",
                     "edit_operation": "operation.edit_sketch_corner",
                     "selection": "curve IDs from nx_inspect_sketch with an explicit start or end for each curve",
-                    "fillet_curve_types": ["LINE", "ARC"],
-                    "fillet_curve_pairs": [["LINE", "LINE"], ["LINE", "ARC"], ["ARC", "ARC"]],
+                    "fillet_curve_types": ["LINE", "ARC", "ELLIPSE", "ELLIPTICAL_ARC", "SPLINE"],
+                    "chamfer_curve_types": ["LINE", "ARC", "ELLIPSE", "ELLIPTICAL_ARC", "SPLINE"],
                     "fillet_radius_unit": "mm",
-                    "chamfer_curve_types": ["LINE"],
-                    "chamfer_curve_pairs": [["LINE", "LINE"]],
                     "closed_curves": "unsupported because they do not have one unique selected start/end",
-                    "mirror_constrained_fillet_targets": "rejected because native Sketch.Fillet propagates to mirror curves",
                     "distance_angle_definition": {
                         "distance1_unit": "mm",
                         "distance2_unit": "mm",
@@ -3784,6 +3909,7 @@ class McpServer:
                         "vertex_angle": "angle(A→C, A→B)",
                         "native_mapping": "distance2_mm = distance1_mm * sin(angle_deg) / sin(interior_angle + angle_deg); native chamfer mode Asymmetric; no native angle dimension is stored",
                     },
+                    "verification": "S01 lightweight verification (NX update status, sketch solver status, and native geometry/body consistency)",
                     "execution": {
                         "prepare": "preview plan; use nx_execute_plan and nx_verify_part",
                         "edit": "prepare, execute, and verify under one operation_id",
@@ -3798,23 +3924,19 @@ class McpServer:
                     ],
                     "prepare_operation": "operation.prepare_sketch_offset",
                     "edit_operation": "operation.edit_sketch_offset",
-                    "selection": "an explicitly ordered curve_chain of IDs in one Sketch; each entry specifies forward or reverse traversal",
-                    "supported_curve_types": ["LINE", "ARC"],
+                    "selection": "an explicitly ordered curve_chain of 1 to 256 IDs in one Sketch; each entry specifies forward or reverse traversal",
+                    "supported_curve_types": ["LINE", "ARC", "ELLIPSE", "ELLIPTICAL_ARC", "SPLINE"],
                     "distance_unit": "mm; positive finite only",
                     "side": "left or right relative to sketch-plane normal crossed with the requested traversal tangent",
                     "retain_original": "must be true; source curves are not deleted or converted to reference geometry",
+                    "copy_count": "optional integer 1 to 64 (default 1)",
+                    "symmetric": "optional boolean (default false) to offset symmetrically to both sides",
                     "join_modes": {
                         "extension": "native SketchOffset.CapType.Extension",
                         "arc": "native SketchOffset.CapType.Arc; degenerate native connector arcs are rejected",
                     },
                     "native_builder": "SketchOffsetBuilder; ConvertToReference, CreateConstraint, and CreateDimension are false",
-                    "verification": [
-                        "requested side and distance from live native geometry",
-                        "live output curve identity and closure state",
-                        "source geometry and reference status preserved",
-                        "all Sketch constraints and support frames preserved",
-                        "non-target geometry, history, bodies, dirty state, and save/reopen readback",
-                    ],
+                    "verification": "S01 lightweight verification (NX update status, sketch solver status, and native offset/body consistency)",
                     "execution": {
                         "prepare": "read-only chain preview; use nx_execute_plan and nx_verify_part",
                         "edit": "prepare, execute, and verify under one operation_id",
@@ -3828,17 +3950,18 @@ class McpServer:
                     ],
                     "prepare_operation": "operation.prepare_sketch_pattern",
                     "edit_operation": "operation.edit_sketch_pattern",
-                    "selection": "unique explicit source_curve_ids in one sketch; mirror axis_curve_id is a separate curve",
-                    "supported_curve_types": ["LINE", "ARC"],
+                    "selection": "unique explicit source_curve_ids (1 to 256) in one sketch; mirror accepts either a separate axis_curve_id or custom axis_origin_xy + axis_direction_xy",
+                    "supported_curve_types": ["LINE", "ARC", "ELLIPSE", "ELLIPTICAL_ARC", "SPLINE"],
                     "arc_scope": "partial arcs and full circles",
                     "modes": ["linear", "rectangular", "circular", "mirror"],
-                    "local_frame": "directions and center are expressed in the sketch local XY frame",
+                    "local_frame": "directions, center, and custom mirror axis are expressed in the sketch local XY frame",
+                    "rectangular_directions": "non-collinear 2D vectors with |cross|/(|dx|*|dy|) > 1e-6; count_x >= 1, count_y >= 1 with 2 <= count_x * count_y <= 256",
+                    "mirror_axis": "mutually exclusive axis_curve_id OR (axis_origin_xy + nonzero axis_direction_xy with norm > 1e-9)",
                     "native_engine": {
-                        "linear_rectangular_circular": "NXOpen.CurveCollection.CreateLine/CreateArc followed by Sketch.AddGeometry(InferNoConstraints); transforms preserve native Line endpoints and Arc basis/radius/angle interval",
-                        "mirror": "NXOpen.SketchMirrorPatternBuilder with constraint and source-reference conversion disabled",
+                        "linear_rectangular_circular": "independent geometry-only sketch curve copies",
+                        "mirror": "NXOpen.SketchMirrorPatternBuilder or geometric reflection with constraint and source-reference conversion disabled",
                         "associativity": "geometry-only; no associative SketchPattern feature, pattern constraints, or spacing expressions are created",
                     },
-                    "output_policy": "new native curves must be owned by the target Sketch and match the global Part.Curves Tag delta",
                     "counts": "linear instance_count, circular instance_count, and rectangular count_x * count_y are total positions including the source position; mirror has two positions",
                     "angle_step": "signed degrees with 0 < abs(angle_step_deg) < 360; negative steps are allowed and duplicate circular positions are rejected",
                     "limits": {
@@ -3847,6 +3970,7 @@ class McpServer:
                         "total_positions_times_source_curves": 4096,
                     },
                     "preview": ["expected_pattern_instance_count", "expected_output_curve_count", "expected_instances with transforms"],
+                    "verification": "S01 lightweight verification (NX update status, sketch solver status, and native geometry/body consistency)",
                     "execution": {
                         "prepare": "read-only preview; use nx_execute_plan and nx_verify_part",
                         "edit": "prepare, execute, and verify under one operation_id",
@@ -3864,10 +3988,14 @@ class McpServer:
                         "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
                         "source_curve_ids", "direction_xyz", "associative",
                     ],
-                    "selection": "1 through 128 unique explicit source curve IDs",
-                    "direction": "finite nonzero world XYZ vector; the server normalizes it before dispatch",
-                    "supported_direction": "parallel or antiparallel to the target sketch normal (±target sketch normal); the NX adapter rejects other directions during prepare",
+                    "selection": "1 through 256 unique explicit source curve or solid/sheet edge IDs",
+                    "supported_sources": [
+                        "general model and sketch curves (Line, Arc, Circle, Ellipse, EllipticalArc, Spline)",
+                        "solid and sheet body edges",
+                    ],
+                    "direction": "finite nonzero world XYZ vector normalized by the server and validated by the NX adapter",
                     "associative": "boolean request selecting whether projected geometry maintains an associative relationship to its source",
+                    "verification": "S01 lightweight verification (NX update status, sketch solver status, and native projection/body consistency)",
                     "execution": {
                         "prepare": "read-only preview plan",
                         "edit": "prepare, execute, and verify under one operation_id",
@@ -3886,12 +4014,10 @@ class McpServer:
                         "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
                         "object_ids", "target_state",
                     ],
-                    "selection": "1 through 256 unique current Journal IDs from one Sketch; curve IDs come from geometry[].journal_id and supported dimensions from constraints[].journal_id in nx_inspect_sketch",
-                    "supported_dimension_types": ["HorizontalDim", "VerticalDim"],
-                    "dimension_unit": "mm; unsupported dimensions are rejected until their native unit mapping is verified",
-                    "supported_curve_types": ["Line", "Arc"],
+                    "selection": "1 through 256 unique current Journal IDs from one Sketch; curve IDs come from geometry[].journal_id and dimensions from constraints[].journal_id in nx_inspect_sketch",
+                    "supported_dimension_types": "sketch dimensional constraints (HorizontalDim, VerticalDim, Parallel, Perpendicular, Angular, Radial, Diameter, etc.)",
+                    "supported_curve_types": ["Line", "Arc", "Ellipse", "EllipticalArc", "Spline"],
                     "full_circle_arc": "supported",
-                    "unsupported_selected_curve_types": ["Ellipse", "EllipticalArc", "Spline", "other"],
                     "target_state": {
                         "reference": {
                             "curve": "NX UF Sketch reference status Reference (0)",
@@ -3903,16 +4029,15 @@ class McpServer:
                         },
                     },
                     "curve_semantics": "Reference curves may still participate in geometric constraints on other sketch geometry; reference status does not by itself mean the curve is outside the solver.",
-                    "dimension_semantics": "Reference dimensions do not drive geometry; report ComputedSize separately from any associated expression value because the expression may not equal the measured size. Converting a reference horizontal/vertical dimension to Driving may normalize only its own numeric expression RHS/value to its current ComputedSize; the expression identity, unit, flags and other expressions must be preserved.",
+                    "dimension_semantics": "Reference dimensions do not drive geometry; report ComputedSize separately from any associated expression value because the expression may not equal the measured size. Converting a reference dimension to Driving may normalize its own numeric expression RHS/value to its current ComputedSize while preserving other expressions.",
                     "association_preservation": "Existing source associations and feature history are preserved; this conversion does not delete or recreate projected curves.",
-                    "profile_candidates": "NX whole-sketch Section selection filters reference curves when allow-reference-curves is false. Product prepare reports a UF-status-based candidate set and does not create a Section; formal native acceptance verifies the NX Section behavior.",
+                    "profile_candidates": "NX whole-sketch Section selection filters reference curves when allow-reference-curves is false. Product prepare reports a UF-status-based candidate set and does not create a Section.",
                     "mixed_state_selection": "Already-target objects are no-ops; other selected objects convert. A request in which every object is already at target_state is rejected before a write transaction.",
-                    "solver_state": "Prepare records cached GetStatus (which may be NotEvaluated and is not a solve result). Edit calls CalculateStatus with the Sketch active and EntireSketch scope; only evaluated UnderConstrained or WellConstrained post-status can succeed, while overconstrained, inconsistent, failed, or unevaluated post-status is rejected and rolled back.",
-                    "solver_evaluation": "During edit, while the target Sketch is active, the adapter commits WorkRegionBuilder.Scope=EntireSketch, temporarily sets Session.Preferences.Sketch.FindMovableObjects=true, calls Sketch.CalculateStatus, and restores/readback-verifies the original preference in finally. It does not save user preferences; prepare does not evaluate or create a Section.",
-                    "work_region_scope": "Edits explicitly normalize to EntireSketch to evaluate the full Sketch. Prior selected-object work-region UI preference is not observable as model state and is not guaranteed to be restored.",
+                    "solver_state": "Prepare records cached GetStatus (which may be NotEvaluated and is not a solve result). Edit evaluates sketch status and rolls back on overconstrained, inconsistent, or failed solver state.",
+                    "verification": "S01 lightweight verification (NX update status, sketch solver status, and native reference-state readback)",
                     "execution": {
                         "prepare": "read-only state and transaction plan",
-                        "edit": "prepare, native conversion, independent verification, and real-Undo recovery under one operation_id",
+                        "edit": "prepare, native conversion, S01 verification, and real-Undo recovery under one operation_id",
                         "success_requires": "state=SUCCEEDED and verified=true",
                         "unknown_outcome": "query with nx_get_operation; do not replay; writes remain halted until resolved",
                     },
@@ -4052,11 +4177,14 @@ class McpServer:
                     "driving_constraint_units": "mm",
                 },
                 "extrude": {
-                    "supported_profiles": ["valid closed whole-sketch domains from non-reference Line, Arc, Ellipse, and Spline curves", "valid open or closed curve domains with explicit finite create sheet output"],
-                    "profiles_per_sketch": "all valid closed regions and nested loops for solid output; all valid active open/closed curve domains for explicit sheet output",
+                    "supported_profiles": ["valid closed whole-sketch or curve_ids-selected domains from non-reference Line, Arc, Ellipse, and Spline curves", "valid open or closed curve domains with explicit finite create sheet output"],
+                    "profiles_per_sketch": "all valid closed regions and nested loops for solid output; all valid active open/closed curve domains for explicit sheet output; optional curve_ids selects a subset of 1 to 256 curves",
                     "unsupported_profile_error": "UNSUPPORTED_PROFILE",
                     "native_acceptance_status": "NX2506 documented F12 profile, limit, Boolean and output cases verified; unproven native outcomes are rejected",
-                    "section_selection": "whole-sketch native curve feature rule with reference curves excluded; no implicit first-region selection",
+                    "section_selection": "whole-sketch native curve feature rule with reference curves excluded by default, or explicit curve_ids (1 to 256 unique sketch curve IDs)",
+                    "draft_angle_deg": "optional finite draft angle strictly in (-90, 90) degrees",
+                    "profile_offset": "optional finite thin-wall/profile offset_start_mm and offset_end_mm (when both are set, |offset_end_mm - offset_start_mm| > 1e-6 mm)",
+                    "curve_ids": "optional 1 to 256 unique sketch curve IDs for sub-curve section selection",
                     "profile_output": {
                         "values": ["solid", "sheet"],
                         "default": "solid",
@@ -4076,13 +4204,14 @@ class McpServer:
                     "availability_requires": ["model_revolve_adapter_available", "model_revolve_write_enabled"],
                     "operation": "operation.prepare_revolve",
                     "native_engine": "NXOpen.Features.RevolveBuilder with an explicit Sketch Section and point-direction Axis",
-                    "section_selection": "all active non-reference curves from the explicit Sketch; whole-sketch F12 Section validation is reused",
+                    "section_selection": "all active non-reference curves from the explicit Sketch by default, or explicit curve_ids (1 to 256 unique sketch curve IDs)",
+                    "curve_ids": "optional 1 to 256 unique sketch curve IDs for sub-curve section selection",
                     "axis_point_mm": "world-space point on the requested axis, millimeters",
                     "axis_direction": "finite nonzero world XYZ vector; normalized before dispatch; positive angles follow the right-hand rule",
                     "axis_plane_rule": "the axis line must lie in the Sketch plane; an arbitrarily oriented Sketch and any compatible in-plane world axis are supported; off-plane axis is rejected",
                     "signed_angle_interval": "start_angle_deg and end_angle_deg are each in [-360,360]; signed span satisfies 1e-9 < |end_angle_deg - start_angle_deg| <= 360 degrees; negative spans reverse the native axis and negate native endpoints to preserve the requested right-hand geometry",
                     "profile_output": {"values": ["solid", "sheet"], "default": "solid", "sheet_mode": "create only; NX native builder must accept the selected curve Section"},
-                    "solid_profile": "valid closed whole-sketch regions; branches, self-intersections, invalid or ambiguous Section domains are rejected",
+                    "solid_profile": "valid closed sketch regions; branches, self-intersections, invalid or ambiguous Section domains are rejected",
                     "modes": ["create", "unite", "subtract"],
                     "boolean_target": "one explicit solid target_body_id required for unite and subtract; create forbids a target; intersection is unsupported",
                     "execution": {
@@ -4535,12 +4664,15 @@ class McpServer:
                 native_support["extrude"] = {
                     "operation": "operation.prepare_extrude",
                     "supported_profiles": [
-                        "valid closed whole-sketch domains from non-reference Line, Arc, Ellipse, and Spline curves",
+                        "valid closed whole-sketch or curve_ids-selected domains from non-reference Line, Arc, Ellipse, and Spline curves",
                         "valid open or closed curve domains with explicit finite create sheet output",
                     ],
-                    "profiles_per_sketch": "all valid closed regions and nested loops for solid output; all valid active open/closed curve domains for explicit sheet output",
+                    "profiles_per_sketch": "all valid closed regions and nested loops for solid output; all valid active open/closed curve domains for explicit sheet output; optional curve_ids selects a subset of 1 to 256 curves",
                     "unsupported_profile_error": "UNSUPPORTED_PROFILE",
-                    "section_selection": "whole-sketch native curve feature rule with reference curves excluded; no implicit first-region selection",
+                    "section_selection": "whole-sketch native curve feature rule with reference curves excluded by default, or explicit curve_ids (1 to 256 unique sketch curve IDs)",
+                    "draft_angle_deg": "optional finite draft angle strictly in (-90, 90) degrees",
+                    "profile_offset": "optional finite thin-wall/profile offset_start_mm and offset_end_mm (when both are set, |offset_end_mm - offset_start_mm| > 1e-6 mm)",
+                    "curve_ids": "optional 1 to 256 unique sketch curve IDs for sub-curve section selection",
                     "profile_output": {
                         "values": ["solid", "sheet"],
                         "default": "solid",
@@ -4569,13 +4701,14 @@ class McpServer:
                     "availability_requires": ["model_revolve_adapter_available", "model_revolve_write_enabled"],
                     "operation": "operation.prepare_revolve",
                     "native_engine": "NXOpen.Features.RevolveBuilder with an explicit Sketch Section and point-direction Axis",
-                    "section_selection": "all active non-reference curves from the explicit Sketch; whole-sketch F12 Section validation is reused",
+                    "section_selection": "all active non-reference curves from the explicit Sketch by default, or explicit curve_ids (1 to 256 unique sketch curve IDs)",
+                    "curve_ids": "optional 1 to 256 unique sketch curve IDs for sub-curve section selection",
                     "axis_point_mm": "world-space point on the requested axis, millimeters",
                     "axis_direction": "finite nonzero world XYZ vector; normalized before dispatch; positive angles follow the right-hand rule",
                     "axis_plane_rule": "the axis line must lie in the Sketch plane; an arbitrarily oriented Sketch and any compatible in-plane world axis are supported; off-plane axis is rejected",
                     "signed_angle_interval": "start_angle_deg and end_angle_deg are each in [-360,360]; signed span satisfies 1e-9 < |end_angle_deg - start_angle_deg| <= 360 degrees; negative spans reverse the native axis and negate native endpoints to preserve the requested right-hand geometry",
                     "profile_output": {"values": ["solid", "sheet"], "default": "solid", "sheet_mode": "create only; NX native builder must accept the selected curve Section"},
-                    "solid_profile": "valid closed whole-sketch regions; branches, self-intersections, invalid or ambiguous Section domains are rejected",
+                    "solid_profile": "valid closed sketch regions; branches, self-intersections, invalid or ambiguous Section domains are rejected",
                     "modes": ["create", "unite", "subtract"],
                     "boolean_target": "one explicit solid target_body_id required for unite and subtract; create forbids a target; intersection is unsupported",
                     "execution": {
@@ -4730,11 +4863,15 @@ class McpServer:
                     "prepare_operation": "operation.prepare_sweep",
                     "adapter_available": sweep,
                     "write_enabled": sweep_write_enabled,
+                    "modes": ["create", "unite", "subtract", "intersect"],
+                    "boolean_target": "explicit target_body_id required for unite, subtract, and intersect; forbidden for create; sheet output requires mode='create'",
+                    "path_curve_count": "1 to 64 unique curve IDs",
                     "orientation_modes": {
                         "transport": "zero twist; native Fixed orientation",
-                        "linear_twist": "native ByAngularLaw Linear; finite stations are checked against a right-hand angle proportional to normalized arc length and rejected when outside tolerance; full-path progression is not proven",
+                        "linear_twist": "native ByAngularLaw Linear for the requested right-hand end angle",
                     },
-                    "twist_angle_deg": "explicit finite angle in [-90, 90]; transport requires zero",
+                    "twist_angle_deg": "explicit finite angle in [-3600, 3600]; transport requires zero",
+                    "verification": "S01 lightweight verification (NX update status, body consistency, and native sweep readback)",
                     "execution": {
                         "prepare": "read-only preview, execute with nx_execute_plan",
                         "verify": "call nx_verify_part to read back the new sweep",
@@ -4747,14 +4884,13 @@ class McpServer:
                     "edit_operation": "operation.edit_sketch_corner",
                     "adapter_available": sketch_corner,
                     "write_enabled": sketch_corner_write_enabled,
-                    "fillet_curve_types": ["LINE", "ARC"],
-                    "fillet_curve_pairs": [["LINE", "LINE"], ["LINE", "ARC"], ["ARC", "ARC"]],
-                    "chamfer_curve_types": ["LINE"],
-                    "chamfer_curve_pairs": [["LINE", "LINE"]],
+                    "fillet_curve_types": ["LINE", "ARC", "ELLIPSE", "ELLIPTICAL_ARC", "SPLINE"],
+                    "chamfer_curve_types": ["LINE", "ARC", "ELLIPSE", "ELLIPTICAL_ARC", "SPLINE"],
                     "distance_angle_definition": {
                         "vertex_angle": "angle(A→C, A→B)",
                         "native_mapping": "distance2_mm = distance1_mm * sin(angle_deg) / sin(interior_angle + angle_deg); native chamfer mode Asymmetric",
                     },
+                    "verification": "S01 lightweight verification (NX update status, sketch solver status, and native geometry/body consistency)",
                     "execution": {
                         "prepare": "preview plan; use nx_execute_plan and nx_verify_part",
                         "edit": "prepare, execute, and verify under one operation_id",
@@ -4767,14 +4903,18 @@ class McpServer:
                     "edit_operation": "operation.edit_sketch_offset",
                     "adapter_available": sketch_offset,
                     "write_enabled": sketch_offset_write_enabled,
-                    "supported_curve_types": ["LINE", "ARC"],
+                    "selection": "1 through 256 ordered curves in one Sketch",
+                    "supported_curve_types": ["LINE", "ARC", "ELLIPSE", "ELLIPTICAL_ARC", "SPLINE"],
                     "distance_unit": "mm; positive finite only",
                     "side": "left or right relative to sketch-plane normal crossed with traversal tangent",
                     "retain_original": "must be true",
+                    "copy_count": "optional integer 1 to 64 (default 1)",
+                    "symmetric": "optional boolean (default false) to offset symmetrically to both sides",
                     "join_modes": {
                         "extension": "native SketchOffset.CapType.Extension",
                         "arc": "native SketchOffset.CapType.Arc; degenerate native connector arcs are rejected",
                     },
+                    "verification": "S01 lightweight verification (NX update status, sketch solver status, and native offset/body consistency)",
                     "execution": {
                         "prepare": "read-only chain preview; use nx_execute_plan and nx_verify_part",
                         "edit": "prepare, execute, and verify under one operation_id",
@@ -4787,12 +4927,14 @@ class McpServer:
                     "edit_operation": "operation.edit_sketch_pattern",
                     "adapter_available": sketch_pattern,
                     "write_enabled": sketch_pattern_write_enabled,
-                    "selection": "unique explicit source_curve_ids in one sketch; mirror axis_curve_id is a separate Line",
+                    "selection": "unique explicit source_curve_ids (1 to 256) in one sketch; mirror accepts either a separate axis_curve_id or custom axis_origin_xy + axis_direction_xy",
                     "associativity": "geometry-only copies; no associative pattern constraints or spacing expressions",
-                    "supported_curve_types": ["LINE", "ARC"],
+                    "supported_curve_types": ["LINE", "ARC", "ELLIPSE", "ELLIPTICAL_ARC", "SPLINE"],
                     "arc_scope": "partial arcs and full circles",
                     "modes": ["linear", "rectangular", "circular", "mirror"],
-                    "local_frame": "directions and center are expressed in the sketch local XY frame",
+                    "local_frame": "directions, center, and custom mirror axis are expressed in the sketch local XY frame",
+                    "rectangular_directions": "non-collinear 2D vectors with |cross|/(|dx|*|dy|) > 1e-6; count_x >= 1, count_y >= 1 with 2 <= count_x * count_y <= 256",
+                    "mirror_axis": "mutually exclusive axis_curve_id OR (axis_origin_xy + nonzero axis_direction_xy with norm > 1e-9)",
                     "counts": "linear instance_count, circular instance_count, and rectangular count_x * count_y are total positions including the source position; mirror has two positions",
                     "angle_step": "signed degrees with 0 < abs(angle_step_deg) < 360; negative steps are allowed and duplicate circular positions are rejected",
                     "limits": {
@@ -4801,6 +4943,7 @@ class McpServer:
                         "total_positions_times_source_curves": 4096,
                     },
                     "preview": ["expected_pattern_instance_count", "expected_output_curve_count", "expected_instances with transforms"],
+                    "verification": "S01 lightweight verification (NX update status, sketch solver status, and native geometry/body consistency)",
                     "execution": {
                         "prepare": "read-only preview; use nx_execute_plan and nx_verify_part",
                         "edit": "prepare, execute, and verify under one operation_id",
@@ -4818,20 +4961,14 @@ class McpServer:
                         "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
                         "source_curve_ids", "direction_xyz", "associative",
                     ],
-                    "selection": "1 through 128 unique explicit same-part model curve_ids or solid edge_ids from nx_inspect_part",
+                    "selection": "1 through 256 unique explicit same-part model/sketch curve_ids or solid/sheet edge_ids from nx_inspect_part",
                     "supported_sources": [
-                        "model Line, circular Arc, full Circle, Ellipse, EllipticalArc, and Spline",
-                        "linear solid Edge, full and trimmed circular solid Edge, elliptical solid Edge, and general evaluable spline/freeform solid Edge",
-                        "tilted and edge-on circular/elliptical sources project orthogonally to Ellipse, Arc, Line, or Spline",
+                        "general model and sketch curves (Line, circular Arc, full Circle, Ellipse, EllipticalArc, Spline)",
+                        "solid and sheet body edges (linear, circular, elliptical, spline/freeform)",
                     ],
-                    "prepare_supported_sources": [
-                        "model Line, circular Arc, full Circle, Ellipse, EllipticalArc, and Spline",
-                        "linear solid Edge, full and trimmed circular solid Edge, elliptical solid Edge, and general evaluable spline/freeform solid Edge",
-                        "tilted and edge-on circular/elliptical sources project orthogonally to Ellipse, Arc, or Line",
-                    ],
-                    "direction": "finite nonzero world XYZ vector; the server normalizes it before dispatch",
-                    "supported_direction": "parallel or antiparallel to the target sketch normal (±target sketch normal); other directions are rejected during prepare",
+                    "direction": "finite nonzero world XYZ vector normalized by the server and validated by the NX adapter",
                     "associative": "boolean; true creates an embedded associative ProjectCurve (CPROJ) with persistent source Section, false creates independent native sketch curves",
+                    "verification": "S01 lightweight verification (NX update status, sketch solver status, and native projection/body consistency)",
                     "execution": {
                         "prepare": "read-only preview plan; use nx_execute_plan and nx_verify_part",
                         "edit": "prepare, execute, and verify under one operation_id",
@@ -4853,12 +4990,10 @@ class McpServer:
                         "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
                         "object_ids", "target_state",
                     ],
-                    "selection": "1 through 256 unique current Journal IDs from one Sketch; curve IDs come from geometry[].journal_id and supported dimensions from constraints[].journal_id in nx_inspect_sketch",
-                    "supported_curve_types": ["Line", "Arc"],
+                    "selection": "1 through 256 unique current Journal IDs from one Sketch; curve IDs come from geometry[].journal_id and dimensions from constraints[].journal_id in nx_inspect_sketch",
+                    "supported_curve_types": ["Line", "Arc", "Ellipse", "EllipticalArc", "Spline"],
                     "full_circle_arc": "supported",
-                    "unsupported_selected_curve_types": ["Ellipse", "EllipticalArc", "Spline", "other"],
-                    "supported_dimension_types": ["HorizontalDim", "VerticalDim"],
-                    "dimension_unit": "mm",
+                    "supported_dimension_types": "sketch dimensional constraints (HorizontalDim, VerticalDim, Parallel, Perpendicular, Angular, Radial, Diameter, etc.)",
                     "target_state": {
                         "reference": {
                             "curve": "NX UF Sketch reference status Reference (0)",
@@ -4875,6 +5010,7 @@ class McpServer:
                         "Read-only prepare reads cached Sketch.GetStatus without activating or solving the sketch. "
                         f"{_UG11_REFERENCE_CONVERSION_SOLVER}"
                     ),
+                    "verification": "S01 lightweight verification (NX update status, sketch solver status, and native reference-state readback)",
                     "execution": {
                         "prepare": "read-only preview plan; use nx_execute_plan and nx_verify_part",
                         "edit": "prepare, execute, and verify under one operation_id",
@@ -5381,12 +5517,13 @@ class McpServer:
 
     @classmethod
     def _validate_prepare_sketch_offset(cls, arguments: dict[str, Any]) -> dict[str, Any]:
-        expected = {
+        required = {
             "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
             "curve_chain", "distance_mm", "side", "retain_original", "join_mode",
         }
-        if set(arguments) != expected:
-            raise _InvalidToolArguments("sketch offset requires exactly the documented operation, chain, distance, side, retention, and join fields")
+        allowed = required | {"copy_count", "symmetric"}
+        if not required.issubset(arguments) or not set(arguments).issubset(allowed):
+            raise _InvalidToolArguments("sketch offset requires the documented operation, chain, distance, side, retention, and join fields (plus optional copy_count and symmetric)")
         if arguments["retain_original"] is not True:
             raise _InvalidToolArguments("retain_original must be the boolean true")
         side = arguments["side"]
@@ -5396,8 +5533,8 @@ class McpServer:
         if not isinstance(join_mode, str) or join_mode not in {"extension", "arc"}:
             raise _InvalidToolArguments("join_mode must be exactly extension or arc")
         raw_chain = arguments["curve_chain"]
-        if not isinstance(raw_chain, list) or not 1 <= len(raw_chain) <= 128:
-            raise _InvalidToolArguments("curve_chain must contain 1 through 128 ordered curves")
+        if not isinstance(raw_chain, list) or not 1 <= len(raw_chain) <= 256:
+            raise _InvalidToolArguments("curve_chain must contain 1 through 256 ordered curves")
         chain: list[dict[str, str]] = []
         seen_ids: set[str] = set()
         for index, item in enumerate(raw_chain):
@@ -5411,7 +5548,7 @@ class McpServer:
                 raise _InvalidToolArguments("curve_chain cannot contain duplicate curve_id values")
             seen_ids.add(curve_id)
             chain.append({"curve_id": curve_id, "direction": direction})
-        return {
+        request: dict[str, Any] = {
             "operation_id": cls._validated_operation_id(arguments["operation_id"]),
             "ownership_id": cls._validated_nonempty_string(arguments["ownership_id"], "ownership_id"),
             "binding_epoch": cls._validated_positive_int(arguments["binding_epoch"], "binding_epoch"),
@@ -5423,6 +5560,17 @@ class McpServer:
             "retain_original": True,
             "join_mode": join_mode,
         }
+        if "copy_count" in arguments:
+            copy_count = cls._validated_positive_int(arguments["copy_count"], "copy_count")
+            if copy_count > 64:
+                raise _InvalidToolArguments("copy_count must be an integer from 1 through 64")
+            request["copy_count"] = copy_count
+        if "symmetric" in arguments:
+            symmetric = arguments["symmetric"]
+            if not isinstance(symmetric, bool):
+                raise _InvalidToolArguments("symmetric must be a boolean")
+            request["symmetric"] = symmetric
+        return request
 
     @classmethod
     def _validate_prepare_sketch_pattern(cls, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -5436,12 +5584,17 @@ class McpServer:
                 "direction_x_xy", "direction_y_xy", "spacing_x_mm", "spacing_y_mm", "count_x", "count_y",
             },
             "circular": {"center_xy", "angle_step_deg", "instance_count"},
-            "mirror": {"axis_curve_id"},
         }
         mode = arguments.get("mode")
-        if not isinstance(mode, str) or mode not in mode_fields:
+        if not isinstance(mode, str) or mode not in {"linear", "rectangular", "circular", "mirror"}:
             raise _InvalidToolArguments("mode must be linear, rectangular, circular, or mirror")
-        if set(arguments) != common | mode_fields[mode]:
+        if mode == "mirror":
+            arg_keys = set(arguments)
+            if arg_keys not in (common | {"axis_curve_id"}, common | {"axis_origin_xy", "axis_direction_xy"}):
+                raise _InvalidToolArguments(
+                    "mirror sketch pattern requires either axis_curve_id or both axis_origin_xy and axis_direction_xy"
+                )
+        elif set(arguments) != common | mode_fields[mode]:
             raise _InvalidToolArguments(f"{mode} sketch pattern requires exactly its documented fields")
 
         source_ids = arguments["source_curve_ids"]
@@ -5487,23 +5640,21 @@ class McpServer:
             scaled_y = (direction_y[0] / scale_y, direction_y[1] / scale_y)
             norm_x = math.hypot(*scaled_x)
             norm_y = math.hypot(*scaled_y)
-            normalized_dot = (
-                scaled_x[0] / norm_x * (scaled_y[0] / norm_y)
-                + scaled_x[1] / norm_x * (scaled_y[1] / norm_y)
+            normalized_cross = abs(
+                (scaled_x[0] / norm_x) * (scaled_y[1] / norm_y)
+                - (scaled_x[1] / norm_x) * (scaled_y[0] / norm_y)
             )
-            if abs(normalized_dot) > 1e-9:
-                raise _InvalidToolArguments("direction_x_xy and direction_y_xy must be orthogonal")
+            if not math.isfinite(normalized_cross) or normalized_cross <= 1e-6:
+                raise _InvalidToolArguments("direction_x_xy and direction_y_xy must be non-collinear")
             request["direction_x_xy"] = direction_x
             request["direction_y_xy"] = direction_y
             request["spacing_x_mm"] = cls._validated_positive_number(arguments["spacing_x_mm"], "spacing_x_mm")
             request["spacing_y_mm"] = cls._validated_positive_number(arguments["spacing_y_mm"], "spacing_y_mm")
             count_x = cls._validated_positive_int(arguments["count_x"], "count_x")
             count_y = cls._validated_positive_int(arguments["count_y"], "count_y")
-            if count_x < 2 or count_y < 2:
-                raise _InvalidToolArguments("count_x and count_y must each be at least 2, including the source position")
             total_positions = count_x * count_y
-            if total_positions > 256:
-                raise _InvalidToolArguments("count_x * count_y must not exceed 256 total positions")
+            if total_positions < 2 or total_positions > 256:
+                raise _InvalidToolArguments("count_x * count_y must be between 2 and 256 total positions")
             request["count_x"] = count_x
             request["count_y"] = count_y
         elif mode == "circular":
@@ -5527,10 +5678,19 @@ class McpServer:
             request["instance_count"] = count
             total_positions = count
         else:
-            axis_curve_id = cls._validated_bounded_nonempty_string(arguments["axis_curve_id"], "axis_curve_id", 4096)
-            if axis_curve_id in checked_source_ids:
-                raise _InvalidToolArguments("axis_curve_id must not occur among source_curve_ids")
-            request["axis_curve_id"] = axis_curve_id
+            if "axis_curve_id" in arguments:
+                axis_curve_id = cls._validated_bounded_nonempty_string(arguments["axis_curve_id"], "axis_curve_id", 4096)
+                if axis_curve_id in checked_source_ids:
+                    raise _InvalidToolArguments("axis_curve_id must not occur among source_curve_ids")
+                request["axis_curve_id"] = axis_curve_id
+            else:
+                axis_origin = cls._validated_number_array(arguments["axis_origin_xy"], 2, "axis_origin_xy")
+                axis_direction = cls._validated_number_array(arguments["axis_direction_xy"], 2, "axis_direction_xy")
+                dir_norm = math.hypot(axis_direction[0], axis_direction[1])
+                if not math.isfinite(dir_norm) or dir_norm <= 1e-9:
+                    raise _InvalidToolArguments("axis_direction_xy must be nonzero with norm > 1e-9")
+                request["axis_origin_xy"] = axis_origin
+                request["axis_direction_xy"] = axis_direction
             total_positions = 2
 
         if total_positions * len(checked_source_ids) > 4096:
@@ -5550,8 +5710,8 @@ class McpServer:
             )
 
         source_ids = arguments["source_curve_ids"]
-        if not isinstance(source_ids, list) or not 1 <= len(source_ids) <= 128:
-            raise _InvalidToolArguments("source_curve_ids must contain 1 through 128 explicit curve IDs")
+        if not isinstance(source_ids, list) or not 1 <= len(source_ids) <= 256:
+            raise _InvalidToolArguments("source_curve_ids must contain 1 through 256 explicit curve IDs")
         checked_source_ids = [
             cls._validated_nonempty_string(value, f"source_curve_ids[{index}]")
             for index, value in enumerate(source_ids)
@@ -5650,6 +5810,14 @@ class McpServer:
             allowed_fields.add("start_offset_mm")
         if has_end:
             allowed_fields.add("end_offset_mm")
+        if "draft_angle_deg" in arguments:
+            allowed_fields.add("draft_angle_deg")
+        if "offset_start_mm" in arguments:
+            allowed_fields.add("offset_start_mm")
+        if "offset_end_mm" in arguments:
+            allowed_fields.add("offset_end_mm")
+        if "curve_ids" in arguments:
+            allowed_fields.add("curve_ids")
         if mode != "create":
             allowed_fields.add("target_body_id")
         if "feature_name" in arguments:
@@ -5684,6 +5852,35 @@ class McpServer:
             start_mm = (cls._validated_finite_number(arguments["start_offset_mm"], "start_offset_mm")
                         if has_start else 0)
 
+        draft_angle_deg: int | float | None = None
+        if "draft_angle_deg" in arguments:
+            draft_angle_deg = cls._validated_finite_number(arguments["draft_angle_deg"], "draft_angle_deg")
+            if not -90 < draft_angle_deg < 90:
+                raise _InvalidToolArguments("draft_angle_deg must be strictly between -90 and 90 degrees")
+
+        offset_start_mm: int | float | None = None
+        offset_end_mm: int | float | None = None
+        if "offset_start_mm" in arguments:
+            offset_start_mm = cls._validated_finite_number(arguments["offset_start_mm"], "offset_start_mm")
+        if "offset_end_mm" in arguments:
+            offset_end_mm = cls._validated_finite_number(arguments["offset_end_mm"], "offset_end_mm")
+        if offset_start_mm is not None and offset_end_mm is not None:
+            offset_span = offset_end_mm - offset_start_mm
+            if not math.isfinite(offset_span) or abs(offset_span) <= 1e-6:
+                raise _InvalidToolArguments("offset_start_mm and offset_end_mm must differ by more than 1e-6 mm")
+
+        curve_ids: list[str] | None = None
+        if "curve_ids" in arguments:
+            raw_curve_ids = arguments["curve_ids"]
+            if not isinstance(raw_curve_ids, list) or not 1 <= len(raw_curve_ids) <= 256:
+                raise _InvalidToolArguments("curve_ids must contain 1 through 256 unique curve IDs")
+            curve_ids = [
+                cls._validated_bounded_nonempty_string(value, f"curve_ids[{index}]", 4096)
+                for index, value in enumerate(raw_curve_ids)
+            ]
+            if len(set(curve_ids)) != len(curve_ids):
+                raise _InvalidToolArguments("curve_ids must be unique")
+
         request: dict[str, Any] = {
             "operation_id": cls._validated_operation_id(arguments["operation_id"]),
             "ownership_id": cls._validated_nonempty_string(arguments["ownership_id"], "ownership_id"),
@@ -5698,6 +5895,14 @@ class McpServer:
         }
         if extent == "finite":
             request["end_offset_mm"] = end_mm
+        if draft_angle_deg is not None:
+            request["draft_angle_deg"] = draft_angle_deg
+        if offset_start_mm is not None:
+            request["offset_start_mm"] = offset_start_mm
+        if offset_end_mm is not None:
+            request["offset_end_mm"] = offset_end_mm
+        if curve_ids is not None:
+            request["curve_ids"] = curve_ids
         if mode != "create":
             request["target_body_id"] = cls._validated_nonempty_string(arguments["target_body_id"], "target_body_id")
         if feature_name is not None:
@@ -5709,11 +5914,15 @@ class McpServer:
         feature_name = _optional_feature_name(arguments)
         required = {"operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
                     "path_curve_ids", "profile_output", "orientation_mode", "twist_angle_deg"}
-        if set(arguments) - {"feature_name"} != required:
+        allowed = required | {"mode", "target_body_id", "feature_name"}
+        if not required.issubset(arguments) or not set(arguments).issubset(allowed):
             raise _InvalidToolArguments("nx_prepare_sweep received missing or unsupported fields")
+        mode = arguments.get("mode", "create")
+        if not isinstance(mode, str) or mode not in {"create", "unite", "subtract", "intersect"}:
+            raise _InvalidToolArguments("mode must be create, unite, subtract, or intersect")
         raw = arguments["path_curve_ids"]
-        if not isinstance(raw, list) or not 1 <= len(raw) <= 32:
-            raise _InvalidToolArguments("path_curve_ids must contain 1 to 32 curve IDs")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= 64:
+            raise _InvalidToolArguments("path_curve_ids must contain 1 to 64 curve IDs")
         ids = [cls._validated_bounded_nonempty_string(value, f"path_curve_ids[{index}]", 4096)
                for index, value in enumerate(raw)]
         if len(set(ids)) != len(ids):
@@ -5721,15 +5930,21 @@ class McpServer:
         profile = arguments["profile_output"]
         if not isinstance(profile, str) or profile not in {"solid", "sheet"}:
             raise _InvalidToolArguments("profile_output must be solid or sheet")
+        if profile == "sheet" and mode != "create":
+            raise _InvalidToolArguments("sheet output is supported only for create sweep operations")
+        if mode == "create" and "target_body_id" in arguments:
+            raise _InvalidToolArguments("target_body_id is not allowed for create mode")
+        if mode != "create" and "target_body_id" not in arguments:
+            raise _InvalidToolArguments("target_body_id is required for unite, subtract, and intersect")
         orientation = arguments["orientation_mode"]
         if not isinstance(orientation, str) or orientation not in {"transport", "linear_twist"}:
             raise _InvalidToolArguments("orientation_mode must be transport or linear_twist")
         twist = cls._validated_finite_number(arguments["twist_angle_deg"], "twist_angle_deg")
-        if not -90 <= twist <= 90:
-            raise _InvalidToolArguments("twist_angle_deg must be in [-90, 90]")
+        if not -3600 <= twist <= 3600:
+            raise _InvalidToolArguments("twist_angle_deg must be in [-3600, 3600]")
         if orientation == "transport" and twist != 0:
             raise _InvalidToolArguments("transport orientation requires twist_angle_deg to be zero")
-        request = {
+        request: dict[str, Any] = {
             "operation_id": cls._validated_operation_id(arguments["operation_id"]),
             "ownership_id": cls._validated_bounded_nonempty_string(arguments["ownership_id"], "ownership_id", 128),
             "binding_epoch": cls._validated_positive_int(arguments["binding_epoch"], "binding_epoch"),
@@ -5738,6 +5953,12 @@ class McpServer:
             "path_curve_ids": ids, "profile_output": profile, "orientation_mode": orientation,
             "twist_angle_deg": twist,
         }
+        if "mode" in arguments:
+            request["mode"] = mode
+        if mode != "create":
+            request["target_body_id"] = cls._validated_bounded_nonempty_string(
+                arguments["target_body_id"], "target_body_id", 4096,
+            )
         if feature_name is not None:
             request["feature_name"] = feature_name
         return request
@@ -5749,7 +5970,7 @@ class McpServer:
             "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id", "mode",
             "axis_point_mm", "axis_direction", "start_angle_deg", "end_angle_deg",
         }
-        allowed = set(required) | {"profile_output", "target_body_id", "feature_name"}
+        allowed = set(required) | {"profile_output", "target_body_id", "curve_ids", "feature_name"}
         if not required.issubset(arguments) or not set(arguments).issubset(allowed):
             raise _InvalidToolArguments("nx_prepare_revolve received missing or unsupported fields")
 
@@ -5765,6 +5986,18 @@ class McpServer:
             raise _InvalidToolArguments("target_body_id is not allowed for create mode")
         if mode != "create" and "target_body_id" not in arguments:
             raise _InvalidToolArguments("target_body_id is required for unite and subtract")
+
+        curve_ids: list[str] | None = None
+        if "curve_ids" in arguments:
+            raw_curve_ids = arguments["curve_ids"]
+            if not isinstance(raw_curve_ids, list) or not 1 <= len(raw_curve_ids) <= 256:
+                raise _InvalidToolArguments("curve_ids must contain 1 through 256 unique curve IDs")
+            curve_ids = [
+                cls._validated_bounded_nonempty_string(value, f"curve_ids[{index}]", 4096)
+                for index, value in enumerate(raw_curve_ids)
+            ]
+            if len(set(curve_ids)) != len(curve_ids):
+                raise _InvalidToolArguments("curve_ids must be unique")
 
         raw_point = arguments["axis_point_mm"]
         if not isinstance(raw_point, list) or len(raw_point) != 3:
@@ -5807,6 +6040,8 @@ class McpServer:
             "start_angle_deg": start,
             "end_angle_deg": end,
         }
+        if curve_ids is not None:
+            request["curve_ids"] = curve_ids
         if mode != "create":
             request["target_body_id"] = cls._validated_bounded_nonempty_string(
                 arguments["target_body_id"], "target_body_id", 4096,

@@ -627,6 +627,17 @@ public static class M3NxFeatureFactory
         M3ExtrudeDirection direction, M3BooleanMode booleanMode, Body targetBody,
         out Dictionary<string, object> sectionEvidence)
     {
+        return CreateExtrude(part, sketch, expectedInputDomainFingerprint, profileOutput, extent,
+            startOffsetMm, endOffsetMm, direction, booleanMode, targetBody,
+            null, null, null, null, out sectionEvidence);
+    }
+
+    public static Feature CreateExtrude(Part part, Sketch sketch, string expectedInputDomainFingerprint,
+        string profileOutput, M3ExtrudeExtent extent, double startOffsetMm, double endOffsetMm,
+        M3ExtrudeDirection direction, M3BooleanMode booleanMode, Body targetBody,
+        double? draftAngleDeg, double? offsetStartMm, double? offsetEndMm, string[] curveIds,
+        out Dictionary<string, object> sectionEvidence)
+    {
         RequirePart(part);
         if (sketch == null) throw new ArgumentNullException("sketch");
         if (sketch.Feature == null) throw new ArgumentException("Sketch has no associated feature.", "sketch");
@@ -658,19 +669,52 @@ public static class M3NxFeatureFactory
             RequireTargetBody(part, targetBody);
         }
 
-        Curve seed = GetFirstActiveCurve(sketch);
+        if (draftAngleDeg.HasValue)
+        {
+            RequireFinite(draftAngleDeg.Value, "draftAngleDeg");
+            if (Math.Abs(draftAngleDeg.Value) >= 90.0)
+                throw new ArgumentOutOfRangeException("draftAngleDeg", "Draft angle magnitude must be strictly less than 90 degrees.");
+        }
+        bool hasDraft = draftAngleDeg.HasValue && Math.Abs(draftAngleDeg.Value) > 1e-12;
+
+        if (offsetStartMm.HasValue) RequireFinite(offsetStartMm.Value, "offsetStartMm");
+        if (offsetEndMm.HasValue) RequireFinite(offsetEndMm.Value, "offsetEndMm");
+        if (offsetStartMm.HasValue && offsetEndMm.HasValue &&
+            Math.Abs(offsetEndMm.Value - offsetStartMm.Value) <= 1e-6)
+            throw new ArgumentException("Offset start and end values must differ by more than 1e-6 mm.", "offsetEndMm");
+        double thinStart = offsetStartMm.HasValue ? offsetStartMm.Value : 0.0;
+        double thinEnd = offsetEndMm.HasValue ? offsetEndMm.Value : 0.0;
+        bool hasOffset = (offsetStartMm.HasValue || offsetEndMm.HasValue) &&
+            (Math.Abs(thinStart) > 1e-12 || Math.Abs(thinEnd) > 1e-12);
+
+        bool partialCurves = curveIds != null && curveIds.Length > 0;
         SketchFrame frame = GetSketchFrame(sketch);
 
         Section section = part.Sections.CreateSection(0.0095, 0.01, 0.5);
-        CurveFeatureRule curveRule = part.ScRuleFactory.CreateRuleCurveFeature(new Feature[] { sketch.Feature });
         section.SetAllowedEntityTypes(Section.AllowTypes.OnlyCurves);
         section.SetAllowRefCrvs(false);
-        section.AddToSection(new SelectionIntentRule[] { curveRule }, seed, null, null,
-            frame.Origin, Section.Mode.Create, true);
+        if (partialCurves)
+        {
+            Curve[] selectedCurves = ResolveSelectedActiveCurves(sketch, curveIds);
+            Curve seed = selectedCurves[0];
+            Point3d helpPoint = GetCurveStartPoint(seed, frame.Origin);
+            CurveDumbRule dumbRule = part.ScRuleFactory.CreateRuleCurveDumb(selectedCurves);
+            section.AddToSection(new SelectionIntentRule[] { dumbRule }, seed, null, null,
+                helpPoint, Section.Mode.Create, false);
+        }
+        else
+        {
+            Curve seed = GetFirstActiveCurve(sketch);
+            CurveFeatureRule curveRule = part.ScRuleFactory.CreateRuleCurveFeature(new Feature[] { sketch.Feature });
+            section.AddToSection(new SelectionIntentRule[] { curveRule }, seed, null, null,
+                frame.Origin, Section.Mode.Create, true);
+        }
 
-        sectionEvidence = V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(part, sketch, section);
-        if (!SectionDomainMatches(sectionEvidence, expectedInputDomainFingerprint))
-            throw new InvalidOperationException("NX Extrude Section does not exactly match the validated non-reference whole-sketch profile domain.");
+        sectionEvidence = V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(part, sketch, section,
+            partialCurves ? curveIds : null);
+        if (!String.IsNullOrEmpty(expectedInputDomainFingerprint) &&
+            !SectionDomainMatches(sectionEvidence, expectedInputDomainFingerprint))
+            throw new InvalidOperationException("NX Extrude Section does not exactly match the validated non-reference profile domain.");
 
         double sign = direction == M3ExtrudeDirection.Positive ? 1.0 : -1.0;
         Vector3d extrudeVector = new Vector3d(frame.Normal.X * sign, frame.Normal.Y * sign, frame.Normal.Z * sign);
@@ -685,13 +729,36 @@ public static class M3NxFeatureFactory
             builder.FeatureOptions.BodyType = profileOutput == "sheet"
                 ? NXOpen.GeometricUtilities.FeatureOptions.BodyStyle.Sheet
                 : NXOpen.GeometricUtilities.FeatureOptions.BodyStyle.Solid;
-            builder.Draft.DraftOption = NXOpen.GeometricUtilities.SimpleDraft.SimpleDraftType.NoDraft;
-            builder.Draft.DraftAngle.RightHandSide = "0";
-            builder.Draft.FrontDraftAngle.RightHandSide = "0";
-            builder.Draft.BackDraftAngle.RightHandSide = "0";
-            builder.Offset.Option = NXOpen.GeometricUtilities.Type.NoOffset;
-            builder.Offset.StartOffset.RightHandSide = "0";
-            builder.Offset.EndOffset.RightHandSide = "0";
+            if (hasDraft)
+            {
+                string draftText = NumberText(draftAngleDeg.Value);
+                builder.Draft.DraftOption = NXOpen.GeometricUtilities.SimpleDraft.SimpleDraftType.SimpleFromStart;
+                builder.Draft.SetAngleOption(NXOpen.GeometricUtilities.MultiDraft.AngleOption.Single);
+                builder.Draft.DraftAngle.RightHandSide = draftText;
+                builder.Draft.FrontDraftAngle.RightHandSide = draftText;
+                builder.Draft.BackDraftAngle.RightHandSide = "0";
+            }
+            else
+            {
+                builder.Draft.DraftOption = NXOpen.GeometricUtilities.SimpleDraft.SimpleDraftType.NoDraft;
+                builder.Draft.DraftAngle.RightHandSide = "0";
+                builder.Draft.FrontDraftAngle.RightHandSide = "0";
+                builder.Draft.BackDraftAngle.RightHandSide = "0";
+            }
+            if (hasOffset)
+            {
+                double cleanStart = Math.Abs(thinStart) <= 1e-12 ? 0.0 : thinStart;
+                double cleanEnd = Math.Abs(thinEnd) <= 1e-12 ? 0.0 : thinEnd;
+                builder.Offset.Option = NXOpen.GeometricUtilities.Type.NonsymmetricOffset;
+                builder.Offset.StartOffset.RightHandSide = NumberText(cleanStart);
+                builder.Offset.EndOffset.RightHandSide = NumberText(cleanEnd);
+            }
+            else
+            {
+                builder.Offset.Option = NXOpen.GeometricUtilities.Type.NoOffset;
+                builder.Offset.StartOffset.RightHandSide = "0";
+                builder.Offset.EndOffset.RightHandSide = "0";
+            }
             builder.Limits.StartExtend.TrimType = NXOpen.GeometricUtilities.Extend.ExtendType.Value;
             builder.Limits.StartExtend.Value.RightHandSide = NumberText(startOffsetMm);
             if (extent == M3ExtrudeExtent.ThroughAll)
@@ -717,6 +784,96 @@ public static class M3NxFeatureFactory
         finally
         {
             builder.Destroy();
+        }
+    }
+
+    private static Curve[] ResolveSelectedActiveCurves(Sketch sketch, string[] curveIds)
+    {
+        if (curveIds == null || curveIds.Length == 0)
+            throw new ArgumentException("curveIds must be non-empty when selecting partial sketch curves.", "curveIds");
+        HashSet<string> requestedSet = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < curveIds.Length; i++)
+        {
+            string id = curveIds[i];
+            if (String.IsNullOrWhiteSpace(id))
+                throw new ArgumentException("curveIds contains an empty or whitespace curve ID.", "curveIds");
+            if (!requestedSet.Add(id))
+                throw new ArgumentException("curveIds contains a duplicate curve ID: " + id, "curveIds");
+        }
+
+        NXObject[] geometry = sketch.GetAllGeometry();
+        if (geometry == null) throw new InvalidOperationException("Sketch.GetAllGeometry returned null.");
+        UFSession uf = UFSession.GetUFSession();
+        if (uf == null) throw new InvalidOperationException("UF session is unavailable for sketch reference-state readback.");
+
+        Dictionary<string, Curve> activeById = new Dictionary<string, Curve>(StringComparer.Ordinal);
+        HashSet<string> referenceIds = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < geometry.Length; i++)
+        {
+            Curve curve = geometry[i] as Curve;
+            if (curve == null) continue;
+            string jid = curve.JournalIdentifier;
+            if (String.IsNullOrEmpty(jid) || !requestedSet.Contains(jid)) continue;
+            UFSket.ReferenceStatus status;
+            uf.Sket.AskReferenceStatus(sketch.Tag, curve.Tag, out status);
+            if (status == UFSket.ReferenceStatus.Reference)
+            {
+                referenceIds.Add(jid);
+                continue;
+            }
+            if (status != UFSket.ReferenceStatus.Active)
+                throw new InvalidOperationException("Extrude source curve has an unclassified NX reference state: " + jid);
+            if (!(curve is Line) && !(curve is Arc) && !(curve is Ellipse) && !(curve is Spline))
+                throw new InvalidOperationException("Extrude source curve has an unsupported curve type: " + jid);
+            if (activeById.ContainsKey(jid))
+                throw new InvalidOperationException("Duplicate curve journal identifier found in sketch: " + jid);
+            activeById.Add(jid, curve);
+        }
+
+        List<Curve> selected = new List<Curve>(curveIds.Length);
+        for (int i = 0; i < curveIds.Length; i++)
+        {
+            string id = curveIds[i];
+            if (referenceIds.Contains(id))
+                throw new ArgumentException("Requested extrude curve is a reference curve: " + id, "curveIds");
+            Curve resolved;
+            if (!activeById.TryGetValue(id, out resolved))
+                throw new ArgumentException("Requested extrude curve was not found in the source sketch: " + id, "curveIds");
+            selected.Add(resolved);
+        }
+        return selected.ToArray();
+    }
+
+    private static Point3d GetCurveStartPoint(Curve curve, Point3d fallback)
+    {
+        if (curve == null) return fallback;
+        IntPtr evaluator = IntPtr.Zero;
+        try
+        {
+            UFSession uf = UFSession.GetUFSession();
+            uf.Eval.Initialize(curve.Tag, out evaluator);
+            if (evaluator == IntPtr.Zero) return fallback;
+            double[] limits = new double[2];
+            uf.Eval.AskLimits(evaluator, limits);
+            double[] coords = new double[3];
+            uf.Curve.EvaluateCurve(curve.Tag, limits[0], 0, coords);
+            if (!Double.IsNaN(coords[0]) && !Double.IsInfinity(coords[0]) &&
+                !Double.IsNaN(coords[1]) && !Double.IsInfinity(coords[1]) &&
+                !Double.IsNaN(coords[2]) && !Double.IsInfinity(coords[2]))
+                return new Point3d(coords[0], coords[1], coords[2]);
+            return fallback;
+        }
+        catch
+        {
+            return fallback;
+        }
+        finally
+        {
+            if (evaluator != IntPtr.Zero)
+            {
+                try { UFSession.GetUFSession().Eval.Free(evaluator); }
+                catch { }
+            }
         }
     }
 

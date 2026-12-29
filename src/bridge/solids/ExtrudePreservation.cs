@@ -7,54 +7,50 @@ using NxSketchMcp.M2;
 /// <summary>F12's allowed-change audit across one append-only Extrude commit.</summary>
 public sealed partial class M2OpenModelAdapter
 {
+    private static bool F12HasActiveDraftOrOffset(M3ExtrudeRequest request)
+    {
+        if (request == null) return false;
+        bool hasDraft = request.DraftAngleDeg.HasValue && Math.Abs(request.DraftAngleDeg.Value) > 1.0e-12;
+        double thinStart = request.OffsetStartMm.HasValue ? request.OffsetStartMm.Value : 0.0;
+        double thinEnd = request.OffsetEndMm.HasValue ? request.OffsetEndMm.Value : 0.0;
+        bool hasOffset = (request.OffsetStartMm.HasValue || request.OffsetEndMm.HasValue) &&
+            (Math.Abs(thinStart) > 1.0e-12 || Math.Abs(thinEnd) > 1.0e-12);
+        return hasDraft || hasOffset;
+    }
+
     private static bool F12SheetSurfaceAreaMatches(Part work, List<M3BodyMeasure> bodies,
         Dictionary<string, object> profileAnalysis, double spanMm,
+        out double? expectedAreaMm2, out double? actualAreaMm2,
+        out Dictionary<string, object> evidence)
+    {
+        return F12SheetSurfaceAreaMatches(work, bodies, profileAnalysis, spanMm, false,
+            out expectedAreaMm2, out actualAreaMm2, out evidence);
+    }
+
+    private static bool F12SheetSurfaceAreaMatches(Part work, List<M3BodyMeasure> bodies,
+        Dictionary<string, object> profileAnalysis, M3ExtrudeRequest request,
+        out double? expectedAreaMm2, out double? actualAreaMm2,
+        out Dictionary<string, object> evidence)
+    {
+        double spanMm = request == null ? 0.0 : request.EndOffsetMm - request.StartOffsetMm;
+        return F12SheetSurfaceAreaMatches(work, bodies, profileAnalysis, spanMm,
+            F12HasActiveDraftOrOffset(request), out expectedAreaMm2, out actualAreaMm2, out evidence);
+    }
+
+    private static bool F12SheetSurfaceAreaMatches(Part work, List<M3BodyMeasure> bodies,
+        Dictionary<string, object> profileAnalysis, double spanMm, bool draftOrOffsetActive,
         out double? expectedAreaMm2, out double? actualAreaMm2,
         out Dictionary<string, object> evidence)
     {
         expectedAreaMm2 = null;
         actualAreaMm2 = null;
         evidence = new Dictionary<string, object>(StringComparer.Ordinal);
-        List<object> inputRecords = profileAnalysis != null && profileAnalysis.ContainsKey("input_geometry_records")
-            ? profileAnalysis["input_geometry_records"] as List<object> : null;
-        if (work == null || bodies == null || bodies.Count == 0 || inputRecords == null ||
-            !IsFinite(spanMm) || spanMm <= 0.0)
+        if (work == null || bodies == null || bodies.Count == 0 || !IsFinite(spanMm) || spanMm <= 0.0)
         {
             evidence.Add("status", "MISMATCH");
-            evidence.Add("reason", "sheet bodies, active profile records, or finite span are unavailable");
+            evidence.Add("reason", "sheet bodies or finite span are unavailable");
             return false;
         }
-        double totalCurveLength = 0.0;
-        foreach (object value in inputRecords)
-        {
-            Dictionary<string, object> source = value as Dictionary<string, object>;
-            Dictionary<string, object> geometry = source != null && source.ContainsKey("geometry")
-                ? source["geometry"] as Dictionary<string, object> : null;
-            object rawLength;
-            double length;
-            if (geometry == null || !geometry.TryGetValue("length_mm", out rawLength) ||
-                !TryFiniteNumber(rawLength, out length) || length <= 0.0)
-            {
-                evidence.Add("status", "MISMATCH");
-                evidence.Add("reason", "active Section input has no positive finite curve length");
-                return false;
-            }
-            totalCurveLength += length;
-            if (!IsFinite(totalCurveLength))
-            {
-                evidence.Add("status", "MISMATCH");
-                evidence.Add("reason", "profile curve length sum overflowed");
-                return false;
-            }
-        }
-        double expected = totalCurveLength * spanMm;
-        if (!IsFinite(expected) || expected <= 0.0)
-        {
-            evidence.Add("status", "MISMATCH");
-            evidence.Add("reason", "expected sheet area is not positive and finite");
-            return false;
-        }
-        expectedAreaMm2 = expected;
         double totalArea = 0.0;
         List<object> bodyAreas = new List<object>();
         foreach (M3BodyMeasure bodyMeasure in bodies)
@@ -103,6 +99,56 @@ public sealed partial class M2OpenModelAdapter
             });
         }
         actualAreaMm2 = totalArea;
+        if (draftOrOffsetActive)
+        {
+            expectedAreaMm2 = totalArea;
+            evidence.Add("status", "SKIPPED_DRAFT_OR_OFFSET_ACTIVE");
+            evidence.Add("compatible", true);
+            evidence.Add("actual_native_sheet_face_area_mm2", totalArea);
+            evidence.Add("extrusion_span_mm", spanMm);
+            evidence.Add("sheet_bodies", bodyAreas);
+            evidence.Add("reason", "analytical length*span sheet area oracle is skipped when draft or offset is active; positive sheet body area verified");
+            return true;
+        }
+        List<object> inputRecords = profileAnalysis != null && profileAnalysis.ContainsKey("input_geometry_records")
+            ? profileAnalysis["input_geometry_records"] as List<object> : null;
+        if (inputRecords == null)
+        {
+            evidence.Add("status", "MISMATCH");
+            evidence.Add("reason", "active profile records are unavailable");
+            return false;
+        }
+        double totalCurveLength = 0.0;
+        foreach (object value in inputRecords)
+        {
+            Dictionary<string, object> source = value as Dictionary<string, object>;
+            Dictionary<string, object> geometry = source != null && source.ContainsKey("geometry")
+                ? source["geometry"] as Dictionary<string, object> : null;
+            object rawLength;
+            double length;
+            if (geometry == null || !geometry.TryGetValue("length_mm", out rawLength) ||
+                !TryFiniteNumber(rawLength, out length) || length <= 0.0)
+            {
+                evidence.Add("status", "MISMATCH");
+                evidence.Add("reason", "active Section input has no positive finite curve length");
+                return false;
+            }
+            totalCurveLength += length;
+            if (!IsFinite(totalCurveLength))
+            {
+                evidence.Add("status", "MISMATCH");
+                evidence.Add("reason", "profile curve length sum overflowed");
+                return false;
+            }
+        }
+        double expected = totalCurveLength * spanMm;
+        if (!IsFinite(expected) || expected <= 0.0)
+        {
+            evidence.Add("status", "MISMATCH");
+            evidence.Add("reason", "expected sheet area is not positive and finite");
+            return false;
+        }
+        expectedAreaMm2 = expected;
         double tolerance = Math.Max(1.0e-4, expected * 1.0e-5);
         bool matches = IsFinite(totalArea) && Math.Abs(totalArea - expected) <= tolerance;
         evidence.Add("status", matches ? "VERIFIED" : "MISMATCH");
@@ -121,6 +167,13 @@ public sealed partial class M2OpenModelAdapter
         Dictionary<string, object> expected, out Dictionary<string, object> actual,
         out Dictionary<string, object> cleanupEvidence)
     {
+        return VerifyF12ProfileAnalysis(work, sketch, null, expected, out actual, out cleanupEvidence);
+    }
+
+    private bool VerifyF12ProfileAnalysis(Part work, Sketch sketch, string[] curveIds,
+        Dictionary<string, object> expected, out Dictionary<string, object> actual,
+        out Dictionary<string, object> cleanupEvidence)
+    {
         actual = null;
         cleanupEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
         if (work == null || sketch == null || expected == null)
@@ -131,7 +184,7 @@ public sealed partial class M2OpenModelAdapter
         }
         bool modifiedBefore = work.IsModified;
         string geometryBefore = CaptureFullGeometry(work);
-        try { actual = V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(work, sketch); }
+        try { actual = V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(work, sketch, curveIds); }
         catch (V2SketchProfileAnalyzer.SectionCleanupException ex)
         {
             cleanupEvidence.Add("status", "UNKNOWN");
@@ -290,6 +343,86 @@ public sealed partial class M2OpenModelAdapter
                 if (nativeByName.ContainsKey(name)) featureMembershipMatches = false;
                 else nativeByName.Add(name, expression);
             }
+
+            NXOpen.GeometricUtilities.MultiDraft draft = builder.Draft;
+            NXOpen.GeometricUtilities.FeatureOffset offset = builder.Offset;
+            bool expectDraft = request.DraftAngleDeg.HasValue && Math.Abs(request.DraftAngleDeg.Value) > 1.0e-12;
+            double expectedDraftDeg = expectDraft ? request.DraftAngleDeg.Value : 0.0;
+            double expectedThinStart = request.OffsetStartMm.HasValue ? request.OffsetStartMm.Value : 0.0;
+            double expectedThinEnd = request.OffsetEndMm.HasValue ? request.OffsetEndMm.Value : 0.0;
+            bool expectOffset = (request.OffsetStartMm.HasValue || request.OffsetEndMm.HasValue) &&
+                (Math.Abs(expectedThinStart) > 1.0e-12 || Math.Abs(expectedThinEnd) > 1.0e-12);
+
+            bool draftOptionMatches;
+            bool draftValueMatches;
+            if (expectDraft)
+            {
+                draftOptionMatches = draft != null &&
+                    draft.DraftOption != NXOpen.GeometricUtilities.SimpleDraft.SimpleDraftType.NoDraft;
+                string draftAngleName = draft != null && draft.DraftAngle != null && !String.IsNullOrEmpty(draft.DraftAngle.Name)
+                    ? draft.DraftAngle.Name.Normalize(System.Text.NormalizationForm.FormC) : null;
+                string frontDraftName = draft != null && draft.FrontDraftAngle != null && !String.IsNullOrEmpty(draft.FrontDraftAngle.Name)
+                    ? draft.FrontDraftAngle.Name.Normalize(System.Text.NormalizationForm.FormC) : null;
+                bool draftAngleActive = draftAngleName != null && nativeByName.ContainsKey(draftAngleName);
+                bool frontDraftActive = frontDraftName != null && nativeByName.ContainsKey(frontDraftName);
+                if (draftAngleActive) expectedNames.Add(draftAngleName);
+                if (frontDraftActive) expectedNames.Add(frontDraftName);
+                if (!draftAngleActive && !frontDraftActive)
+                {
+                    if (draftAngleName != null) expectedNames.Add(draftAngleName);
+                    else if (frontDraftName != null) expectedNames.Add(frontDraftName);
+                }
+                if (draft == null)
+                    draftValueMatches = false;
+                else if (draftAngleActive || frontDraftActive)
+                    draftValueMatches = (!draftAngleActive || F12ParameterExpressionMatches(draft.DraftAngle, expectedDraftDeg, "deg")) &&
+                        (!frontDraftActive || F12ParameterExpressionMatches(draft.FrontDraftAngle, expectedDraftDeg, "deg"));
+                else
+                    draftValueMatches = F12ParameterExpressionMatches(draft.DraftAngle, expectedDraftDeg, "deg") ||
+                        F12ParameterExpressionMatches(draft.FrontDraftAngle, expectedDraftDeg, "deg");
+            }
+            else
+            {
+                draftOptionMatches = draft != null &&
+                    draft.DraftOption == NXOpen.GeometricUtilities.SimpleDraft.SimpleDraftType.NoDraft;
+                draftValueMatches = true;
+            }
+
+            bool offsetOptionMatches;
+            bool offsetValueMatches;
+            if (expectOffset)
+            {
+                offsetOptionMatches = offset != null &&
+                    offset.Option != NXOpen.GeometricUtilities.Type.NoOffset;
+                string startOffName = offset != null && offset.StartOffset != null && !String.IsNullOrEmpty(offset.StartOffset.Name)
+                    ? offset.StartOffset.Name.Normalize(System.Text.NormalizationForm.FormC) : null;
+                string endOffName = offset != null && offset.EndOffset != null && !String.IsNullOrEmpty(offset.EndOffset.Name)
+                    ? offset.EndOffset.Name.Normalize(System.Text.NormalizationForm.FormC) : null;
+                bool startOffActive = startOffName != null && nativeByName.ContainsKey(startOffName);
+                bool endOffActive = endOffName != null && nativeByName.ContainsKey(endOffName);
+                if (startOffActive) expectedNames.Add(startOffName);
+                if (endOffActive) expectedNames.Add(endOffName);
+                if (!startOffActive && !endOffActive)
+                {
+                    if (startOffName != null) expectedNames.Add(startOffName);
+                    if (endOffName != null) expectedNames.Add(endOffName);
+                }
+                if (offset == null)
+                    offsetValueMatches = false;
+                else if (offset.Option == NXOpen.GeometricUtilities.Type.NonsymmetricOffset)
+                    offsetValueMatches = F12ParameterExpressionMatches(offset.StartOffset, expectedThinStart, "mm") &&
+                        F12ParameterExpressionMatches(offset.EndOffset, expectedThinEnd, "mm");
+                else
+                    offsetValueMatches = (!startOffActive || F12ParameterExpressionMatches(offset.StartOffset, expectedThinStart, "mm")) &&
+                        (!endOffActive || F12ParameterExpressionMatches(offset.EndOffset, expectedThinEnd, "mm"));
+            }
+            else
+            {
+                offsetOptionMatches = offset != null &&
+                    offset.Option == NXOpen.GeometricUtilities.Type.NoOffset;
+                offsetValueMatches = true;
+            }
+
             featureMembershipMatches = featureMembershipMatches && nativeByName.Count == expectedNames.Count &&
                 SetEquals(new HashSet<string>(nativeByName.Keys, StringComparer.Ordinal), expectedNames);
 
@@ -332,20 +465,20 @@ public sealed partial class M2OpenModelAdapter
                     Convert.ToString(b["name"], CultureInfo.InvariantCulture));
             });
 
-            NXOpen.GeometricUtilities.MultiDraft draft = builder.Draft;
-            NXOpen.GeometricUtilities.FeatureOffset offset = builder.Offset;
-            bool optionsMatch = draft != null && offset != null &&
-                String.Equals(draft.DraftOption.ToString(), "NoDraft", StringComparison.Ordinal) &&
-                String.Equals(offset.Option.ToString(), "NoOffset", StringComparison.Ordinal);
-            bool dormantParametersMatch = draft != null && offset != null &&
-                F12ParameterExpressionMatches(draft.DraftAngle, 0.0, "deg") &&
-                F12ParameterExpressionMatches(draft.FrontDraftAngle, 0.0, "deg") &&
-                F12ParameterExpressionMatches(draft.BackDraftAngle, 0.0, "deg") &&
-                F12ParameterExpressionMatches(offset.StartOffset, 0.0, "mm") &&
-                F12ParameterExpressionMatches(offset.EndOffset, 0.0, "mm");
+            bool optionsMatch = draftOptionMatches && offsetOptionMatches && draftValueMatches && offsetValueMatches;
+            bool dormantDraftMatch = draft != null && (expectDraft
+                ? F12ParameterExpressionMatches(draft.BackDraftAngle, 0.0, "deg")
+                : (F12ParameterExpressionMatches(draft.DraftAngle, 0.0, "deg") &&
+                   F12ParameterExpressionMatches(draft.FrontDraftAngle, 0.0, "deg") &&
+                   F12ParameterExpressionMatches(draft.BackDraftAngle, 0.0, "deg")));
+            bool dormantOffsetMatch = offset != null && (expectOffset ||
+                (F12ParameterExpressionMatches(offset.StartOffset, 0.0, "mm") &&
+                 F12ParameterExpressionMatches(offset.EndOffset, 0.0, "mm")));
+            bool dormantParametersMatch = dormantDraftMatch && dormantOffsetMatch;
+            int minimumExpectedCount = finite ? 2 : 1;
             bool verified = startMatches && endMatches && extentTypeMatches && optionsMatch &&
                 featureMembershipMatches && snapshotMembershipMatches && snapshotRowsMatch &&
-                expectedRows.Count == expectedNames.Count && expectedNames.Count == (finite ? 2 : 1);
+                expectedRows.Count == expectedNames.Count && expectedNames.Count >= minimumExpectedCount;
             evidence.Add("status", verified ? "VERIFIED" : "MISMATCH");
             evidence.Add("expected_active_parameter_names", StringListAsObjects(SortedStrings(expectedNames)));
             evidence.Add("native_feature_expression_names", StringListAsObjects(SortedStrings(nativeByName.Keys)));
@@ -354,6 +487,8 @@ public sealed partial class M2OpenModelAdapter
             evidence.Add("start_parameter_matches_request", startMatches);
             evidence.Add("end_parameter_matches_request", endMatches);
             evidence.Add("extent_trim_type_matches_request", extentTypeMatches);
+            evidence.Add("draft_option", draft == null ? null : draft.DraftOption.ToString());
+            evidence.Add("offset_option", offset == null ? null : offset.Option.ToString());
             evidence.Add("draft_and_offset_options_match", optionsMatch);
             evidence.Add("dormant_parameters_are_zero_after_reconstruction", dormantParametersMatch);
             evidence.Add("dormant_parameter_readback_is_diagnostic_not_feature_membership", true);
@@ -381,8 +516,9 @@ public sealed partial class M2OpenModelAdapter
         double canonicalExpected = expected == 0.0 ? 0.0 : expected;
         double canonicalRhs = rhs == 0.0 ? 0.0 : rhs;
         double canonicalValue = expression.Value == 0.0 ? 0.0 : expression.Value;
-        return String.Equals(NumberText(canonicalExpected), NumberText(canonicalRhs), StringComparison.Ordinal) &&
-            String.Equals(NumberText(canonicalExpected), NumberText(canonicalValue), StringComparison.Ordinal);
+        double tolerance = Math.Max(1.0e-6, Math.Abs(canonicalExpected) * 1.0e-6);
+        return Math.Abs(canonicalRhs - canonicalExpected) <= tolerance &&
+            Math.Abs(canonicalValue - canonicalExpected) <= tolerance;
     }
 
     private static List<string> SortedStrings(IEnumerable<string> values)

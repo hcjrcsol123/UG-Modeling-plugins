@@ -54,13 +54,13 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         {
             Dictionary<string, object> step = CompositionMap(item);
             string id = CompositionString(step, "id");
-            if (!Regex.IsMatch(id, @"^[A-Za-z0-9_.-]{1,100}$") || !ids.Add(id)) throw CompositionInvalid("duplicate or invalid logical id " + id);
+            if (!Regex.IsMatch(id, @"\A[A-Za-z0-9_.-]{1,100}\z") || !ids.Add(id)) throw CompositionInvalid("duplicate or invalid logical id " + id);
             string kind = CompositionString(step, "kind");
             switch (kind)
             {
                 case "expression":
                     string name = CompositionString(step, "name");
-                    if (!Regex.IsMatch(name, @"^[A-Za-z_][A-Za-z0-9_]{0,127}$") ||
+                    if (!Regex.IsMatch(name, @"\A[A-Za-z_][A-Za-z0-9_]{0,127}\z") ||
                         CompositionReservedExpressionNames.Contains(name) ||
                         expressions.Contains(name))
                         throw CompositionInvalid("duplicate or invalid expression " + name);
@@ -736,15 +736,29 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
     private static void CompositionFormula(Dictionary<string, object> data, string key, HashSet<string> expressions)
     {
         string formula = CompositionString(data, key);
-        if (!Regex.IsMatch(formula, @"^[A-Za-z0-9_().+*/^ -]{1,200}$"))
+        if (!Regex.IsMatch(formula, @"\A[A-Za-z0-9_().+*/^ -]{1,200}\z"))
             throw CompositionInvalid("composition formula contains unsupported syntax");
         var functions = new HashSet<string>(new[] { "sin", "cos", "tan", "sqrt" }, StringComparer.Ordinal);
-        foreach (Match match in Regex.Matches(formula, @"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*"))
+        foreach (Match match in Regex.Matches(formula, @"[A-Za-z_][A-Za-z0-9_]*"))
         {
-            bool function = formula.Substring(match.Index + match.Length).TrimStart().StartsWith("(");
+            bool function = formula.Substring(match.Index + match.Length).TrimStart().StartsWith("(", StringComparison.Ordinal);
+            if (IsCompositionExponentToken(formula, match, function)) continue;
             if (function ? !functions.Contains(match.Value) : !expressions.Contains(match.Value))
                 throw CompositionInvalid("unsupported composition formula operand " + match.Value);
         }
+    }
+
+    private static bool IsCompositionExponentToken(string formula, Match match, bool isFunction)
+    {
+        if (isFunction || match.Index == 0) return false;
+        char prev = formula[match.Index - 1];
+        if (prev < '0' || prev > '9') return false;
+        if (Regex.IsMatch(match.Value, @"\A[eE][0-9]+\z")) return true;
+        if (match.Value != "e" && match.Value != "E") return false;
+        int next = match.Index + match.Length;
+        return next + 1 < formula.Length &&
+            (formula[next] == '+' || formula[next] == '-') &&
+            formula[next + 1] >= '0' && formula[next + 1] <= '9';
     }
 
     private static double CompositionNumber(object value)

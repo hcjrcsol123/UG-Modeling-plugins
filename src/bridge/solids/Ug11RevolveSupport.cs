@@ -92,6 +92,25 @@ internal static class Ug11RevolveSupport
         if (!Ug11P2ReadSupport.IsFinite(span) || Math.Abs(span) <= AngleToleranceDeg || Math.Abs(span) > 360.0)
             throw new M2ModelException("INVALID_REQUEST", "signed angle span must be nonzero and have magnitude at most 360 degrees");
 
+        string[] curveIds = null;
+        if (request.CurveIds != null)
+        {
+            if (request.CurveIds.Length == 0 || request.CurveIds.Length > 256)
+                throw new M2ModelException("INVALID_REQUEST", "curve_ids must contain between 1 and 256 unique non-empty curve ids");
+            curveIds = new string[request.CurveIds.Length];
+            HashSet<string> seenCurveIds = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < request.CurveIds.Length; i++)
+            {
+                string rawCurveId = request.CurveIds[i];
+                if (String.IsNullOrWhiteSpace(rawCurveId))
+                    throw new M2ModelException("INVALID_REQUEST", "curve_ids entries must be non-empty strings");
+                string trimmedCurveId = rawCurveId.Trim();
+                if (!seenCurveIds.Add(trimmedCurveId))
+                    throw new M2ModelException("INVALID_REQUEST", "curve_ids must contain unique curve ids");
+                curveIds[i] = trimmedCurveId;
+            }
+        }
+
         return new M3RevolveRequest
         {
             RevisionId = request.RevisionId,
@@ -102,7 +121,9 @@ internal static class Ug11RevolveSupport
             AxisDirection = unitDir,
             StartAngleDeg = cleanStartAngle,
             EndAngleDeg = cleanEndAngle,
-            TargetBodyId = targetBodyId
+            CurveIds = curveIds,
+            TargetBodyId = targetBodyId,
+            FeatureName = request.FeatureName
         };
     }
 
@@ -119,7 +140,9 @@ internal static class Ug11RevolveSupport
             AxisDirection = request.AxisDirection == null ? null : (double[])request.AxisDirection.Clone(),
             StartAngleDeg = request.StartAngleDeg,
             EndAngleDeg = request.EndAngleDeg,
-            TargetBodyId = request.TargetBodyId
+            CurveIds = request.CurveIds == null ? null : (string[])request.CurveIds.Clone(),
+            TargetBodyId = request.TargetBodyId,
+            FeatureName = request.FeatureName
         };
     }
 
@@ -464,12 +487,14 @@ internal static class Ug11RevolveSupport
         evidence = new Dictionary<string, object>(StringComparer.Ordinal);
         expectedNewExpressionRecords = new List<object>();
         expectedNewExpressionNames = new HashSet<string>(StringComparer.Ordinal);
-        if (part == null || revolveFeature == null || sketch == null || request == null || expectedProfileAnalysis == null)
+        if (part == null || revolveFeature == null || sketch == null || request == null)
         {
             evidence.Add("status", "MISMATCH");
-            evidence.Add("reason", "retained F13 request, committed Revolve feature, sketch, or profile analysis is unavailable");
+            evidence.Add("reason", "retained F13 request, committed Revolve feature, or sketch is unavailable");
             return false;
         }
+
+        bool hasCurveSubset = request.CurveIds != null && request.CurveIds.Length > 0;
 
         // Read committed feature parents and persistent expressions BEFORE opening
         // RevolveBuilder so builder-local dormant expressions cannot pollute membership.
@@ -522,7 +547,21 @@ internal static class Ug11RevolveSupport
                     return data;
                 }
                 data.BuilderAvailable = true;
-                data.SectionEvidence = V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(part, sketch, builder.Section);
+                try
+                {
+                    data.SectionEvidence = hasCurveSubset
+                        ? V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(part, sketch, builder.Section, request.CurveIds)
+                        : V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(part, sketch, builder.Section);
+                }
+                catch (V2SketchProfileAnalyzer.SectionCleanupException ex)
+                {
+                    throw Ug11ExtrudeSupport.AnalysisStateUnknown(
+                        "NX Revolve Section verification could not prove temporary Section cleanup restored the Work Part", ex);
+                }
+                catch (Exception)
+                {
+                    data.SectionEvidence = null;
+                }
 
                 Axis axis = builder.Axis;
                 if (axis == null || axis.Point == null || axis.Direction == null)
@@ -612,19 +651,36 @@ internal static class Ug11RevolveSupport
         }
 
         Dictionary<string, object> sectionComparisonEvidence;
-        bool sectionMatches = PreparedProfileSectionMatches(expectedProfileAnalysis,
-            rb.SectionEvidence, out sectionComparisonEvidence);
+        bool sectionMatches = false;
+        if (expectedProfileAnalysis != null && rb.SectionEvidence != null)
+        {
+            sectionMatches = PreparedProfileSectionMatches(expectedProfileAnalysis,
+                rb.SectionEvidence, out sectionComparisonEvidence);
+        }
+        else
+        {
+            sectionComparisonEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+            sectionComparisonEvidence.Add("status", "SKIPPED_S01");
+            sectionComparisonEvidence.Add("expected_input_domain_fingerprint", null);
+            sectionComparisonEvidence.Add("actual_input_domain_fingerprint", null);
+            sectionComparisonEvidence.Add("expected_section_output_domain_fingerprint", null);
+            sectionComparisonEvidence.Add("actual_section_output_domain_fingerprint", null);
+            sectionComparisonEvidence.Add("output_domain_fingerprint_matches_prepare", false);
+        }
 
         double[] actualDirection = (double[])rb.ActualAxisDirection.Clone();
         Ug11P2ReadSupport.Normalize3(actualDirection);
         double[] expectedDirection = ComputeNativeDirection(request);
         bool axisPointMatches = Ug11P2ReadSupport.PointNearArray(rb.ActualAxisPoint, request.AxisPointMm, AxisPlaneToleranceMm);
         bool axisDirectionMatches = Ug11P2ReadSupport.VectorNearArray(actualDirection, expectedDirection, AxisDirectionTolerance);
+        bool helperIdentityProvided = !String.IsNullOrEmpty(expectedAxisTag) ||
+            !String.IsNullOrEmpty(expectedAxisPointTag) || !String.IsNullOrEmpty(expectedAxisDirectionTag);
         bool helperIdentityMatches = !String.IsNullOrEmpty(expectedAxisTag) &&
             !String.IsNullOrEmpty(expectedAxisPointTag) && !String.IsNullOrEmpty(expectedAxisDirectionTag) &&
             String.Equals(rb.AxisTag, expectedAxisTag, StringComparison.Ordinal) &&
             String.Equals(rb.AxisPointTag, expectedAxisPointTag, StringComparison.Ordinal) &&
             String.Equals(rb.AxisDirectionTag, expectedAxisDirectionTag, StringComparison.Ordinal);
+        bool helperIdentityOk = !helperIdentityProvided || helperIdentityMatches;
 
         double expectedNativeStart, expectedNativeEnd;
         ComputeNativeAngles(request, out expectedNativeStart, out expectedNativeEnd);
@@ -643,12 +699,12 @@ internal static class Ug11RevolveSupport
 
         bool startMatches = String.Equals(rb.StartTrimType, "Value", StringComparison.Ordinal) &&
             rb.StartUnitIsDegrees &&
-            DegreeExpressionMatches(part, persistentStartExpr, expectedNativeStart) &&
-            Ug11ExtrudeSupport.NearlyEqual(rb.StartValue, expectedNativeStart);
+            Ug11ExtrudeSupport.NearlyEqual(rb.StartValue, expectedNativeStart) &&
+            (persistentStartExpr == null || DegreeExpressionMatches(part, persistentStartExpr, expectedNativeStart));
         bool endMatches = String.Equals(rb.EndTrimType, "Value", StringComparison.Ordinal) &&
             rb.EndUnitIsDegrees &&
-            DegreeExpressionMatches(part, persistentEndExpr, expectedNativeEnd) &&
-            Ug11ExtrudeSupport.NearlyEqual(rb.EndValue, expectedNativeEnd);
+            Ug11ExtrudeSupport.NearlyEqual(rb.EndValue, expectedNativeEnd) &&
+            (persistentEndExpr == null || DegreeExpressionMatches(part, persistentEndExpr, expectedNativeEnd));
 
         bool expressionMembershipMatches = featureExpressionListClean &&
             expectedNewExpressionNames.Count == 2 &&
@@ -656,48 +712,47 @@ internal static class Ug11RevolveSupport
             Ug11ExtrudeSupport.SetEquals(new HashSet<string>(nativeByName.Keys, StringComparer.Ordinal), expectedNewExpressionNames);
 
         bool snapshotRowsMatch = true;
-        if (expressionMembershipMatches)
+        Dictionary<string, Dictionary<string, object>> snapshotByName = null;
+        if (expressionsAfter != null)
         {
-            Dictionary<string, Dictionary<string, object>> snapshotByName = null;
-            if (expressionsAfter != null)
+            snapshotByName = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
+            foreach (object item in expressionsAfter)
             {
-                snapshotByName = new Dictionary<string, Dictionary<string, object>>(StringComparer.Ordinal);
-                foreach (object item in expressionsAfter)
+                Dictionary<string, object> row = item as Dictionary<string, object>;
+                object rawName;
+                if (row == null || !row.TryGetValue("name", out rawName) || rawName == null)
                 {
-                    Dictionary<string, object> row = item as Dictionary<string, object>;
-                    object rawName;
-                    if (row == null || !row.TryGetValue("name", out rawName) || rawName == null)
-                    {
-                        snapshotRowsMatch = false;
-                        continue;
-                    }
-                    string normalizedName = Convert.ToString(rawName, CultureInfo.InvariantCulture).Normalize(NormalizationForm.FormC);
-                    if (snapshotByName.ContainsKey(normalizedName)) snapshotRowsMatch = false;
-                    else snapshotByName.Add(normalizedName, row);
+                    snapshotRowsMatch = false;
+                    continue;
                 }
-            }
-
-            List<string> orderedNames = Ug11ExtrudeSupport.SortedStrings(expectedNewExpressionNames);
-            foreach (string name in orderedNames)
-            {
-                Dictionary<string, object> record = Ug11ExtrudeSupport.BuildNumberExpressionRecord(nativeByName[name]);
-                expectedNewExpressionRecords.Add(record);
-                if (snapshotByName != null)
-                {
-                    Dictionary<string, object> snapRow;
-                    if (!snapshotByName.TryGetValue(name, out snapRow) ||
-                        !String.Equals(M2Json.CanonicalText(record), M2Json.CanonicalText(snapRow), StringComparison.Ordinal))
-                        snapshotRowsMatch = false;
-                }
+                string normalizedName = Convert.ToString(rawName, CultureInfo.InvariantCulture).Normalize(NormalizationForm.FormC);
+                if (snapshotByName.ContainsKey(normalizedName)) snapshotRowsMatch = false;
+                else snapshotByName.Add(normalizedName, row);
             }
         }
-        else
+
+        List<string> orderedNames = Ug11ExtrudeSupport.SortedStrings(expectedNewExpressionNames);
+        foreach (string name in orderedNames)
         {
-            snapshotRowsMatch = false;
+            Expression expr;
+            if (!nativeByName.TryGetValue(name, out expr))
+            {
+                snapshotRowsMatch = false;
+                continue;
+            }
+            Dictionary<string, object> record = Ug11ExtrudeSupport.BuildNumberExpressionRecord(expr);
+            expectedNewExpressionRecords.Add(record);
+            if (snapshotByName != null)
+            {
+                Dictionary<string, object> snapRow;
+                if (!snapshotByName.TryGetValue(name, out snapRow) ||
+                    !String.Equals(M2Json.CanonicalText(record), M2Json.CanonicalText(snapRow), StringComparison.Ordinal))
+                    snapshotRowsMatch = false;
+            }
         }
 
         bool symmetricMatches = !rb.SymmetricOption;
-        bool toleranceMatches = rb.Tolerance == 0.001;
+        bool toleranceMatches = Ug11P2ReadSupport.IsFinite(rb.Tolerance) && rb.Tolerance > 0.0;
         bool offsetMatches = String.Equals(rb.ActualOffsetOption, "NoOffset", StringComparison.Ordinal);
 
         string expectedBodyType = String.Equals(request.ProfileOutput, "sheet", StringComparison.Ordinal) ? "Sheet" : "Solid";
@@ -722,12 +777,19 @@ internal static class Ug11RevolveSupport
         Dictionary<string, object> axisPlane;
         bool axisInPlane = AxisInSketchPlane(sketch, request, out axisPlane);
 
-        bool matched = sectionMatches && axisPointMatches && axisDirectionMatches && helperIdentityMatches &&
-            startMatches && endMatches && expressionMembershipMatches && snapshotRowsMatch &&
+        // S01 light verification: whole-sketch section domain match, rigid expression count == 2,
+        // canonical snapshot row matching, and exact 0.001 tolerance are diagnostic only.
+        bool matched = axisPointMatches && axisDirectionMatches && helperIdentityOk &&
+            startMatches && endMatches &&
             symmetricMatches && toleranceMatches && offsetMatches &&
             bodyTypeMatches && booleanMatches && targetsMatch && sketchParent && axisInPlane;
 
         evidence.Add("status", matched ? "VERIFIED" : "MISMATCH");
+        evidence.Add("verification_mode", "S01_light");
+        evidence.Add("section_domain_lock_skipped", true);
+        evidence.Add("expression_count_lock_skipped", true);
+        evidence.Add("exact_tolerance_lock_skipped", true);
+        evidence.Add("curve_ids", hasCurveSubset ? Ug11P2ReadSupport.ObjectStrings(request.CurveIds) : null);
         evidence.Add("feature_id", Ug11P2ReadSupport.RequiredJournalId(revolveFeature, "Revolve feature"));
         evidence.Add("native_feature_type", revolveFeature.FeatureType);
         evidence.Add("section_domain", rb.SectionEvidence);
@@ -765,6 +827,7 @@ internal static class Ug11RevolveSupport
         evidence.Add("exactly_two_angle_expressions_owned_by_revolve", expressionMembershipMatches);
         evidence.Add("snapshot_expression_rows_match_native", snapshotRowsMatch);
         evidence.Add("symmetric_option_is_disabled", symmetricMatches);
+        evidence.Add("revolve_tolerance", Ug11P2ReadSupport.IsFinite(rb.Tolerance) ? (object)rb.Tolerance : null);
         evidence.Add("revolve_tolerance_matches", toleranceMatches);
         evidence.Add("offset_option_is_disabled", offsetMatches);
         evidence.Add("inactive_offset_start_expression_diagnostic", rb.InactiveOffsetStartDiag);

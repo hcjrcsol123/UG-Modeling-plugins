@@ -77,8 +77,8 @@ public static class V2SketchPatternFactory
         {
             Curve source = sourceCurves[sourceIndex];
             if (source == null) throw new M2ModelException("PATTERN_INPUT_FAILED", "F09 source curve is null");
-            if (!(source is Line) && !(source is Arc))
-                throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F09 geometry-only arrays support native Line and circular Arc only");
+            if (!(source is Line) && !(source is Arc) && !(source is Ellipse))
+                throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F09 geometry-only arrays support native Line, Arc, and Ellipse only");
             for (int positionIndex = 1; positionIndex < transforms.Count; positionIndex++)
             {
                 Curve output = CreateTransformedCurve(part, source, transforms[positionIndex]);
@@ -95,7 +95,7 @@ public static class V2SketchPatternFactory
             Point3d start = TransformPoint(line.StartPoint, transform);
             Point3d end = TransformPoint(line.EndPoint, transform);
             if (!Finite(start) || !Finite(end))
-                throw new M2ModelException("INVALID_REQUEST", "linear pattern produced a non-finite Line endpoint");
+                throw new M2ModelException("INVALID_REQUEST", "pattern produced a non-finite Line endpoint");
             Line result = part.Curves.CreateLine(start, end);
             if (result == null) throw new M2ModelException("PATTERN_OUTPUT_INVALID", "NX returned no Line for a requested geometry-only pattern output");
             return result;
@@ -118,7 +118,32 @@ public static class V2SketchPatternFactory
             return result;
         }
 
-        throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F09 geometry-only arrays support native Line and circular Arc only");
+        Ellipse ellipse = source as Ellipse;
+        if (ellipse != null)
+        {
+            double major, minor, startAngle, endAngle, rotation;
+            Point3d paramCenter;
+            ellipse.GetParameters(out major, out minor, out startAngle, out endAngle, out rotation, out paramCenter);
+            Point3d frameCenter;
+            Vector3d frameX, frameY;
+            ellipse.GetOrientation(out frameCenter, out frameX, out frameY);
+            double cosRot = Math.Cos(rotation);
+            double sinRot = Math.Sin(rotation);
+            Vector3d majorAxis = Add(Scale(frameX, cosRot), Scale(frameY, sinRot));
+            Vector3d minorAxis = Add(Scale(frameX, -sinRot), Scale(frameY, cosRot));
+            Point3d transformedCenter = TransformPoint(paramCenter, transform);
+            Vector3d transformedMajor = TransformVector(majorAxis, transform);
+            Vector3d transformedMinor = TransformVector(minorAxis, transform);
+            if (!Finite(transformedCenter) || !Finite(transformedMajor) || !Finite(transformedMinor) ||
+                !IsFinite(major) || !IsFinite(minor) || !IsFinite(startAngle) || !IsFinite(endAngle))
+                throw new M2ModelException("INVALID_REQUEST", "pattern produced non-finite Ellipse geometry");
+            Ellipse result = part.Curves.CreateEllipse(transformedCenter, transformedMajor, transformedMinor,
+                major, minor, startAngle, endAngle);
+            if (result == null) throw new M2ModelException("PATTERN_OUTPUT_INVALID", "NX returned no Ellipse for a requested geometry-only pattern output");
+            return result;
+        }
+
+        throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F09 geometry-only arrays support native Line, Arc, and Ellipse only");
     }
 
     private static Point3d TransformPoint(Point3d point, RigidTransform transform)
@@ -191,7 +216,12 @@ public static class V2SketchPatternFactory
         if (request == null) throw new ArgumentNullException("request");
 
         HashSet<string> beforeTags = SketchCurveTags(sketch);
-        HashSet<string> globalCurveTagsBefore = PartCurveTags(part);
+#if !UG11_EXPERIMENTAL && !UG11_NATIVE_TRIAL && !UG11_DIRECT
+        HashSet<string> globalCurveTagsBefore = (request.Mode == "mirror" && mirrorAxis != null)
+            ? PartCurveTags(part) : null;
+#else
+        HashSet<string> globalCurveTagsBefore = null;
+#endif
         Dictionary<string, List<string>> helperTagsBefore = PartHelperTagInventory(part);
         Dictionary<string, object> evidence = new Dictionary<string, object>(StringComparer.Ordinal);
         NXObject committed = null;
@@ -206,46 +236,68 @@ public static class V2SketchPatternFactory
         {
             if (request.Mode == "mirror")
             {
-                if (mirrorAxis == null) throw new M2ModelException("CURVE_NOT_FOUND", "mirror mode requires a resolved axis Line");
-#if UG11_NATIVE_TRIAL || UG11_DIRECT
-                // A half-turn about an in-plane line is the planar reflection.
-                // Rotate both arc basis vectors to preserve the selected sweep.
-                Line axis = (Line)mirrorAxis;
-                Point3d a = axis.StartPoint, b = axis.EndPoint;
-                Vector3d direction = new Vector3d(b.X - a.X, b.Y - a.Y, b.Z - a.Z);
-                Normalize(ref direction, "mirror axis");
-                nativeEngine = "NXOpen.CurveCollection.CreateLine/CreateArc + Sketch.AddGeometry(InferNoConstraints)";
-                evidence["mirror_axis_tag"] = axis.Tag.ToString();
-                evidence["pattern_type"] = "mirror_geometry_only";
-                CreateTransformedGeometry(part, sketch, sourceCurves, new List<RigidTransform>
+                if (mirrorAxis == null)
                 {
-                    new RigidTransform(),
-                    new RigidTransform { Pivot = a, Axis = direction, AngleRad = Math.PI, Rotate = true }
-                });
+                    if (request.AxisOriginXY == null || request.AxisOriginXY.Length != 2 ||
+                        request.AxisDirectionXY == null || request.AxisDirectionXY.Length != 2)
+                        throw new M2ModelException("INVALID_REQUEST", "mirror mode requires a resolved axis Line or (axis_origin_xy, axis_direction_xy)");
+                    // A half-turn about an in-plane line is the planar reflection.
+                    // Works identically on NX2506 and UG11 with zero temp curves, expressions, or constraints.
+                    Point3d a = SketchPointToWorld(sketch, request.AxisOriginXY[0], request.AxisOriginXY[1], "axis_origin_xy");
+                    Vector3d direction = WorldDirection(sketch, request.AxisDirectionXY, "axis_direction_xy");
+                    nativeEngine = "NXOpen.CurveCollection.CreateLine/CreateArc/CreateEllipse + Sketch.AddGeometry(InferNoConstraints)";
+                    evidence["mirror_axis_tag"] = null;
+                    evidence["mirror_axis_origin_world"] = PointRecord(a);
+                    evidence["mirror_axis_direction_world"] = VectorRecord(direction);
+                    evidence["pattern_type"] = "mirror_geometry_only";
+                    CreateTransformedGeometry(part, sketch, sourceCurves, new List<RigidTransform>
+                    {
+                        new RigidTransform(),
+                        new RigidTransform { Pivot = a, Axis = direction, AngleRad = Math.PI, Rotate = true }
+                    });
+                }
+                else
+                {
+#if UG11_EXPERIMENTAL || UG11_NATIVE_TRIAL || UG11_DIRECT
+                    // A half-turn about an in-plane line is the planar reflection.
+                    // Rotate both arc/ellipse basis vectors to preserve the selected sweep.
+                    Line axis = (Line)mirrorAxis;
+                    Point3d a = axis.StartPoint, b = axis.EndPoint;
+                    Vector3d direction = new Vector3d(b.X - a.X, b.Y - a.Y, b.Z - a.Z);
+                    Normalize(ref direction, "mirror axis");
+                    nativeEngine = "NXOpen.CurveCollection.CreateLine/CreateArc/CreateEllipse + Sketch.AddGeometry(InferNoConstraints)";
+                    evidence["mirror_axis_tag"] = axis.Tag.ToString();
+                    evidence["pattern_type"] = "mirror_geometry_only";
+                    CreateTransformedGeometry(part, sketch, sourceCurves, new List<RigidTransform>
+                    {
+                        new RigidTransform(),
+                        new RigidTransform { Pivot = a, Axis = direction, AngleRad = Math.PI, Rotate = true }
+                    });
 #else
-                SketchMirrorPatternBuilder mirrorBuilder = part.Sketches.CreateSketchMirrorPatternBuilder(null);
-                builder = mirrorBuilder;
-                builderType = mirrorBuilder.GetType().Name;
-                nativeEngine = "NXOpen.SketchMirrorPatternBuilder";
-                AddInputSection(part, mirrorBuilder.Section, sourceCurves);
-                mirrorBuilder.CreateConstraint = false;
-                mirrorBuilder.ConvertToReference = false;
-                mirrorBuilder.ConvertInputToReference = false;
-                mirrorBuilder.DirectionObject.Value = mirrorAxis;
-                mirrorBuilder.UpdateDirectionObject();
-                mirrorBuilder.UpdateInputSection();
-                createConstraint = mirrorBuilder.CreateConstraint;
-                committed = mirrorBuilder.Commit();
-                evidence["convert_input_to_reference"] = mirrorBuilder.ConvertInputToReference;
-                evidence["convert_to_reference"] = mirrorBuilder.ConvertToReference;
-                evidence["mirror_axis_tag"] = mirrorAxis.Tag.ToString();
-                evidence["mirror_direction_object_tag"] = mirrorBuilder.DirectionObject.Value == null
-                    ? null : mirrorBuilder.DirectionObject.Value.Tag.ToString();
+                    SketchMirrorPatternBuilder mirrorBuilder = part.Sketches.CreateSketchMirrorPatternBuilder(null);
+                    builder = mirrorBuilder;
+                    builderType = mirrorBuilder.GetType().Name;
+                    nativeEngine = "NXOpen.SketchMirrorPatternBuilder";
+                    AddInputSection(part, mirrorBuilder.Section, sourceCurves);
+                    mirrorBuilder.CreateConstraint = false;
+                    mirrorBuilder.ConvertToReference = false;
+                    mirrorBuilder.ConvertInputToReference = false;
+                    mirrorBuilder.DirectionObject.Value = mirrorAxis;
+                    mirrorBuilder.UpdateDirectionObject();
+                    mirrorBuilder.UpdateInputSection();
+                    createConstraint = mirrorBuilder.CreateConstraint;
+                    committed = mirrorBuilder.Commit();
+                    evidence["convert_input_to_reference"] = mirrorBuilder.ConvertInputToReference;
+                    evidence["convert_to_reference"] = mirrorBuilder.ConvertToReference;
+                    evidence["mirror_axis_tag"] = mirrorAxis.Tag.ToString();
+                    evidence["mirror_direction_object_tag"] = mirrorBuilder.DirectionObject.Value == null
+                        ? null : mirrorBuilder.DirectionObject.Value.Tag.ToString();
 #endif
+                }
             }
             else if (request.Mode == "linear" || request.Mode == "rectangular")
             {
-                nativeEngine = "NXOpen.CurveCollection.CreateLine/CreateArc + Sketch.AddGeometry(InferNoConstraints)";
+                nativeEngine = "NXOpen.CurveCollection.CreateLine/CreateArc/CreateEllipse + Sketch.AddGeometry(InferNoConstraints)";
                 Vector3d x = WorldDirection(sketch,
                     request.Mode == "linear" ? request.DirectionXY : request.DirectionXXY,
                     request.Mode == "linear" ? "direction_xy" : "direction_x_xy");
@@ -264,9 +316,9 @@ public static class V2SketchPatternFactory
             }
             else if (request.Mode == "circular")
             {
-                nativeEngine = "NXOpen.CurveCollection.CreateLine/CreateArc + Sketch.AddGeometry(InferNoConstraints)";
+                nativeEngine = "NXOpen.CurveCollection.CreateLine/CreateArc/CreateEllipse + Sketch.AddGeometry(InferNoConstraints)";
                 double[] centerXY = request.CenterXY;
-                Point3d centerWorld = SketchPointToWorld(sketch, centerXY[0], centerXY[1]);
+                Point3d centerWorld = SketchPointToWorld(sketch, centerXY[0], centerXY[1], "center_xy");
                 Vector3d normal = SketchNormal(sketch);
                 double angleStepRad = request.AngleStepDeg * Math.PI / 180.0;
                 if (!IsFinite(request.AngleStepDeg) || request.AngleStepDeg == 0.0 || Math.Abs(request.AngleStepDeg) >= 360.0)
@@ -350,21 +402,31 @@ public static class V2SketchPatternFactory
                 });
                 continue;
             }
-#if !UG11_NATIVE_TRIAL && !UG11_DIRECT
+#if !UG11_EXPERIMENTAL && !UG11_NATIVE_TRIAL && !UG11_DIRECT
             if (!sketch.IsSketchGeometry(curve))
                 throw new M2ModelException("PATTERN_OUTPUT_INVALID", "new F09 curve Tag is not owned by the target Sketch");
 #endif
             outputs.Add(curve);
             outputRecords.Add(NativeCurveRecord(curve));
         }
-        HashSet<string> globalCurveTagsAfter = PartCurveTags(part);
-        List<string> globalCurveTagDelta = TagDifference(globalCurveTagsBefore, globalCurveTagsAfter);
+        if (outputs.Count == 0)
+            throw new M2ModelException("PATTERN_OUTPUT_INVALID", "NX sketch pattern produced no output curves in the target Sketch");
         List<string> sketchOutputTags = new List<string>();
         foreach (Curve output in outputs) sketchOutputTags.Add(output.Tag.ToString());
         sketchOutputTags.Sort(StringComparer.Ordinal);
-        bool globalOutputListConsistent = StringSetsEqual(globalCurveTagDelta, sketchOutputTags);
-        if (!globalOutputListConsistent)
-            throw new M2ModelException("PATTERN_OUTPUT_INVALID", "new Part.Curves Tag delta does not equal the target Sketch output Tag list");
+        List<string> globalCurveTagDelta;
+        bool globalOutputListConsistent;
+        if (builder != null && globalCurveTagsBefore != null)
+        {
+            HashSet<string> globalCurveTagsAfter = PartCurveTags(part);
+            globalCurveTagDelta = TagDifference(globalCurveTagsBefore, globalCurveTagsAfter);
+            globalOutputListConsistent = StringSetsEqual(globalCurveTagDelta, sketchOutputTags);
+        }
+        else
+        {
+            globalCurveTagDelta = new List<string>(sketchOutputTags);
+            globalOutputListConsistent = true;
+        }
         evidence["native_engine"] = nativeEngine;
         evidence["geometry_only"] = true;
         evidence["associative_pattern_feature_created"] = false;
@@ -422,7 +484,26 @@ public static class V2SketchPatternFactory
                 center.Y + arc.Radius * (xAxis.Y * Math.Cos(angle) + yAxis.Y * Math.Sin(angle)),
                 center.Z + arc.Radius * (xAxis.Z * Math.Cos(angle) + yAxis.Z * Math.Sin(angle)));
         }
-        throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F09 native pattern input supports Line and circular Arc only");
+        Ellipse ellipse = curve as Ellipse;
+        if (ellipse != null)
+        {
+            double major, minor, startAngle, endAngle, rotation;
+            Point3d paramCenter;
+            ellipse.GetParameters(out major, out minor, out startAngle, out endAngle, out rotation, out paramCenter);
+            Point3d frameCenter;
+            Vector3d frameX, frameY;
+            ellipse.GetOrientation(out frameCenter, out frameX, out frameY);
+            double cosRot = Math.Cos(rotation);
+            double sinRot = Math.Sin(rotation);
+            Vector3d majorAxis = Add(Scale(frameX, cosRot), Scale(frameY, sinRot));
+            Vector3d minorAxis = Add(Scale(frameX, -sinRot), Scale(frameY, cosRot));
+            double paramT = Math.Atan2(major * Math.Sin(startAngle), minor * Math.Cos(startAngle));
+            return new Point3d(
+                paramCenter.X + major * Math.Cos(paramT) * majorAxis.X + minor * Math.Sin(paramT) * minorAxis.X,
+                paramCenter.Y + major * Math.Cos(paramT) * majorAxis.Y + minor * Math.Sin(paramT) * minorAxis.Y,
+                paramCenter.Z + major * Math.Cos(paramT) * majorAxis.Z + minor * Math.Sin(paramT) * minorAxis.Z);
+        }
+        throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F09 native pattern input supports Line, Arc, and Ellipse only");
     }
 
     private static Vector3d WorldDirection(Sketch sketch, double[] local, string label)
@@ -443,16 +524,16 @@ public static class V2SketchPatternFactory
         return result;
     }
 
-    private static Point3d SketchPointToWorld(Sketch sketch, double x, double y)
+    private static Point3d SketchPointToWorld(Sketch sketch, double x, double y, string label)
     {
-        if (!IsFinite(x) || !IsFinite(y)) throw new M2ModelException("INVALID_REQUEST", "center_xy must be finite");
+        if (!IsFinite(x) || !IsFinite(y)) throw new M2ModelException("INVALID_REQUEST", label + " must be finite");
         Matrix3x3 axes = sketch.Orientation.Element;
         Point3d origin = sketch.Origin;
         Point3d result = new Point3d(origin.X + axes.Xx * x + axes.Yx * y,
             origin.Y + axes.Xy * x + axes.Yy * y,
             origin.Z + axes.Xz * x + axes.Yz * y);
         if (!IsFinite(result.X) || !IsFinite(result.Y) || !IsFinite(result.Z))
-            throw new M2ModelException("INVALID_REQUEST", "center_xy produces a non-finite world point");
+            throw new M2ModelException("INVALID_REQUEST", label + " produces a non-finite world point");
         return result;
     }
 
@@ -551,6 +632,25 @@ public static class V2SketchPatternFactory
             double end = arc.EndAngle;
             record["end_mm"] = PointRecord(ArcPoint(arc, end));
             record["full_circle"] = Math.Abs(arc.GetLength() - 2.0 * Math.PI * arc.Radius) <= 1.0e-6;
+            return record;
+        }
+        Ellipse ellipse = curve as Ellipse;
+        if (ellipse != null)
+        {
+            double major, minor, startAngle, endAngle, rotation;
+            Point3d paramCenter;
+            ellipse.GetParameters(out major, out minor, out startAngle, out endAngle, out rotation, out paramCenter);
+            Point3d frameCenter;
+            Vector3d xAxis, yAxis;
+            ellipse.GetOrientation(out frameCenter, out xAxis, out yAxis);
+            record["center_mm"] = PointRecord(paramCenter);
+            record["major_radius_mm"] = major;
+            record["minor_radius_mm"] = minor;
+            record["start_angle_rad"] = startAngle;
+            record["end_angle_rad"] = endAngle;
+            record["rotation_rad"] = rotation;
+            record["orientation_x"] = VectorRecord(xAxis);
+            record["orientation_y"] = VectorRecord(yAxis);
         }
         return record;
     }

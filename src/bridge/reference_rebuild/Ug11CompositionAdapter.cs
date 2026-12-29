@@ -55,7 +55,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
             Dictionary<string, Feature> known = CompositionFeatures(part);
             bool marked = part.HasUserAttribute(V3CompositionArtifact, NXObject.AttributeType.String, 0);
             double beforeDistance, beforeAngle;
-            CompositionReadTolerances(out beforeDistance, out beforeAngle);
+            CompositionReadTolerances(part, out beforeDistance, out beforeAngle);
             HashSet<string> ids = new HashSet<string>(known.Keys, StringComparer.Ordinal);
             HashSet<string> live = new HashSet<string>(known.Where(item => CompositionActiveBodies(part, item.Value).Length != 0)
                 .Select(item => item.Key), StringComparer.Ordinal);
@@ -65,13 +65,13 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
             {
                 Dictionary<string, object> step = CompositionMap(item);
                 string id = CompositionString(step, "id");
-                if (!Regex.IsMatch(id, @"^[A-Za-z0-9_.-]{1,100}$") || !ids.Add(id)) throw CompositionInvalid("duplicate or invalid logical id " + id);
+                if (!Regex.IsMatch(id, @"\A[A-Za-z0-9_.-]{1,100}\z") || !ids.Add(id)) throw CompositionInvalid("duplicate or invalid logical id " + id);
                 string kind = CompositionString(step, "kind");
                 switch (kind)
                 {
                     case "expression":
                         string name = CompositionString(step, "name");
-                        if (!Regex.IsMatch(name, @"^[A-Za-z_][A-Za-z0-9_]{0,127}$") ||
+                        if (!Regex.IsMatch(name, @"\A[A-Za-z_][A-Za-z0-9_]{0,127}\z") ||
                             CompositionReservedExpressionNames.Contains(name) || expressions.Contains(name))
                             throw CompositionInvalid("duplicate or invalid expression name " + name);
                         CompositionFormula(step, "formula", expressions);
@@ -182,7 +182,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
                 return CompositionResult("UNCHANGED", binding.RevisionId, evidence, "NX_BUSY", "a sketch is active");
             Ug11WriteScope.Validate(state.Session, part);
             var before = Capture(binding, state);
-            CompositionReadTolerances(out currentDistance, out currentAngle);
+            CompositionReadTolerances(part, out currentDistance, out currentAngle);
             var beforeSnapshot = CanonicalUg11CompositionSnapshot(part, before);
             bool dirtyAfter = uf.Part.IsModified(part.Tag);
             if (dirtyAfter != dirtyBefore)
@@ -222,7 +222,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
             {
                 part.SetUserAttribute(V3CompositionArtifact, 0, "1", Update.Option.Now);
             }
-            CompositionReadTolerances(out currentDistance, out currentAngle);
+            CompositionReadTolerances(part, out currentDistance, out currentAngle);
             evidence["modeling_tolerances"] = CompositionToleranceEvidence(currentDistance, currentAngle,
                 plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance);
             if (!CompositionSameTolerance(currentDistance, plan.BeforeDistanceTolerance) ||
@@ -254,7 +254,8 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
                     changedBodies.Add(Ug11P2ReadSupport.RequiredJournalId(target, "composition target"));
                     if (!retain)
                         foreach (Body tool in tools) changedBodies.Add(Ug11P2ReadSupport.RequiredJournalId(tool, "composition tool"));
-                    feature = V3CompositionSolids.Boolean(part, CompositionString(step, "operation"), target, tools, false, retain);
+                    feature = V3CompositionSolids.Boolean(part, CompositionString(step, "operation"), target, tools, false, retain,
+                        plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance);
                     detail["input_feature_ids"] = new[] { Ug11P2ReadSupport.RequiredJournalId(source, "composition input") }.Concat(
                         CompositionList(step, "tools").Select(t => Ug11P2ReadSupport.RequiredJournalId(features[(string)t], "composition input"))).ToArray();
                     detail["retain_tools"] = retain;
@@ -277,7 +278,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
                 feature.SetUserAttribute(V3CompositionNode, 0, stepId, Update.Option.Now);
                 features.Add(stepId, feature);
                 detail["feature_id"] = Ug11P2ReadSupport.RequiredJournalId(feature, "composition feature");
-                detail["body_ids"] = ((BodyFeature)feature).GetBodies().Select(b => Ug11P2ReadSupport.RequiredJournalId(b, "composition output")).ToArray();
+                detail["body_ids"] = SimpleFeatureVerification.GetFeatureBodies(feature).Select(b => Ug11P2ReadSupport.RequiredJournalId(b, "composition output")).ToArray();
                 outputs.Add(stepId, detail);
             }
             int updateErrors = state.Session.UpdateManager.DoUpdate(mark);
@@ -286,7 +287,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
             SimpleFeatureVerification.RefreshViews(part);
             foreach (var pair in drivingDimBindings)
                 pair.Value["constraint_id"] = Ug11P2ReadSupport.RequiredJournalId(pair.Key, "driving radius");
-            CompositionReadTolerances(out currentDistance, out currentAngle);
+            CompositionReadTolerances(part, out currentDistance, out currentAngle);
             evidence["modeling_tolerances"] = CompositionToleranceEvidence(currentDistance, currentAngle,
                 plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance);
             if (!CompositionSameTolerance(currentDistance, plan.BeforeDistanceTolerance) ||
@@ -312,7 +313,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
             state.Session.UndoToMarkWithStatus(mark, "V3 composition rollback");
             int errors = state.Session.UpdateManager.DoUpdate(mark);
             SimpleFeatureVerification.RefreshViews(part);
-            CompositionReadTolerances(out currentDistance, out currentAngle);
+            CompositionReadTolerances(part, out currentDistance, out currentAngle);
             evidence["rollback_modeling_tolerances"] = CompositionToleranceEvidence(currentDistance, currentAngle,
                 plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance);
             bool same = errors == 0 && CompositionSameTolerance(currentDistance, plan.BeforeDistanceTolerance) &&
@@ -376,7 +377,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
                     (string)((Dictionary<string, object>)plan.Outputs[id])["feature_id"];
             });
             double distance, angle;
-            CompositionReadTolerances(out distance, out angle);
+            CompositionReadTolerances(state.Part, out distance, out angle);
             bool tolerancesMatch = CompositionSameTolerance(distance, plan.BeforeDistanceTolerance) &&
                 CompositionSameTolerance(angle, plan.BeforeAngleTolerance);
             bool same = idsMatch && tolerancesMatch &&
@@ -412,10 +413,9 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         }
     }
 
-    private static void CompositionReadTolerances(out double distance, out double angle)
+    private static void CompositionReadTolerances(Part part, out double distance, out double angle)
     {
-        UFSession.GetUFSession().Modl.AskDistanceTolerance(out distance);
-        UFSession.GetUFSession().Modl.AskAngleTolerance(out angle);
+        V3CompositionSolids.ReadPartModelingTolerances(part, out distance, out angle);
     }
 
     private static bool CompositionSameTolerance(double actual, double expected)
@@ -512,7 +512,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         Feature feature;
         if (kind == "extrude")
             feature = V3CompositionSolids.CreateExtrude(part, section, CompositionDirection(step["direction"]),
-                limits[0], limits[1], startFormula, endFormula);
+                limits[0], limits[1], startFormula, endFormula, distanceToleranceMm, angleToleranceDeg);
         else
         {
             NXOpen.Point[] axisPoints = step.ContainsKey("axis_points_expressions") && step["axis_points_expressions"] != null
@@ -522,7 +522,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
                 : new NXOpen.Point[2];
             feature = V3CompositionSolids.CreateRevolve(part, section, CompositionPoint(step["axis_point"]),
                 CompositionDirection(step["axis_direction"]), limits[0], limits[1], startFormula, endFormula,
-                axisPoints[0], axisPoints[1]);
+                axisPoints[0], axisPoints[1], distanceToleranceMm, angleToleranceDeg);
         }
         detail["native_limits"] = V3CompositionSolids.ReadLimits(part, feature);
         return feature;
@@ -689,7 +689,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
     {
         if (feature.HasUserAttribute(V3CompositionConsumed, NXObject.AttributeType.String, 0)) return new Body[0];
         HashSet<Tag> live = new HashSet<Tag>(part.Bodies.ToArray().Select(b => b.Tag));
-        return ((BodyFeature)feature).GetBodies().Where(b => b.IsSolidBody && live.Contains(b.Tag)).ToArray();
+        return SimpleFeatureVerification.GetFeatureBodies(feature).Where(b => b.IsSolidBody && live.Contains(b.Tag)).ToArray();
     }
 
     private sealed class CompositionSnapshot
@@ -989,15 +989,29 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
     private static void CompositionFormula(Dictionary<string, object> data, string key, HashSet<string> expressions)
     {
         string formula = CompositionString(data, key);
-        if (!Regex.IsMatch(formula, @"^[A-Za-z0-9_().+*/^ -]{1,200}$"))
+        if (!Regex.IsMatch(formula, @"\A[A-Za-z0-9_().+*/^ -]{1,200}\z"))
             throw CompositionInvalid("composition formula contains unsupported syntax");
         var functions = new HashSet<string>(new[] { "sin", "cos", "tan", "sqrt" }, StringComparer.Ordinal);
-        foreach (Match match in Regex.Matches(formula, @"(?<![A-Za-z0-9_])[A-Za-z_][A-Za-z0-9_]*"))
+        foreach (Match match in Regex.Matches(formula, @"[A-Za-z_][A-Za-z0-9_]*"))
         {
-            bool function = formula.Substring(match.Index + match.Length).TrimStart().StartsWith("(");
+            bool function = formula.Substring(match.Index + match.Length).TrimStart().StartsWith("(", StringComparison.Ordinal);
+            if (IsCompositionExponentToken(formula, match, function)) continue;
             if (function ? !functions.Contains(match.Value) : !expressions.Contains(match.Value))
                 throw CompositionInvalid("unsupported composition formula operand " + match.Value);
         }
+    }
+
+    private static bool IsCompositionExponentToken(string formula, Match match, bool isFunction)
+    {
+        if (isFunction || match.Index == 0) return false;
+        char prev = formula[match.Index - 1];
+        if (prev < '0' || prev > '9') return false;
+        if (Regex.IsMatch(match.Value, @"\A[eE][0-9]+\z")) return true;
+        if (match.Value != "e" && match.Value != "E") return false;
+        int next = match.Index + match.Length;
+        return next + 1 < formula.Length &&
+            (formula[next] == '+' || formula[next] == '-') &&
+            formula[next + 1] >= '0' && formula[next + 1] <= '9';
     }
 
     private static double CompositionNumber(object value)

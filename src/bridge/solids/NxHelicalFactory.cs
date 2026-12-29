@@ -886,10 +886,33 @@ public sealed partial class M2OpenModelAdapter
             (M7IsSweep(feature) && feature.HasUserAttribute(M7SweepAttribute, NXObject.AttributeType.String, -1)) ||
             feature.HasUserAttribute(M7BooleanAttribute, NXObject.AttributeType.String, -1);
     }
+    private static Dictionary<Tag, Dictionary<string, object>> CaptureM7FeatureDefinitionMap(Part work)
+    {
+        Dictionary<Tag, Dictionary<string, object>> map = new Dictionary<Tag, Dictionary<string, object>>();
+        Feature[] features = work.Features.GetFeatures();
+        if (features == null) return map;
+        foreach (Feature feature in features)
+            if (feature != null && M7HasNativeDefinition(feature))
+                map[feature.Tag] = CaptureM7FeatureDefinition(work, feature);
+        return map;
+    }
     private static List<object> CaptureM7NativeDefinitions(Part work)
     {
+        return CaptureM7NativeDefinitions(work, null);
+    }
+    private static List<object> CaptureM7NativeDefinitions(Part work,
+        Dictionary<Tag, Dictionary<string, object>> precomputed)
+    {
         List<Dictionary<string, object>> definitions = new List<Dictionary<string, object>>();
-        foreach (Feature feature in work.Features.GetFeatures()) if (M7HasNativeDefinition(feature)) definitions.Add(CaptureM7FeatureDefinition(work, feature));
+        foreach (Feature feature in work.Features.GetFeatures())
+        {
+            if (feature == null || !M7HasNativeDefinition(feature)) continue;
+            Dictionary<string, object> cached;
+            if (precomputed != null && precomputed.TryGetValue(feature.Tag, out cached))
+                definitions.Add((Dictionary<string, object>)DeepCloneValue(cached));
+            else
+                definitions.Add(CaptureM7FeatureDefinition(work, feature));
+        }
         // Include marked auxiliaries even when their sweep creation failed. Undo verification
         // must detect orphaned guides/sections as well as resulting native features.
         foreach (Curve curve in work.Curves.ToArray())

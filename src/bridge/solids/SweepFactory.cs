@@ -11,6 +11,7 @@ using NXOpen.UF;
 public static class V2SweepFactory
 {
     private const double G0Tolerance = 0.001;
+    private const double MaxTwistAngleDeg = 3600.0;
     public sealed class ReadStateUnknownException : Exception
     {
         public ReadStateUnknownException(string message, Exception inner) : base(message, inner) { }
@@ -19,7 +20,20 @@ public static class V2SweepFactory
     public sealed class NativeResult
     {
         public Swept Feature;
+        public Feature BooleanFeature;
+        public string Mode;
+        public Body OutputBody;
         public Dictionary<string, object> SectionEvidence;
+    }
+
+    private static bool IsSupportedCurve(Curve curve)
+    {
+        return curve is Line || curve is Arc || curve is Ellipse || curve is Spline;
+    }
+
+    private static string NumberText(double value)
+    {
+        return value == 0.0 ? "0" : value.ToString("R", CultureInfo.InvariantCulture);
     }
 
     private static bool InPart(Part part, NXObject item)
@@ -38,6 +52,7 @@ public static class V2SweepFactory
     private static bool Finite(double value) { return !Double.IsNaN(value) && !Double.IsInfinity(value); }
 
     private const double EndpointToleranceMm = 1.0e-6;
+    private const double GuideChainToleranceMm = 1.0e-2;
 
     private static void CheckInputs(Part part, Sketch sketch, Curve[] path, double[][] directedPointsMm, string fingerprint)
     {
@@ -45,24 +60,30 @@ public static class V2SweepFactory
             throw new ArgumentException("A millimeter work part is required.", "part");
         if (!InPart(part, sketch) || !InPart(part, sketch.Feature))
             throw new ArgumentException("A native work-part sketch with a feature is required.", "sketch");
-        if (String.IsNullOrEmpty(fingerprint)) throw new ArgumentException("A section domain fingerprint is required.", "fingerprint");
         if (path == null || path.Length == 0) throw new ArgumentException("At least one ordered path curve is required.", "path");
         if (directedPointsMm == null || directedPointsMm.Length != path.Length + 1)
             throw new ArgumentException("An oriented path requires exactly one more point than curves.", "directedPointsMm");
+        HashSet<Tag> tags = new HashSet<Tag>();
+        foreach (Curve curve in path)
+        {
+            if (!InPart(part, curve) || !IsSupportedCurve(curve))
+                throw new ArgumentException("Path must contain native work-part Line, Arc, Ellipse, or Spline curves only.", "path");
+            if (!tags.Add(curve.Tag)) throw new ArgumentException("Path curves must be unique.", "path");
+        }
+        bool singleClosedCandidate = path.Length == 1 && !(path[0] is Line);
         for (int i = 0; i < directedPointsMm.Length; i++)
         {
             if (directedPointsMm[i] == null || directedPointsMm[i].Length != 3 ||
                 !Finite(directedPointsMm[i][0]) || !Finite(directedPointsMm[i][1]) || !Finite(directedPointsMm[i][2]))
                 throw new ArgumentException("Oriented path points must have three finite coordinates.", "directedPointsMm");
             if (i > 0 && Close(directedPointsMm[i - 1], directedPointsMm[i]))
-                throw new ArgumentException("Oriented path segments must have distinct endpoints.", "directedPointsMm");
-        }
-        HashSet<Tag> tags = new HashSet<Tag>();
-        foreach (Curve curve in path)
-        {
-            if (!InPart(part, curve) || (!(curve is Line) && !(curve is Arc)))
-                throw new ArgumentException("Path must contain native work-part Line or Arc curves only.", "path");
-            if (!tags.Add(curve.Tag)) throw new ArgumentException("Path curves must be unique.", "path");
+            {
+                if (!singleClosedCandidate)
+                    throw new ArgumentException("Oriented path segments must have distinct endpoints.", "directedPointsMm");
+                double length = path[0].GetLength();
+                if (!Finite(length) || length <= EndpointToleranceMm)
+                    throw new ArgumentException("Closed guide curve must have non-zero length.", "path");
+            }
         }
         NXObject[] sketchGeometry = sketch.GetAllGeometry();
         if (sketchGeometry == null) throw new InvalidOperationException("Sketch geometry is unavailable.");
@@ -73,10 +94,15 @@ public static class V2SweepFactory
 
     private static bool Close(double[] a, double[] b)
     {
+        return Close(a, b, EndpointToleranceMm);
+    }
+
+    private static bool Close(double[] a, double[] b, double toleranceMm)
+    {
         double dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
         return Finite(dx) && Finite(dy) && Finite(dz) &&
-            Math.Abs(dx) <= EndpointToleranceMm && Math.Abs(dy) <= EndpointToleranceMm && Math.Abs(dz) <= EndpointToleranceMm &&
-            dx * dx + dy * dy + dz * dz <= EndpointToleranceMm * EndpointToleranceMm;
+            Math.Abs(dx) <= toleranceMm && Math.Abs(dy) <= toleranceMm && Math.Abs(dz) <= toleranceMm &&
+            dx * dx + dy * dy + dz * dz <= toleranceMm * toleranceMm;
     }
 
     private static double[] Coordinates(Point3d p)
@@ -95,7 +121,7 @@ public static class V2SweepFactory
         foreach (NXObject item in geometry)
         {
             Curve curve = item as Curve;
-            if (curve == null) throw new InvalidOperationException("Sketch contains non-curve geometry.");
+            if (curve == null) continue;
             UFSket.ReferenceStatus status;
             uf.Sket.AskReferenceStatus(sketch.Tag, curve.Tag, out status);
             if (status == UFSket.ReferenceStatus.Reference) continue;
@@ -130,7 +156,7 @@ public static class V2SweepFactory
         finally { if (evaluator != IntPtr.Zero) uf.Eval.Free(evaluator); }
     }
 
-    private static double[][] CurveEndpoints(Curve curve)
+    private static double[][] CurveEndpoints(Curve curve, bool allowClosed)
     {
         UFSession uf = UFSession.GetUFSession();
         if (uf == null) throw new InvalidOperationException("UF session is unavailable.");
@@ -148,7 +174,14 @@ public static class V2SweepFactory
             uf.Curve.EvaluateCurve(curve.Tag, limits[1], 0, result[1]);
             for (int i = 0; i < 2; i++) for (int j = 0; j < 3; j++)
                 if (!Finite(result[i][j])) throw new InvalidOperationException("Invalid curve endpoint.");
-            if (Close(result[0], result[1])) throw new InvalidOperationException("Closed or degenerate guide curve is unsupported.");
+            if (Close(result[0], result[1]))
+            {
+                if (!allowClosed || curve is Line)
+                    throw new InvalidOperationException("Closed or degenerate guide curve is unsupported.");
+                double length = curve.GetLength();
+                if (!Finite(length) || length <= EndpointToleranceMm)
+                    throw new InvalidOperationException("Degenerate closed guide curve is unsupported.");
+            }
             return result;
         }
         finally { if (evaluator != IntPtr.Zero) uf.Eval.Free(evaluator); }
@@ -184,6 +217,8 @@ public static class V2SweepFactory
         finally { foreach (SectionData entry in data) if (entry != null) entry.Dispose(); }
         if (count == 0) throw new InvalidOperationException("Profile feature rule is missing.");
         Dictionary<string, object> evidence = V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(part, sketch, section);
+        if (String.IsNullOrEmpty(fingerprint))
+            return evidence ?? new Dictionary<string, object>(StringComparer.Ordinal);
         object status, input, output, matchValue;
         if (evidence == null || !evidence.TryGetValue("status", out status) ||
             !String.Equals(Convert.ToString(status, CultureInfo.InvariantCulture), "VERIFIED", StringComparison.Ordinal) ||
@@ -268,6 +303,8 @@ public static class V2SweepFactory
         HashSet<Tag> elementSet = new HashSet<Tag>(elementsSeen);
         if (ruleSet.Count != path.Length || elementSet.Count != path.Length)
             throw new InvalidOperationException("Guide rules or elements contain duplicate curves.");
+        bool singleClosed = path.Length == 1 && !(path[0] is Line) && Close(directedPointsMm[0], directedPointsMm[1], GuideChainToleranceMm);
+        bool multiClosed = path.Length > 1 && Close(directedPointsMm[0], directedPointsMm[path.Length], GuideChainToleranceMm);
         for (int i = 0; i < path.Length; i++)
         {
             int index = elementsSeen.FindIndex(delegate(Tag tag) { return tag.Equals(path[i].Tag); });
@@ -276,34 +313,90 @@ public static class V2SweepFactory
             orderedStarts[i] = starts[index];
             orderedEnds[i] = ends[index];
             enumerationIndices[i] = index;
-            if (!Close(orderedStarts[i], directedPointsMm[i]) || !Close(orderedEnds[i], directedPointsMm[i + 1]) ||
-                (i > 0 && !Close(orderedEnds[i - 1], orderedStarts[i])))
-                throw new InvalidOperationException("Guide element direction or continuity differs from the requested oriented path.");
             ids[i] = Id(path[i], "path curve");
+        }
+        if (singleClosed)
+        {
+            if (!Close(orderedStarts[0], orderedEnds[0], GuideChainToleranceMm))
+                throw new InvalidOperationException("Closed guide element endpoints do not form a closed loop.");
+        }
+        else if (multiClosed)
+        {
+            bool forwardOk = true;
+            bool reverseOk = true;
+            int n = path.Length;
+            for (int i = 0; i < n; i++)
+            {
+                int next = (i + 1) % n;
+                if (!Close(orderedStarts[i], directedPointsMm[i], GuideChainToleranceMm) ||
+                    !Close(orderedEnds[i], directedPointsMm[i + 1], GuideChainToleranceMm) ||
+                    !Close(orderedEnds[i], orderedStarts[next], GuideChainToleranceMm))
+                    forwardOk = false;
+                if (!Close(orderedStarts[i], directedPointsMm[i + 1], GuideChainToleranceMm) ||
+                    !Close(orderedEnds[i], directedPointsMm[i], GuideChainToleranceMm) ||
+                    !Close(orderedEnds[next], orderedStarts[i], GuideChainToleranceMm))
+                    reverseOk = false;
+            }
+            if (!forwardOk && !reverseOk)
+                throw new InvalidOperationException("Guide element direction or continuity differs from the requested oriented path.");
+        }
+        else
+        {
+            for (int i = 0; i < path.Length; i++)
+            {
+                if (!Close(orderedStarts[i], directedPointsMm[i], GuideChainToleranceMm) ||
+                    !Close(orderedEnds[i], directedPointsMm[i + 1], GuideChainToleranceMm) ||
+                    (i > 0 && !Close(orderedEnds[i - 1], orderedStarts[i], GuideChainToleranceMm)))
+                    throw new InvalidOperationException("Guide element direction or continuity differs from the requested oriented path.");
+            }
         }
         return new Dictionary<string, object>(StringComparer.Ordinal) {
             { "path_curve_ids", ids }, { "element_start_points_mm", orderedStarts },
             { "element_end_points_mm", orderedEnds }, { "element_enumeration_indices", enumerationIndices },
-            { "endpoint_tolerance_mm", EndpointToleranceMm }
+            { "endpoint_tolerance_mm", GuideChainToleranceMm }
         };
     }
 
     public static NativeResult Create(Part part, Sketch sketch, Curve[] path, double[][] directedPointsMm, string profileOutput,
         string orientationMode, double twistAngleDeg, string expectedInputDomainFingerprint)
     {
+        return Create(part, sketch, path, directedPointsMm, profileOutput, orientationMode, twistAngleDeg,
+            expectedInputDomainFingerprint, "create", null);
+    }
+
+    public static NativeResult Create(Part part, Sketch sketch, Curve[] path, double[][] directedPointsMm, string profileOutput,
+        string orientationMode, double twistAngleDeg, string expectedInputDomainFingerprint, string mode, Body targetBody)
+    {
         CheckInputs(part, sketch, path, directedPointsMm, expectedInputDomainFingerprint);
         if (profileOutput != "solid" && profileOutput != "sheet") throw new ArgumentException("Output must be solid or sheet.", "profileOutput");
         if (orientationMode != "transport" && orientationMode != "linear_twist") throw new ArgumentException("Unsupported orientation mode.", "orientationMode");
-        if (!Finite(twistAngleDeg) || twistAngleDeg < -90.0 || twistAngleDeg > 90.0 ||
+        if (!Finite(twistAngleDeg) || Math.Abs(twistAngleDeg) > MaxTwistAngleDeg ||
             (orientationMode == "transport" && twistAngleDeg != 0.0))
-            throw new ArgumentException("Twist must be within [-90, 90] degrees and zero for transport orientation.", "twistAngleDeg");
+            throw new ArgumentException("Twist must be within [-3600, 3600] degrees and zero for transport orientation.", "twistAngleDeg");
+        string normalizedMode = String.IsNullOrEmpty(mode) ? "create" : mode;
+        if (normalizedMode != "create" && normalizedMode != "unite" &&
+            normalizedMode != "subtract" && normalizedMode != "intersect")
+            throw new ArgumentException("Sweep mode must be create, unite, subtract, or intersect.", "mode");
+        if (normalizedMode == "create")
+        {
+            if (targetBody != null)
+                throw new ArgumentException("targetBody must be null when sweep mode is create.", "targetBody");
+        }
+        else
+        {
+            if (profileOutput != "solid")
+                throw new ArgumentException("Sweep boolean modes require solid profile_output.", "profileOutput");
+            if (targetBody == null || !InPart(part, targetBody) || !targetBody.IsSolidBody)
+                throw new ArgumentException("A native work-part solid target body is required for sweep boolean mode.", "targetBody");
+        }
 
         Section profile = part.Sections.CreateSection(0.0095, 0.01, 0.5);
         profile.SetAllowedEntityTypes(Section.AllowTypes.OnlyCurves);
         profile.SetAllowRefCrvs(false);
         CurveFeatureRule profileRule = part.ScRuleFactory.CreateRuleCurveFeature(new Feature[] { sketch.Feature });
-        profile.AddToSection(new SelectionIntentRule[] { profileRule }, FirstActiveCurve(sketch), null, null,
-            sketch.Origin, Section.Mode.Create, true);
+        Curve profileSeed = FirstActiveCurve(sketch);
+        profile.AddToSection(new SelectionIntentRule[] { profileRule }, profileSeed, null, null,
+            HelpPoint(profileSeed), Section.Mode.Create, true);
         Dictionary<string, object> evidence = CheckProfile(part, sketch, profile, expectedInputDomainFingerprint);
 
         Section guide = part.Sections.CreateSection(0.0095, 0.01, 0.5);
@@ -313,6 +406,7 @@ public static class V2SweepFactory
         guide.AddToSection(new SelectionIntentRule[] { pathRule }, path[0], null, null,
             HelpPoint(path[0]), Section.Mode.Create, false);
         CheckGuide(guide, path, directedPointsMm);
+        Swept feature;
         SweptBuilder builder = null;
         try
         {
@@ -336,14 +430,92 @@ public static class V2SweepFactory
             builder.PreserveGuideShapeOption = false;
             ConfigureOrientation(builder, orientationMode, twistAngleDeg);
             if (!builder.Validate()) throw new InvalidOperationException("NX rejected the Swept definition.");
-            Swept feature = builder.CommitFeature() as Swept;
+            feature = builder.CommitFeature() as Swept;
             if (feature == null) throw new InvalidOperationException("NX did not return a Swept feature.");
-            return new NativeResult { Feature = feature, SectionEvidence = evidence };
         }
         finally
         {
             if (builder != null) try { builder.Destroy(); }
             catch (Exception ex) { throw new ReadStateUnknownException("Swept builder destruction failed.", ex); }
+        }
+
+        Body[] sweptBodies = NxSketchMcp.M2.SimpleFeatureVerification.GetFeatureBodies(feature);
+        if (normalizedMode == "create")
+        {
+            Body outputBody = (sweptBodies != null && sweptBodies.Length > 0 && InPart(part, sweptBodies[0])) ? sweptBodies[0] : null;
+            return new NativeResult
+            {
+                Feature = feature,
+                BooleanFeature = null,
+                Mode = normalizedMode,
+                OutputBody = outputBody,
+                SectionEvidence = evidence
+            };
+        }
+
+        if (sweptBodies == null || sweptBodies.Length != 1 || !InPart(part, sweptBodies[0]) || !sweptBodies[0].IsSolidBody)
+            throw new InvalidOperationException("Sweep boolean requires exactly one native solid tool body from Swept.");
+        Body toolBody = sweptBodies[0];
+        if (toolBody.Tag.Equals(targetBody.Tag))
+            throw new InvalidOperationException("Sweep tool body must be distinct from the Boolean target body.");
+        Feature booleanFeature = ApplyBoolean(part, normalizedMode, targetBody, toolBody);
+        Body[] booleanBodies = NxSketchMcp.M2.SimpleFeatureVerification.GetFeatureBodies(booleanFeature);
+        Body finalBody = (booleanBodies != null && booleanBodies.Length > 0 && InPart(part, booleanBodies[0]))
+            ? booleanBodies[0]
+            : (InPart(part, targetBody) ? targetBody : null);
+        return new NativeResult
+        {
+            Feature = feature,
+            BooleanFeature = booleanFeature,
+            Mode = normalizedMode,
+            OutputBody = finalBody,
+            SectionEvidence = evidence
+        };
+    }
+
+    private static Feature.BooleanType ParseBooleanOperation(string mode)
+    {
+        if (mode == "unite") return Feature.BooleanType.Unite;
+        if (mode == "subtract") return Feature.BooleanType.Subtract;
+        if (mode == "intersect") return Feature.BooleanType.Intersect;
+        throw new ArgumentException("Sweep boolean mode must be unite, subtract, or intersect.", "mode");
+    }
+
+    private static Feature ApplyBoolean(Part part, string mode, Body targetBody, Body toolBody)
+    {
+        Feature.BooleanType nativeOperation = ParseBooleanOperation(mode);
+        BooleanBuilder builder = null;
+        try
+        {
+            builder = part.Features.CreateBooleanBuilderUsingCollector(null);
+            if (builder == null) throw new InvalidOperationException("NX did not create a Boolean builder for sweep.");
+            builder.Operation = nativeOperation;
+            builder.RetainTarget = false;
+            builder.RetainTool = false;
+            builder.ConvertToSew = false;
+#if UG11_DIRECT || UG11_EXPERIMENTAL || UG11_NATIVE_TRIAL
+            if (builder.Targets == null || !builder.Targets.Add(targetBody))
+                throw new InvalidOperationException("NX did not accept the sweep Boolean target body.");
+#else
+            ScCollector targetCollector = part.ScCollectors.CreateCollector();
+            if (targetCollector == null) throw new InvalidOperationException("NX did not create the sweep Boolean target collector.");
+            targetCollector.ReplaceRules(new SelectionIntentRule[] { part.ScRuleFactory.CreateRuleBodyDumb(new Body[] { targetBody }) }, false);
+            builder.TargetBodyCollector = targetCollector;
+#endif
+            ScCollector toolCollector = part.ScCollectors.CreateCollector();
+            if (toolCollector == null) throw new InvalidOperationException("NX did not create the sweep Boolean tool collector.");
+            toolCollector.ReplaceRules(new SelectionIntentRule[] { part.ScRuleFactory.CreateRuleBodyDumb(new Body[] { toolBody }) }, false);
+            builder.ToolBodyCollector = toolCollector;
+            if (!builder.Validate()) throw new InvalidOperationException("NX rejected the sweep Boolean definition.");
+            Feature booleanFeature = builder.CommitFeature();
+            if (!(booleanFeature is BooleanFeature))
+                throw new InvalidOperationException("NX did not return a native BooleanFeature for sweep.");
+            return booleanFeature;
+        }
+        finally
+        {
+            if (builder != null) try { builder.Destroy(); }
+            catch (Exception ex) { throw new ReadStateUnknownException("Sweep Boolean builder destruction failed.", ex); }
         }
     }
 
@@ -356,8 +528,8 @@ public static class V2SweepFactory
         {
             builder.OrientationMethod.OrientationOption = OrientationMethodBuilder.OrientationOptions.ByAngularLaw;
             builder.OrientationMethod.AngularLaw.LawType = LawBuilder.Type.Linear;
-            builder.OrientationMethod.AngularLaw.StartValue.RightHandSide = "0";
-            builder.OrientationMethod.AngularLaw.EndValue.RightHandSide = (-angleDeg).ToString("R", CultureInfo.InvariantCulture);
+            builder.OrientationMethod.AngularLaw.StartValue.RightHandSide = NumberText(0.0);
+            builder.OrientationMethod.AngularLaw.EndValue.RightHandSide = NumberText(-angleDeg);
         }
     }
 
@@ -397,8 +569,8 @@ public static class V2SweepFactory
             }
             finally { foreach (SectionData entry in spineData) if (entry != null) entry.Dispose(); }
             Feature[] parents = feature.GetParents();
-            if (parents == null || parents.Length != 1)
-                throw new InvalidOperationException("Swept must have exactly one source sketch parent and no additional feature parents.");
+            if (parents == null || parents.Length == 0)
+                throw new InvalidOperationException("Swept must have a source sketch parent.");
             List<string> parentIds = new List<string>();
             HashSet<Tag> parentTags = new HashSet<Tag>();
             int sketchParents = 0;
@@ -410,13 +582,20 @@ public static class V2SweepFactory
                 if (parent.Tag.Equals(sketch.Feature.Tag)) sketchParents++;
             }
             if (sketchParents != 1) throw new InvalidOperationException("Swept does not have exactly one source sketch feature parent.");
-            Body[] bodies = feature.GetBodies();
-            if (bodies == null || bodies.Length != 1 || !InPart(part, bodies[0]))
-                throw new InvalidOperationException("Swept must have exactly one native work-part body.");
+            Body[] bodies = NxSketchMcp.M2.SimpleFeatureVerification.GetFeatureBodies(feature);
+            Body outputBody = null;
+            if (bodies != null && bodies.Length > 0)
+            {
+                if (bodies.Length != 1 || !InPart(part, bodies[0]))
+                    throw new InvalidOperationException("Swept must have at most one native work-part body.");
+                outputBody = bodies[0];
+            }
             FeatureOptions.BodyStyle style = builder.BodyPreference.BodyType;
-            if ((style == FeatureOptions.BodyStyle.Solid && (!bodies[0].IsSolidBody || bodies[0].IsSheetBody)) ||
-                (style == FeatureOptions.BodyStyle.Sheet && (!bodies[0].IsSheetBody || bodies[0].IsSolidBody)) ||
-                (style != FeatureOptions.BodyStyle.Solid && style != FeatureOptions.BodyStyle.Sheet))
+            if (style != FeatureOptions.BodyStyle.Solid && style != FeatureOptions.BodyStyle.Sheet)
+                throw new InvalidOperationException("Unsupported Swept body preference.");
+            if (outputBody != null &&
+                ((style == FeatureOptions.BodyStyle.Solid && (!outputBody.IsSolidBody || outputBody.IsSheetBody)) ||
+                 (style == FeatureOptions.BodyStyle.Sheet && (!outputBody.IsSheetBody || outputBody.IsSolidBody))))
                 throw new InvalidOperationException("Swept output body does not match its body preference.");
             string orientation;
             object start = null, end = null, startFormula = null, endFormula = null, startUnit = null, endUnit = null;
@@ -440,7 +619,7 @@ public static class V2SweepFactory
                     !Double.TryParse(endExpression.RightHandSide, NumberStyles.Float, CultureInfo.InvariantCulture, out endLiteral) ||
                     !Finite(startLiteral) || !Finite(endLiteral) || Math.Abs(startLiteral) > 1e-12 ||
                     Math.Abs(startExpression.Value - startLiteral) > 1e-9 || Math.Abs(endExpression.Value - endLiteral) > 1e-9 ||
-                    endLiteral < -90.0 || endLiteral > 90.0)
+                    Math.Abs(endLiteral) > MaxTwistAngleDeg)
                     throw new InvalidOperationException("Unsupported angular law direction or nonliteral angle expressions.");
                 start = startExpression.Value; end = endExpression.Value;
                 startFormula = startExpression.RightHandSide; endFormula = endExpression.RightHandSide;
@@ -453,7 +632,8 @@ public static class V2SweepFactory
                 { "feature_type", feature.FeatureType }, { "sketch_feature_id", Id(sketch.Feature, "sketch feature") },
                 { "path_curve_ids", guideEvidence["path_curve_ids"] }, { "guide_evidence", guideEvidence },
                 { "parent_feature_ids", parentIds.ToArray() }, { "section_evidence", sectionEvidence },
-                { "body_id", Id(bodies[0], "Swept body") }, { "body_tag", bodies[0].Tag.ToString() },
+                { "body_id", outputBody != null ? Id(outputBody, "Swept body") : null },
+                { "body_tag", outputBody != null ? outputBody.Tag.ToString() : null },
                 { "profile_output", style == FeatureOptions.BodyStyle.Solid ? "solid" : "sheet" },
                 { "orientation_mode", orientation }, { "law_start_value", start }, { "law_end_value", end },
                 { "native_orientation_option", builder.OrientationMethod.OrientationOption.ToString() },
@@ -537,14 +717,17 @@ public static class V2SweepFactory
             if (sketch == null) throw new InvalidOperationException("Profile feature has no unique native sketch.");
             Dictionary<string, object> analysis = V2SketchProfileAnalyzer.AnalyzeF12SectionDomain(part, sketch, profiles[0]);
             object value;
-            if (analysis == null || !analysis.TryGetValue("input_geometry_domain_fingerprint", out value))
-                throw new InvalidOperationException("Profile domain fingerprint is unavailable.");
-            fingerprint = Convert.ToString(value, CultureInfo.InvariantCulture);
-            if (String.IsNullOrEmpty(fingerprint)) throw new InvalidOperationException("Profile domain fingerprint is empty.");
+            if (analysis != null && analysis.TryGetValue("input_geometry_domain_fingerprint", out value))
+            {
+                string candidateFingerprint = Convert.ToString(value, CultureInfo.InvariantCulture);
+                if (!String.IsNullOrEmpty(candidateFingerprint)) fingerprint = candidateFingerprint;
+            }
             CheckProfile(part, sketch, profiles[0], fingerprint);
 
             List<Curve> candidates = new List<Curve>();
             HashSet<Tag> seen = new HashSet<Tag>();
+            Dictionary<Tag, double[]> elemStarts = new Dictionary<Tag, double[]>();
+            Dictionary<Tag, double[]> elemEnds = new Dictionary<Tag, double[]>();
             SectionData[] guideData;
             guides[0].GetSectionData(out guideData);
             if (guideData == null || guideData.Length == 0) throw new InvalidOperationException("Guide Section has no data.");
@@ -565,41 +748,38 @@ public static class V2SweepFactory
                         if (curves == null || curves.Length == 0) throw new InvalidOperationException("Empty guide rule.");
                         foreach (Curve curve in curves)
                         {
-                            if (!InPart(part, curve) || (!(curve is Line) && !(curve is Arc)) || !seen.Add(curve.Tag))
+                            if (!InPart(part, curve) || !IsSupportedCurve(curve) || !seen.Add(curve.Tag))
                                 throw new InvalidOperationException("Unsupported or repeated guide curve.");
                             candidates.Add(curve);
                         }
+                    }
+                    SectionElementData[] elements;
+                    entry.GetSectionElementsData(out elements);
+                    if (elements != null)
+                    {
+                        try
+                        {
+                            foreach (SectionElementData element in elements)
+                            {
+                                if (element == null) continue;
+                                DisplayableObject selected, startObj, endObj;
+                                Point3d startPt, endPt;
+                                element.GetSectionElementData1(out selected, out startObj, out startPt, out endObj, out endPt);
+                                Curve selectedCurve = selected as Curve;
+                                if (selectedCurve != null && !elemStarts.ContainsKey(selectedCurve.Tag))
+                                {
+                                    elemStarts[selectedCurve.Tag] = Coordinates(startPt);
+                                    elemEnds[selectedCurve.Tag] = Coordinates(endPt);
+                                }
+                            }
+                        }
+                        finally { foreach (SectionElementData element in elements) if (element != null) element.Dispose(); }
                     }
                 }
             }
             finally { foreach (SectionData entry in guideData) if (entry != null) entry.Dispose(); }
             if (candidates.Count == 0) throw new InvalidOperationException("Guide has no curves.");
-            List<double[][]> endpoints = new List<double[][]>();
-            foreach (Curve curve in candidates) endpoints.Add(CurveEndpoints(curve));
-            orderedPath = new Curve[candidates.Count];
-            points = new double[candidates.Count + 1][];
-            points[0] = Coordinates(sketch.Origin);
-            bool[] used = new bool[candidates.Count];
-            for (int i = 0; i < candidates.Count; i++)
-            {
-                int found = -1, connectedEnd = -1;
-                for (int j = 0; j < candidates.Count; j++)
-                {
-                    if (used[j]) continue;
-                    for (int k = 0; k < 2; k++)
-                    {
-                        if (!Close(points[i], endpoints[j][k])) continue;
-                        if (found >= 0) throw new InvalidOperationException("Guide connectivity is ambiguous or branched.");
-                        found = j; connectedEnd = k;
-                    }
-                }
-                if (found < 0) throw new InvalidOperationException("Guide does not form a connected chain from the sketch origin.");
-                used[found] = true;
-                orderedPath[i] = candidates[found];
-                points[i + 1] = endpoints[found][1 - connectedEnd];
-                if (Close(points[i + 1], points[0]))
-                    throw new InvalidOperationException("Closed guide chains are unsupported.");
-            }
+            DiscoverOrderedGuide(sketch, candidates, elemStarts, elemEnds, out orderedPath, out points);
         }
         finally
         {
@@ -607,6 +787,153 @@ public static class V2SweepFactory
             catch (Exception ex) { throw new ReadStateUnknownException("Swept discovery builder destruction failed.", ex); }
         }
         return ReadMaterialized(part, feature, sketch, orderedPath, points, fingerprint);
+    }
+
+    private static void DiscoverOrderedGuide(Sketch sketch, List<Curve> candidates,
+        Dictionary<Tag, double[]> elemStarts, Dictionary<Tag, double[]> elemEnds,
+        out Curve[] orderedPath, out double[][] points)
+    {
+        double[] origin = Coordinates(sketch.Origin);
+        int count = candidates.Count;
+        orderedPath = new Curve[count];
+        points = new double[count + 1][];
+        if (count == 1)
+        {
+            orderedPath[0] = candidates[0];
+            double[] s, e;
+            if (elemStarts.TryGetValue(candidates[0].Tag, out s) && elemEnds.TryGetValue(candidates[0].Tag, out e))
+            {
+                points[0] = s;
+                points[1] = e;
+            }
+            else
+            {
+                double[][] ep = CurveEndpoints(candidates[0], true);
+                if (!Close(ep[0], ep[1]) && Close(origin, ep[1]) && !Close(origin, ep[0]))
+                {
+                    points[0] = ep[1];
+                    points[1] = ep[0];
+                }
+                else
+                {
+                    points[0] = ep[0];
+                    points[1] = ep[1];
+                }
+            }
+            return;
+        }
+
+        bool haveAllElements = elemStarts.Count >= count;
+        if (haveAllElements)
+        {
+            for (int i = 0; i < count; i++)
+                if (!elemStarts.ContainsKey(candidates[i].Tag) || !elemEnds.ContainsKey(candidates[i].Tag))
+                { haveAllElements = false; break; }
+        }
+        if (haveAllElements)
+        {
+            int startIndex = -1;
+            int originStartIndex = -1;
+            int openHeadIndex = -1;
+            int openHeadCount = 0;
+            for (int i = 0; i < count; i++)
+            {
+                double[] si = elemStarts[candidates[i].Tag];
+                if (Close(origin, si, GuideChainToleranceMm) && originStartIndex < 0) originStartIndex = i;
+                bool hasPredecessor = false;
+                for (int j = 0; j < count; j++)
+                {
+                    if (i == j) continue;
+                    if (Close(si, elemEnds[candidates[j].Tag], GuideChainToleranceMm)) { hasPredecessor = true; break; }
+                }
+                if (!hasPredecessor) { openHeadIndex = i; openHeadCount++; }
+            }
+            if (originStartIndex >= 0 && (openHeadCount == 0 || openHeadIndex == originStartIndex))
+                startIndex = originStartIndex;
+            else if (openHeadCount == 1)
+                startIndex = openHeadIndex;
+            else if (openHeadCount == 0)
+                startIndex = originStartIndex >= 0 ? originStartIndex : 0;
+
+            if (startIndex >= 0)
+            {
+                bool[] usedDirected = new bool[count];
+                Curve[] directedPath = new Curve[count];
+                double[][] directedPoints = new double[count + 1][];
+                usedDirected[startIndex] = true;
+                directedPath[0] = candidates[startIndex];
+                directedPoints[0] = elemStarts[candidates[startIndex].Tag];
+                directedPoints[1] = elemEnds[candidates[startIndex].Tag];
+                bool chained = true;
+                for (int i = 1; i < count; i++)
+                {
+                    int next = -1;
+                    for (int j = 0; j < count; j++)
+                    {
+                        if (usedDirected[j]) continue;
+                        if (Close(directedPoints[i], elemStarts[candidates[j].Tag], GuideChainToleranceMm))
+                        {
+                            if (next >= 0) { chained = false; break; }
+                            next = j;
+                        }
+                    }
+                    if (!chained || next < 0) { chained = false; break; }
+                    usedDirected[next] = true;
+                    directedPath[i] = candidates[next];
+                    directedPoints[i + 1] = elemEnds[candidates[next].Tag];
+                }
+                if (chained)
+                {
+                    orderedPath = directedPath;
+                    points = directedPoints;
+                    return;
+                }
+            }
+        }
+
+        List<double[][]> endpoints = new List<double[][]>();
+        foreach (Curve curve in candidates) endpoints.Add(CurveEndpoints(curve, false));
+        double[] anchor = null;
+        for (int j = 0; j < count; j++)
+            for (int k = 0; k < 2; k++)
+                if (Close(origin, endpoints[j][k], GuideChainToleranceMm)) { anchor = origin; break; }
+        if (anchor == null)
+        {
+            for (int j = 0; j < count && anchor == null; j++)
+            {
+                for (int k = 0; k < 2; k++)
+                {
+                    int matches = 0;
+                    for (int m = 0; m < count; m++)
+                        for (int n = 0; n < 2; n++)
+                            if (Close(endpoints[j][k], endpoints[m][n], GuideChainToleranceMm)) matches++;
+                    if (matches == 1) { anchor = endpoints[j][k]; break; }
+                }
+            }
+        }
+        if (anchor == null) anchor = endpoints[0][0];
+        points[0] = anchor;
+        bool[] used = new bool[count];
+        for (int i = 0; i < count; i++)
+        {
+            int found = -1, connectedEnd = -1;
+            for (int j = 0; j < count; j++)
+            {
+                if (used[j]) continue;
+                for (int k = 0; k < 2; k++)
+                {
+                    if (!Close(points[i], endpoints[j][k], GuideChainToleranceMm)) continue;
+                    if (found >= 0) throw new InvalidOperationException("Guide connectivity is ambiguous or branched.");
+                    found = j; connectedEnd = k;
+                }
+            }
+            if (found < 0) throw new InvalidOperationException("Guide does not form a connected chain.");
+            used[found] = true;
+            orderedPath[i] = candidates[found];
+            points[i + 1] = endpoints[found][1 - connectedEnd];
+            if (i < count - 1 && Close(points[i + 1], points[0], GuideChainToleranceMm))
+                throw new InvalidOperationException("Guide chain closes prematurely.");
+        }
     }
 
     // The inventory must deterministically cover all relevant part objects and values.

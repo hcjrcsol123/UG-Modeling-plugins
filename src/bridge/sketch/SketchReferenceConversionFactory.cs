@@ -158,13 +158,35 @@ public static class V2SketchReferenceConversionFactory
     {
 #if UG11_DIRECT || UG11_NATIVE_TRIAL || UG11_EXPERIMENTAL
         UFSession uf = UFSession.GetUFSession();
-        if (uf == null) return false;
-        Tag ownerTag;
-        uf.Sket.AskSketchOfGeom(curve.Tag, out ownerTag);
-        return ownerTag == targetSketch.Tag;
+        if (uf != null)
+        {
+            try
+            {
+                Tag ownerTag;
+                uf.Sket.AskSketchOfGeom(curve.Tag, out ownerTag);
+                if (ownerTag == targetSketch.Tag) return true;
+            }
+            catch
+            {
+                // Fall back to targetSketch.GetAllGeometry() tag membership below.
+            }
+        }
+        return IsTagInSketchGeometry(targetSketch, curve.Tag);
 #else
-        return targetSketch.IsSketchGeometry(curve);
+        if (targetSketch.IsSketchGeometry(curve)) return true;
+        return IsTagInSketchGeometry(targetSketch, curve.Tag);
 #endif
+    }
+
+    private static bool IsTagInSketchGeometry(Sketch targetSketch, Tag curveTag)
+    {
+        NXObject[] geometry = targetSketch.GetAllGeometry();
+        if (geometry == null) return false;
+        for (int i = 0; i < geometry.Length; i++)
+        {
+            if (geometry[i] != null && geometry[i].Tag == curveTag) return true;
+        }
+        return false;
     }
 
     private static bool IsTargetSketchDimension(Sketch targetSketch, Dimension dimension)

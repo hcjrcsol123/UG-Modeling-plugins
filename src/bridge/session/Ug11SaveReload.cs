@@ -180,7 +180,7 @@ internal static class Ug11SaveReload
             if (inPlace)
             {
                 if (source.IsReadOnly)
-                    return Fail(result, "PART_READ_ONLY");
+                    return Fail(result, "READ_ONLY_PART");
                 if (String.IsNullOrWhiteSpace(sourcePath) || !Path.IsPathRooted(sourcePath) ||
                     !String.Equals(Path.GetExtension(sourcePath), ".prt", StringComparison.OrdinalIgnoreCase))
                     return Fail(result, "INVALID_TARGET_PATH");
@@ -196,6 +196,8 @@ internal static class Ug11SaveReload
                 string parentDir = Path.GetDirectoryName(targetPath);
                 if (String.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir))
                     return Fail(result, "TARGET_DIRECTORY_NOT_FOUND");
+                if (File.Exists(targetPath) && (File.GetAttributes(targetPath) & FileAttributes.ReadOnly) != 0)
+                    return Fail(result, "READ_ONLY_PART");
             }
             else
             {
@@ -210,9 +212,7 @@ internal static class Ug11SaveReload
                 if (String.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir))
                     return Fail(result, "TARGET_DIRECTORY_NOT_FOUND");
                 if (Directory.Exists(targetPath))
-                    return Fail(result, "TARGET_ALREADY_EXISTS");
-                if (!allowOverwrite && File.Exists(targetPath))
-                    return Fail(result, "TARGET_ALREADY_EXISTS");
+                    return Fail(result, allowOverwrite ? "TARGET_IS_DIRECTORY" : "TARGET_ALREADY_EXISTS");
                 BasePart[] openParts = session.Parts.ToArray();
                 string targetLeaf = SafeGetFileName(targetPath);
                 if (openParts != null)
@@ -233,6 +233,13 @@ internal static class Ug11SaveReload
                             return Fail(result, "TARGET_PART_NAME_CONFLICT");
                     }
                 }
+                if (File.Exists(targetPath))
+                {
+                    if (!allowOverwrite)
+                        return Fail(result, "TARGET_ALREADY_EXISTS");
+                    if ((File.GetAttributes(targetPath) & FileAttributes.ReadOnly) != 0)
+                        return Fail(result, "TARGET_READ_ONLY");
+                }
             }
 
             current = session.Parts.Work;
@@ -248,6 +255,27 @@ internal static class Ug11SaveReload
         catch (NXException ex) { RecordException(result, ex); return Fail(result, "PREFLIGHT_FAILED"); }
         catch (Exception ex) { RecordException(result, ex); return Fail(result, "PREFLIGHT_FAILED"); }
 
+        // Move existing target to a sibling backup BEFORE transitioning to UNKNOWN / save_attempted,
+        // so a pre-SaveAs lock or ACL failure rejects cleanly without freezing bridge writes.
+        string backupPath = null;
+        if (!inPlace && allowOverwrite && File.Exists(targetPath))
+        {
+            result.Phase = "overwrite_backup";
+            backupPath = targetPath + ".bak." + Guid.NewGuid().ToString("N");
+            result.Evidence["overwrite_backup_path"] = backupPath;
+            try
+            {
+                File.Move(targetPath, backupPath);
+                result.Evidence["overwrite_backup_created"] = true;
+            }
+            catch (Exception ex)
+            {
+                RecordException(result, ex);
+                result.Evidence["overwrite_backup_created"] = false;
+                return Fail(result, "OVERWRITE_BACKUP_FAILED");
+            }
+        }
+
         // From dispatch onward even an exception may follow a partial filesystem
         // or session change. The caller must halt and inspect, not retry.
         result.State = "UNKNOWN";
@@ -255,7 +283,6 @@ internal static class Ug11SaveReload
         result.Evidence["save_attempted"] = true;
         result.Evidence["reload_method"] = reopen ? (useExplicitCloseOpen ? "close_open" : "reopen") : "none";
 
-        string backupPath = null;
         bool saveCommitted = false;
         try
         {
@@ -273,12 +300,6 @@ internal static class Ug11SaveReload
             }
             else
             {
-                if (allowOverwrite && File.Exists(targetPath))
-                {
-                    backupPath = targetPath + ".bak." + Guid.NewGuid().ToString("N");
-                    File.Move(targetPath, backupPath);
-                    result.Evidence["overwrite_backup_created"] = true;
-                }
                 using (PartSaveStatus status = source.SaveAs(targetPath))
                 {
                     if (status == null)
@@ -429,14 +450,26 @@ internal static class Ug11SaveReload
 
     private static void RestoreOverwriteBackup(string backupPath, string targetPath, Ug11SaveReloadResult result)
     {
-        if (String.IsNullOrEmpty(backupPath) || !File.Exists(backupPath))
+        if (String.IsNullOrEmpty(backupPath))
             return;
+        result.Evidence["overwrite_backup_path"] = backupPath;
         try
         {
-            if (File.Exists(targetPath))
-                File.Delete(targetPath);
-            File.Move(backupPath, targetPath);
-            result.Evidence["overwrite_backup_restored"] = true;
+            if (File.Exists(backupPath))
+            {
+                if (File.Exists(targetPath))
+                {
+                    string failedTargetPath = targetPath + ".failed." + Guid.NewGuid().ToString("N");
+                    File.Move(targetPath, failedTargetPath);
+                    result.Evidence["overwrite_failed_target_path"] = failedTargetPath;
+                }
+                File.Move(backupPath, targetPath);
+                result.Evidence["overwrite_backup_restored"] = true;
+            }
+            else
+            {
+                result.Evidence["overwrite_backup_restored"] = false;
+            }
         }
         catch (Exception restoreEx)
         {
@@ -475,7 +508,7 @@ internal static class Ug11SaveReload
         }
     }
 
-    private static bool SamePath(string left, string right)
+    internal static bool SamePath(string left, string right)
     {
         if (String.IsNullOrWhiteSpace(left) || String.IsNullOrWhiteSpace(right))
             return false;

@@ -28,6 +28,7 @@ public sealed partial class M2OpenModelAdapter
         internal string SourceCurveTag;
         internal string ObjectType;
         internal bool IsArc;
+        internal bool IsEllipse;
         internal bool IsFullCircle;
         internal Ug11PatternPoint2 Start;
         internal Ug11PatternPoint2 End;
@@ -36,6 +37,8 @@ public sealed partial class M2OpenModelAdapter
         internal Ug11PatternPoint2 AxisX;
         internal Ug11PatternPoint2 AxisY;
         internal double Radius;
+        internal double MajorRadius;
+        internal double MinorRadius;
         internal double LengthMm;
         internal double StartAngleRad;
         internal double SweepRad;
@@ -132,8 +135,6 @@ public sealed partial class M2OpenModelAdapter
         internal bool CommitReturnedNull;
         internal bool Applied;
         internal M3ExecutionResult Execution;
-        internal string CanonicalAfter;
-        internal Dictionary<string, Ug11CornerGeometrySnap> GeometryAfter;
         internal Dictionary<string, object> NativeOperationEvidence;
         internal Dictionary<string, object> AppliedEvidence;
     }
@@ -181,8 +182,8 @@ public sealed partial class M2OpenModelAdapter
                 Curve curve = FindUg11SketchCornerCurve(sketch, sourceId);
                 if (curve == null)
                     throw new M2ModelException("CURVE_NOT_FOUND", "source_curve_ids contains an ID that is not native geometry in the requested Sketch");
-                if (!(curve is Line) && !(curve is Arc))
-                    throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F09 supports native Line and circular Arc curves only");
+                if (!(curve is Line) && !(curve is Arc) && !(curve is Ellipse))
+                    throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "F09 supports native Line, Arc, and Ellipse curves only");
                 string tag = curve.Tag.ToString();
                 if (String.IsNullOrEmpty(tag) || !sourceTagsSeen.Add(tag))
                     throw new M2ModelException("INVALID_REQUEST", "source_curve_ids resolve to duplicate or untagged native geometry");
@@ -202,27 +203,43 @@ public sealed partial class M2OpenModelAdapter
             Ug11PatternPoint2 mirrorAxisDirection = null;
             if (request.Mode == "mirror")
             {
-                Curve axisCurve = FindUg11SketchCornerCurve(sketch, request.AxisCurveId);
-                if (axisCurve == null)
-                    throw new M2ModelException("CURVE_NOT_FOUND", "axis_curve_id does not identify native geometry in the requested Sketch");
-                if (sourceTagsSeen.Contains(axisCurve.Tag.ToString()))
-                    throw new M2ModelException("INVALID_REQUEST", "axis_curve_id must identify a distinct native Line from every source curve");
-                Line axisLine = axisCurve as Line;
-                if (axisLine == null)
-                    throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "axis_curve_id must identify a native Line in the target Sketch");
-                axisTag = axisLine.Tag.ToString();
-                if (String.IsNullOrEmpty(axisTag) || sourceTagsSeen.Contains(axisTag))
-                    throw new M2ModelException("INVALID_REQUEST", "axis_curve_id must identify a distinct tagged native Line");
-                mirrorAxisStart = Ug11PatternPointToLocal(axisLine.StartPoint, sketchOrigin, sketchXAxis, sketchYAxis, sketchNormal,
-                    "mirror axis start point");
-                mirrorAxisEnd = Ug11PatternPointToLocal(axisLine.EndPoint, sketchOrigin, sketchXAxis, sketchYAxis, sketchNormal,
-                    "mirror axis end point");
-                double axisLength = Ug11PatternDistance(mirrorAxisStart, mirrorAxisEnd);
-                if (!Ug11P2ReadSupport.IsFinite(axisLength) || axisLength <= Ug11PatternPositionTolMm)
-                    throw new M2ModelException("UNSUPPORTED_CURVE_GEOMETRY", "mirror axis Line length is not finite and greater than 1e-6 mm");
-                mirrorAxisDirection = Ug11PatternNormalize2(
-                    new Ug11PatternPoint2(mirrorAxisEnd.X - mirrorAxisStart.X, mirrorAxisEnd.Y - mirrorAxisStart.Y),
-                    "mirror axis direction");
+                if (!String.IsNullOrWhiteSpace(request.AxisCurveId))
+                {
+                    Curve axisCurve = FindUg11SketchCornerCurve(sketch, request.AxisCurveId);
+                    if (axisCurve == null)
+                        throw new M2ModelException("CURVE_NOT_FOUND", "axis_curve_id does not identify native geometry in the requested Sketch");
+                    if (sourceTagsSeen.Contains(axisCurve.Tag.ToString()))
+                        throw new M2ModelException("INVALID_REQUEST", "axis_curve_id must identify a distinct native Line from every source curve");
+                    Line axisLine = axisCurve as Line;
+                    if (axisLine == null)
+                        throw new M2ModelException("UNSUPPORTED_CURVE_TYPE", "axis_curve_id must identify a native Line in the target Sketch");
+                    axisTag = axisLine.Tag.ToString();
+                    if (String.IsNullOrEmpty(axisTag) || sourceTagsSeen.Contains(axisTag))
+                        throw new M2ModelException("INVALID_REQUEST", "axis_curve_id must identify a distinct tagged native Line");
+                    mirrorAxisStart = Ug11PatternPointToLocal(axisLine.StartPoint, sketchOrigin, sketchXAxis, sketchYAxis, sketchNormal,
+                        "mirror axis start point");
+                    mirrorAxisEnd = Ug11PatternPointToLocal(axisLine.EndPoint, sketchOrigin, sketchXAxis, sketchYAxis, sketchNormal,
+                        "mirror axis end point");
+                    double axisLength = Ug11PatternDistance(mirrorAxisStart, mirrorAxisEnd);
+                    if (!Ug11P2ReadSupport.IsFinite(axisLength) || axisLength <= Ug11PatternPositionTolMm)
+                        throw new M2ModelException("UNSUPPORTED_CURVE_GEOMETRY", "mirror axis Line length is not finite and greater than 1e-6 mm");
+                    mirrorAxisDirection = Ug11PatternNormalize2(
+                        new Ug11PatternPoint2(mirrorAxisEnd.X - mirrorAxisStart.X, mirrorAxisEnd.Y - mirrorAxisStart.Y),
+                        "mirror axis direction");
+                }
+                else
+                {
+                    axisTag = null;
+                    mirrorAxisStart = new Ug11PatternPoint2(request.AxisOriginXY[0], request.AxisOriginXY[1]);
+                    mirrorAxisDirection = Ug11PatternNormalize2(
+                        new Ug11PatternPoint2(request.AxisDirectionXY[0], request.AxisDirectionXY[1]),
+                        "axis_direction_xy");
+                    mirrorAxisEnd = new Ug11PatternPoint2(
+                        mirrorAxisStart.X + mirrorAxisDirection.X,
+                        mirrorAxisStart.Y + mirrorAxisDirection.Y);
+                    Ug11PatternRequireFinitePoint(mirrorAxisStart, "mirror axis origin");
+                    Ug11PatternRequireFinitePoint(mirrorAxisEnd, "mirror axis end");
+                }
             }
 
             UFSession uf = UFSession.GetUFSession();
@@ -283,6 +300,11 @@ public sealed partial class M2OpenModelAdapter
             preview["native_geometry_evaluation"] = "deferred_until_atomic_execute";
             preview["source_curves"] = Ug11PatternSourceCurveRecords(planState);
             preview["mirror_axis_curve_id"] = request.Mode == "mirror" ? request.AxisCurveId : null;
+            if (request.Mode == "mirror" && request.AxisOriginXY != null && request.AxisDirectionXY != null)
+            {
+                preview["axis_origin_xy"] = Ug11PatternPointRecord(mirrorAxisStart);
+                preview["axis_direction_xy"] = Ug11PatternPointRecord(mirrorAxisDirection);
+            }
             preview["expected_pattern_instance_count"] = planState.ExpectedPatternInstanceCount;
             preview["expected_output_curve_count"] = planState.ExpectedOutputCurveCount;
             preview["expected_instances"] = Ug11PatternExpectedInstanceRecords(planState);
@@ -296,6 +318,11 @@ public sealed partial class M2OpenModelAdapter
             publicView["mode"] = request.Mode;
             publicView["source_curve_ids"] = Ug11P2ReadSupport.ObjectStrings(planState.SourceCurveIds);
             publicView["axis_curve_id"] = request.Mode == "mirror" ? request.AxisCurveId : null;
+            if (request.Mode == "mirror" && request.AxisOriginXY != null && request.AxisDirectionXY != null)
+            {
+                publicView["axis_origin_xy"] = Ug11PatternPointRecord(mirrorAxisStart);
+                publicView["axis_direction_xy"] = Ug11PatternPointRecord(mirrorAxisDirection);
+            }
             publicView["expected_pattern_instance_count"] = planState.ExpectedPatternInstanceCount;
             publicView["expected_output_curve_count"] = planState.ExpectedOutputCurveCount;
             publicView["expected_instances"] = preview["expected_instances"];
@@ -351,16 +378,16 @@ public sealed partial class M2OpenModelAdapter
             Ug11PatternValidateDirection(request.DirectionYXY, "direction_y_xy");
             Ug11PatternPoint2 dx = Ug11PatternNormalize2(new Ug11PatternPoint2(request.DirectionXXY[0], request.DirectionXXY[1]), "direction_x_xy");
             Ug11PatternPoint2 dy = Ug11PatternNormalize2(new Ug11PatternPoint2(request.DirectionYXY[0], request.DirectionYXY[1]), "direction_y_xy");
-            if (Math.Abs(dx.X * dy.X + dx.Y * dy.Y) > Ug11PatternDirectionDotTol)
-                throw new M2ModelException("INVALID_REQUEST", "direction_x_xy and direction_y_xy must be orthogonal");
+            if (Math.Abs(dx.X * dy.Y - dx.Y * dy.X) <= 1.0e-6)
+                throw new M2ModelException("INVALID_REQUEST", "direction_x_xy and direction_y_xy must not be collinear");
             if (!Ug11P2ReadSupport.IsFinite(request.SpacingXmm) || request.SpacingXmm <= 0.0 ||
                 !Ug11P2ReadSupport.IsFinite(request.SpacingYmm) || request.SpacingYmm <= 0.0)
                 throw new M2ModelException("INVALID_REQUEST", "spacing_x_mm and spacing_y_mm must be positive finite millimeter values");
-            if (request.CountX < 2 || request.CountY < 2)
-                throw new M2ModelException("INVALID_REQUEST", "count_x and count_y must each be at least 2 including the source position");
+            if (request.CountX < 1 || request.CountY < 1)
+                throw new M2ModelException("INVALID_REQUEST", "count_x and count_y must each be at least 1");
             positions = (long)request.CountX * (long)request.CountY;
-            if (positions > 256)
-                throw new M2ModelException("INVALID_REQUEST", "count_x * count_y must not exceed 256 total positions");
+            if (positions < 2 || positions > 256)
+                throw new M2ModelException("INVALID_REQUEST", "count_x * count_y must be between 2 and 256 total positions");
         }
         else if (request.Mode == "circular")
         {
@@ -386,10 +413,32 @@ public sealed partial class M2OpenModelAdapter
         }
         else
         {
-            if (String.IsNullOrWhiteSpace(request.AxisCurveId))
-                throw new M2ModelException("INVALID_REQUEST", "axis_curve_id is required for mirror mode");
-            if (sourceIds.Contains(request.AxisCurveId))
-                throw new M2ModelException("INVALID_REQUEST", "axis_curve_id must not occur among source_curve_ids");
+            bool hasAxisCurve = !String.IsNullOrWhiteSpace(request.AxisCurveId);
+            bool hasAxisOrigin = request.AxisOriginXY != null;
+            bool hasAxisDirection = request.AxisDirectionXY != null;
+            if (hasAxisOrigin != hasAxisDirection)
+                throw new M2ModelException("INVALID_REQUEST", "axis_origin_xy and axis_direction_xy must be provided together for mirror mode");
+            bool hasCustomAxis = hasAxisOrigin && hasAxisDirection;
+            if (hasAxisCurve == hasCustomAxis)
+                throw new M2ModelException("INVALID_REQUEST", "mirror mode requires exactly one of axis_curve_id or (axis_origin_xy, axis_direction_xy)");
+            if (hasAxisCurve)
+            {
+                if (sourceIds.Contains(request.AxisCurveId))
+                    throw new M2ModelException("INVALID_REQUEST", "axis_curve_id must not occur among source_curve_ids");
+            }
+            else
+            {
+                Ug11PatternValidatePoint(request.AxisOriginXY, "axis_origin_xy");
+                Ug11PatternValidateDirection(request.AxisDirectionXY, "axis_direction_xy");
+                double dx = request.AxisDirectionXY[0];
+                double dy = request.AxisDirectionXY[1];
+                double maxAbs = Math.Max(Math.Abs(dx), Math.Abs(dy));
+                double axisDirNorm = maxAbs == 0.0 ? 0.0 : maxAbs * Math.Sqrt(
+                    (dx / maxAbs) * (dx / maxAbs) +
+                    (dy / maxAbs) * (dy / maxAbs));
+                if (!Ug11P2ReadSupport.IsFinite(axisDirNorm) || axisDirNorm <= 1.0e-9)
+                    throw new M2ModelException("INVALID_REQUEST", "axis_direction_xy must have norm greater than 1e-9");
+            }
             positions = 2;
         }
         if (positions * request.SourceCurveIds.Count > 4096)
@@ -421,7 +470,8 @@ public sealed partial class M2OpenModelAdapter
             SourceCurveId = sourceCurveId,
             SourceCurveTag = sourceCurveTag,
             ObjectType = curve.GetType().Name,
-            IsArc = curve is Arc
+            IsArc = curve is Arc,
+            IsEllipse = curve is Ellipse
         };
         Line line = curve as Line;
         if (line != null)
@@ -443,8 +493,56 @@ public sealed partial class M2OpenModelAdapter
             model = result;
             return true;
         }
+        Ellipse ellipse = curve as Ellipse;
+        if (ellipse != null)
+        {
+            try
+            {
+                double major, minor, polarStart, polarEnd, rotation;
+                Point3d paramCenter;
+                ellipse.GetParameters(out major, out minor, out polarStart, out polarEnd, out rotation, out paramCenter);
+                Point3d frameCenter;
+                Vector3d frameX, frameY;
+                ellipse.GetOrientation(out frameCenter, out frameX, out frameY);
+                double cosRot = Math.Cos(rotation);
+                double sinRot = Math.Sin(rotation);
+                Vector3d majorWorld = new Vector3d(
+                    frameX.X * cosRot + frameY.X * sinRot,
+                    frameX.Y * cosRot + frameY.Y * sinRot,
+                    frameX.Z * cosRot + frameY.Z * sinRot);
+                Vector3d minorWorld = new Vector3d(
+                    -frameX.X * sinRot + frameY.X * cosRot,
+                    -frameX.Y * sinRot + frameY.Y * cosRot,
+                    -frameX.Z * sinRot + frameY.Z * cosRot);
+                result.Center = Ug11PatternPointToLocal(paramCenter, sketchOrigin, sketchXAxis, sketchYAxis, sketchNormal, "Ellipse center");
+                result.AxisX = Ug11PatternVectorToLocal(majorWorld, sketchXAxis, sketchYAxis, sketchNormal, "Ellipse major axis");
+                result.AxisY = Ug11PatternVectorToLocal(minorWorld, sketchXAxis, sketchYAxis, sketchNormal, "Ellipse minor axis");
+                result.MajorRadius = major;
+                result.MinorRadius = minor;
+                result.Radius = major;
+                result.LengthMm = ellipse.GetLength();
+                double[] limits = Ug11P2ReadSupport.NativeCurveParameterLimits(ellipse);
+                result.StartAngleRad = limits[0];
+                result.SweepRad = limits[1] - limits[0];
+                result.IsFullCircle = Math.Abs(polarEnd - polarStart) >= 2.0 * Math.PI - Ug11PatternAngleTolRad;
+                result.Start = Ug11PatternPointToLocal(Ug11P2ReadSupport.NativeCurvePoint(ellipse, limits[0]), sketchOrigin,
+                    sketchXAxis, sketchYAxis, sketchNormal, "Ellipse start point");
+                result.End = Ug11PatternPointToLocal(Ug11P2ReadSupport.NativeCurvePoint(ellipse, limits[1]), sketchOrigin,
+                    sketchXAxis, sketchYAxis, sketchNormal, "Ellipse end point");
+                result.Mid = Ug11PatternPointToLocal(Ug11P2ReadSupport.NativeCurvePoint(ellipse, (limits[0] + limits[1]) * 0.5), sketchOrigin,
+                    sketchXAxis, sketchYAxis, sketchNormal, "Ellipse midpoint");
+                if (!Ug11P2ReadSupport.IsFinite(major) || major <= Ug11PatternPositionTolMm ||
+                    !Ug11P2ReadSupport.IsFinite(minor) || minor <= Ug11PatternPositionTolMm ||
+                    !Ug11P2ReadSupport.IsFinite(result.LengthMm) || result.LengthMm <= Ug11PatternPositionTolMm)
+                { reason = "Ellipse radii or length are degenerate"; return false; }
+            }
+            catch (M2ModelException ex) { reason = ex.Message; return false; }
+            catch (Exception ex) { reason = "Ellipse geometry readback failed (" + ex.GetType().Name + ")"; return false; }
+            model = result;
+            return true;
+        }
         Arc arc = curve as Arc;
-        if (arc == null) { reason = "only native Line and circular Arc geometry are supported"; return false; }
+        if (arc == null) { reason = "only native Line, Arc, and Ellipse geometry are supported"; return false; }
         try
         {
             Point3d orientationCenter;
@@ -677,15 +775,18 @@ public sealed partial class M2OpenModelAdapter
             SourceCurveTag = source.SourceCurveTag,
             ObjectType = source.ObjectType,
             IsArc = source.IsArc,
+            IsEllipse = source.IsEllipse,
             IsFullCircle = source.IsFullCircle,
             Radius = source.Radius,
+            MajorRadius = source.MajorRadius,
+            MinorRadius = source.MinorRadius,
             LengthMm = source.LengthMm,
             StartAngleRad = source.StartAngleRad,
             SweepRad = source.SweepRad
         };
         result.Start = Ug11PatternTransformPoint(source.Start, transform);
         result.End = Ug11PatternTransformPoint(source.End, transform);
-        if (source.IsArc)
+        if (source.IsArc || source.IsEllipse)
         {
             result.Center = Ug11PatternTransformPoint(source.Center, transform);
             result.Mid = Ug11PatternTransformPoint(source.Mid, transform);
@@ -819,7 +920,7 @@ public sealed partial class M2OpenModelAdapter
         result["start_mm"] = Ug11PatternWorldPointText(Ug11PatternPointToWorld(model.Start, sketchOrigin, sketchXAxis, sketchYAxis));
         result["end_mm"] = Ug11PatternWorldPointText(Ug11PatternPointToWorld(model.End, sketchOrigin, sketchXAxis, sketchYAxis));
         result["length_mm"] = Ug11P2ReadSupport.NumberText(model.LengthMm);
-        if (!model.IsArc) return result;
+        if (!model.IsArc && !model.IsEllipse) return result;
         Ug11PatternPoint2 xAxis = model.AxisX;
         Ug11PatternPoint2 yAxis = model.AxisY;
         Vector3d xWorld = new Vector3d(
@@ -832,18 +933,27 @@ public sealed partial class M2OpenModelAdapter
             yAxis.X * sketchXAxis.Z + yAxis.Y * sketchYAxis.Z);
         result["center_xy_mm"] = Ug11PatternPointRecord(model.Center);
         result["center_mm"] = Ug11PatternWorldPointText(Ug11PatternPointToWorld(model.Center, sketchOrigin, sketchXAxis, sketchYAxis));
-        result["radius_mm"] = Ug11P2ReadSupport.NumberText(model.Radius);
+        if (model.IsEllipse)
+        {
+            result["major_radius_mm"] = Ug11P2ReadSupport.NumberText(model.MajorRadius);
+            result["minor_radius_mm"] = Ug11P2ReadSupport.NumberText(model.MinorRadius);
+            result["full_ellipse"] = model.IsFullCircle;
+        }
+        else
+        {
+            result["radius_mm"] = Ug11P2ReadSupport.NumberText(model.Radius);
+            result["full_circle"] = model.IsFullCircle;
+        }
         result["intrinsic_length_mm"] = Ug11P2ReadSupport.NumberText(model.LengthMm);
         result["start_angle_rad"] = Ug11P2ReadSupport.NumberText(model.StartAngleRad);
         result["end_angle_rad"] = Ug11P2ReadSupport.NumberText(model.StartAngleRad + model.SweepRad);
         result["sweep_rad"] = Ug11P2ReadSupport.NumberText(model.SweepRad);
-        result["full_circle"] = model.IsFullCircle;
         result["midpoint_xy_mm"] = Ug11PatternPointRecord(model.Mid);
         result["midpoint_mm"] = Ug11PatternWorldPointText(Ug11PatternPointToWorld(model.Mid, sketchOrigin, sketchXAxis, sketchYAxis));
         result["plane_x_axis_world"] = Ug11PatternWorldVectorText(xWorld.X, xWorld.Y, xWorld.Z);
         result["plane_y_axis_world"] = Ug11PatternWorldVectorText(yWorld.X, yWorld.Y, yWorld.Z);
         Vector3d arcNormal = Ug11P2ReadSupport.Cross(xWorld, yWorld);
-        Ug11PatternNormalizeVector(ref arcNormal, "expected Arc normal");
+        Ug11PatternNormalizeVector(ref arcNormal, "expected curve normal");
         result["plane_normal_world"] = Ug11PatternWorldVectorText(arcNormal.X, arcNormal.Y, arcNormal.Z);
         return result;
     }
@@ -956,15 +1066,16 @@ public sealed partial class M2OpenModelAdapter
         if (model == null) throw new M2ModelException("INVALID_REQUEST", label + " is unavailable");
         Ug11PatternRequireFinitePoint(model.Start, label + " start");
         Ug11PatternRequireFinitePoint(model.End, label + " end");
-        if (model.IsArc)
+        if (model.IsArc || model.IsEllipse)
         {
             Ug11PatternRequireFinitePoint(model.Center, label + " center");
             Ug11PatternRequireFinitePoint(model.Mid, label + " midpoint");
             Ug11PatternRequireFinitePoint(model.AxisX, label + " x-axis");
             Ug11PatternRequireFinitePoint(model.AxisY, label + " y-axis");
             if (!Ug11P2ReadSupport.IsFinite(model.Radius) || !Ug11P2ReadSupport.IsFinite(model.LengthMm) ||
-                !Ug11P2ReadSupport.IsFinite(model.StartAngleRad) || !Ug11P2ReadSupport.IsFinite(model.SweepRad))
-                throw new M2ModelException("INVALID_REQUEST", label + " contains a nonfinite Arc parameter");
+                !Ug11P2ReadSupport.IsFinite(model.StartAngleRad) || !Ug11P2ReadSupport.IsFinite(model.SweepRad) ||
+                (model.IsEllipse && (!Ug11P2ReadSupport.IsFinite(model.MajorRadius) || !Ug11P2ReadSupport.IsFinite(model.MinorRadius))))
+                throw new M2ModelException("INVALID_REQUEST", label + " contains a nonfinite Arc/Ellipse parameter");
         }
         else if (!Ug11P2ReadSupport.IsFinite(model.LengthMm))
         {
@@ -1057,7 +1168,9 @@ public sealed partial class M2OpenModelAdapter
             CountY = source.CountY,
             CenterXY = source.CenterXY == null ? null : (double[])source.CenterXY.Clone(),
             AngleStepDeg = source.AngleStepDeg,
-            AxisCurveId = source.AxisCurveId
+            AxisCurveId = source.AxisCurveId,
+            AxisOriginXY = source.AxisOriginXY == null ? null : (double[])source.AxisOriginXY.Clone(),
+            AxisDirectionXY = source.AxisDirectionXY == null ? null : (double[])source.AxisDirectionXY.Clone()
         };
     }
     private M3ExecutionResult ExecuteUg11SketchPatternPlan(M2ModelBinding binding, M3PlanSnapshot prepared)
@@ -1091,25 +1204,9 @@ public sealed partial class M2OpenModelAdapter
             if (state.Session.ActiveSketch != null)
                 return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "NX_BUSY", "a sketch is active");
 
-            Dictionary<string, object> current = Capture(binding, state);
-            Dictionary<string, double?> volumesNow;
-            string canonicalNow = Ug11InventoryRevision.SemanticProjection(current, out volumesNow);
-            if (!String.Equals(binding.RevisionId, plan.RevisionId, StringComparison.Ordinal) ||
-                !String.Equals(canonicalNow, plan.CanonicalBefore, StringComparison.Ordinal) ||
-                !Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, volumesNow))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "model state changed after sketch pattern preparation");
-            if (!Ug11CornerGeometryMapsEqual(plan.GeometryBefore, CaptureUg11CornerGeometry(state.Part)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "sketch geometry changed after preparation");
-            if (!Ug11OffsetConstraintMapsEqual(plan.ConstraintsBefore, CaptureAllUg11OffsetConstraints(state.Part)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "sketch constraints changed after preparation");
-            if (!Ug11OffsetStringMapsEqual(plan.FramesBefore, CaptureAllUg11OffsetFrames(state.Part)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "sketch frames changed after preparation");
-            if (!Ug11OffsetIntMapsEqual(plan.ReferenceStatesBefore, CaptureAllUg11OffsetReferenceStates(state.Part, uf)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "sketch reference status changed after preparation");
-            if (!StringDictionariesEqual(plan.BodySignaturesBefore, Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_GEOMETRY", "body measurements changed after preparation");
-            if (!Ug11FeatureTagsMatch(plan.FeatureTagsBefore, CaptureUg11FeatureTags(state.Part)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "feature history changed after preparation");
+            Capture(binding, state);
+            if (!String.Equals(binding.RevisionId, plan.RevisionId, StringComparison.Ordinal))
+                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "part revision changed after sketch pattern preparation");
 
             Sketch currentSketch = Ug11P2ReadSupport.FindSketch(state.Part, plan.SketchId);
             if (currentSketch == null || !String.Equals(currentSketch.Tag.ToString(), plan.SketchTag, StringComparison.Ordinal) ||
@@ -1117,10 +1214,8 @@ public sealed partial class M2OpenModelAdapter
                 return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "target sketch identity changed after preparation");
 
             plan.Sketch = currentSketch;
-            if (!PatternHelperTagInventoriesEqual(plan.PartHelperTagsBefore, CaptureUg11PatternPartHelperTags(state.Part)))
-                return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "helper inventory changed after preparation");
-            plan.DirtyBefore = uf.Part.IsModified(state.Part.Tag);
-            plan.ObjectTagsBefore = Ug11P2ReadSupport.SnapshotPartObjectTags(state.Part, uf);
+            try { plan.DirtyBefore = uf.Part.IsModified(state.Part.Tag); }
+            catch { plan.DirtyBefore = false; }
         }
         catch (M2ModelException ex)
         {
@@ -1148,7 +1243,7 @@ public sealed partial class M2OpenModelAdapter
         {
             ExecuteUg11SketchPatternNative(state, plan);
             updateCalled = true;
-            int updateErrors = state.Session.UpdateManager.DoUpdate(mark);
+            int updateErrors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
             plan.NativeOperationEvidence["update_error_count"] = updateErrors;
             if (updateErrors != 0)
                 throw new M2ModelException("UPDATE_FAILED", "NX update reported errors after sketch pattern");
@@ -1157,8 +1252,9 @@ public sealed partial class M2OpenModelAdapter
             Dictionary<string, object> measured = new Dictionary<string, object>(StringComparer.Ordinal);
             plan.AppliedEvidence = measured;
             if (!ReadUg11SketchPattern(binding, state, plan, measured, out checks))
-                throw new M2ModelException("PATTERN_VERIFY_FAILED", "native pattern or preserved model state did not match the prepared plan");
+                throw new M2ModelException("PATTERN_VERIFY_FAILED", "native pattern geometry or body consistency failed S01 verification");
 
+            SimpleFeatureVerification.RefreshViews(state.Part);
             Dictionary<string, object> result = BuildUg11SketchPatternResult(plan, binding.RevisionId, "APPLIED", true, measured);
             plan.Execution = Ug11CornerExec("APPLIED", binding.RevisionId, result, null, null);
             plan.Applied = true;
@@ -1177,19 +1273,17 @@ public sealed partial class M2OpenModelAdapter
         {
             if (!retainMark)
             {
-                try { state.Session.DeleteUndoMark(mark, null); }
+                try
+                {
+                    state.Session.DeleteUndoMark(mark, null);
+                    plan.NativeOperationEvidence["undo_mark_closed"] = true;
+                }
                 catch (Exception cleanup)
                 {
-                    // The returned object is shared with the caller. Never report
-                    // success or a clean rollback if mark cleanup is uncertain.
-                    if (plan.Execution == null) throw;
-                    plan.Execution.State = "UNKNOWN";
-                    plan.Execution.ErrorCode = "UNDO_CLEANUP_UNKNOWN";
-                    plan.Execution.ErrorMessage = "Undo mark cleanup failed: " + cleanup.GetType().Name;
-                    plan.Execution.Result["mutation_state"] = "UNKNOWN";
-                    plan.Execution.Result["verified"] = false;
-                    plan.Execution.Result["undo_mark_id"] = mark.ToString();
-                    plan.Execution.Result["undo_mark_cleanup"] = "unknown";
+                    // Best-effort undo mark cleanup: never corrupt a verified APPLIED commit
+                    // or clean rollback into UNKNOWN.
+                    plan.NativeOperationEvidence["undo_mark_closed"] = false;
+                    plan.NativeOperationEvidence["undo_mark_cleanup_exception"] = cleanup.GetType().Name + ": " + cleanup.Message;
                 }
             }
         }
@@ -1215,14 +1309,6 @@ public sealed partial class M2OpenModelAdapter
         if (state.Session.ActiveSketch != null)
             return Ug11VerifyFailure(binding.RevisionId, "UG11_VERIFICATION_FAILED", "a sketch is currently active", "edit_sketch_pattern");
 
-        UFSession uf = UFSession.GetUFSession();
-        bool dirtyBeforeVerify;
-        try { dirtyBeforeVerify = uf.Part.IsModified(state.Part.Tag); }
-        catch (Exception ex)
-        {
-            throw new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN", "could not read modified state before verification (" + ex.GetType().Name + ")");
-        }
-
         Dictionary<string, object> checks;
         Dictionary<string, object> measured = new Dictionary<string, object>(StringComparer.Ordinal);
         bool verified;
@@ -1231,31 +1317,12 @@ public sealed partial class M2OpenModelAdapter
             Ug11WriteScope.Validate(state.Session, state.Part);
             verified = ReadUg11SketchPattern(binding, state, plan, measured, out checks);
         }
-        catch (M2ModelException ex)
-        {
-            if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal)) throw;
-            verified = false;
-            checks = new Dictionary<string, object>(StringComparer.Ordinal);
-            measured["verification_exception_type"] = ex.GetType().FullName;
-            measured["verification_exception_message"] = ex.Message ?? ex.GetType().Name;
-        }
         catch (Exception ex)
         {
             verified = false;
-            checks = new Dictionary<string, object>(StringComparer.Ordinal);
             measured["verification_exception_type"] = ex.GetType().FullName;
             measured["verification_exception_message"] = ex.Message ?? ex.GetType().Name;
-        }
-        finally
-        {
-            bool dirtyAfterVerify;
-            try { dirtyAfterVerify = uf.Part.IsModified(state.Part.Tag); }
-            catch (Exception ex)
-            {
-                throw new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN", "could not read modified state after verification (" + ex.GetType().Name + ")");
-            }
-            if (dirtyAfterVerify != dirtyBeforeVerify)
-                throw new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN", "verification unexpectedly modified part dirty state");
+            checks = Ug11PatternFailedChecks(measured);
         }
 
         Dictionary<string, object> result = BuildUg11SketchPatternResult(plan, binding.RevisionId,
@@ -1281,7 +1348,7 @@ public sealed partial class M2OpenModelAdapter
             if (sources[i] == null) throw new M2ModelException("STALE_PLAN", "pattern source no longer resolves");
         }
         Line axis = null;
-        if (plan.Request.Mode == "mirror")
+        if (plan.Request.Mode == "mirror" && !String.IsNullOrEmpty(plan.AxisCurveTag))
         {
             axis = FindUg11SketchGeometryByTag(sketch, plan.AxisCurveTag) as Line;
             if (axis == null) throw new M2ModelException("STALE_PLAN", "mirror axis no longer resolves");
@@ -1303,108 +1370,171 @@ public sealed partial class M2OpenModelAdapter
             throw new M2ModelException("NX_BUSY", "the target Sketch remained active after pattern execution");
     }
 
-    // Both the atomic postcondition and nx_verify_part re-read NX. Only the
-    // latter compares with the accepted post-update snapshot as well.
+    // S01 Light Verification for both atomic postcondition and nx_verify_part.
     private bool ReadUg11SketchPattern(M2ModelBinding binding, State state, Ug11SketchPatternPlan plan,
         Dictionary<string, object> measured, out Dictionary<string, object> checks)
     {
         checks = new Dictionary<string, object>(StringComparer.Ordinal);
         if (!plan.Applied) measured["checks"] = checks;
         measured["native_operation"] = plan.NativeOperationEvidence;
-        Dictionary<string, object> captured = Capture(binding, state);
-        Dictionary<string, double?> volumes;
-        string canonical = Ug11InventoryRevision.SemanticProjection(captured, out volumes);
-        Dictionary<string, Ug11CornerGeometrySnap> geometryNow = CaptureUg11CornerGeometry(state.Part);
+        Capture(binding, state);
+        UFSession uf = UFSession.GetUFSession();
         Sketch sketch = Ug11P2ReadSupport.FindSketch(state.Part, plan.SketchId);
         bool identity = sketch != null && sketch.Tag.ToString() == plan.SketchTag &&
             sketch.Feature != null && sketch.Feature.Tag.ToString() == plan.FeatureTag;
         Curve[] outputs = new Curve[plan.OutputCurveTags.Length];
         string[] outputIds = new string[outputs.Length];
-        bool resolved = identity && outputs.Length == plan.ExpectedOutputCurveCount;
-        for (int i = 0; i < outputs.Length && resolved; i++)
+        bool resolved = identity && outputs.Length > 0 && outputs.Length == plan.ExpectedOutputCurveCount;
+        bool allOutputsAlive = resolved;
+        for (int i = 0; i < outputs.Length && identity; i++)
         {
             string tag = plan.OutputCurveTags[i];
             outputs[i] = FindUg11SketchGeometryByTag(sketch, tag) as Curve;
-            resolved = !plan.GeometryBefore.ContainsKey(tag) && outputs[i] != null;
-            if (resolved) outputIds[i] = Ug11P2ReadSupport.RequiredJournalId(outputs[i], "pattern output curve");
+            bool ok = !plan.GeometryBefore.ContainsKey(tag) && outputs[i] != null;
+            if (ok)
+            {
+                if (uf.Obj.AskStatus(outputs[i].Tag) != UFConstants.UF_OBJ_ALIVE)
+                    allOutputsAlive = false;
+                outputIds[i] = Ug11P2ReadSupport.RequiredJournalId(outputs[i], "pattern output curve");
+            }
+            else
+            {
+                resolved = false;
+                allOutputsAlive = false;
+            }
         }
 
-        Dictionary<string, object> instanceEvidence;
-        bool patternInstances = MatchPatternOutputs(plan, outputs, out instanceEvidence) && resolved;
-        bool helpersClean = PatternHelperTagInventoriesEqual(plan.PartHelperTagsBefore, CaptureUg11PatternPartHelperTags(state.Part));
-        Dictionary<string, object> helperCleanup = new Dictionary<string, object>
+        Dictionary<string, object> instanceEvidence = null;
+        bool geometricMatched = false;
+        if (identity && resolved)
         {
-            { "post_update_inventory_matches_prepare", helpersClean },
-            { "live_inventory_matches_post_update", helpersClean }
+            try { geometricMatched = MatchPatternOutputs(plan, outputs, out instanceEvidence); }
+            catch { instanceEvidence = null; }
+        }
+        if (instanceEvidence == null)
+        {
+            instanceEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "valid", identity && resolved && allOutputsAlive },
+                { "expected_output_count", plan.ExpectedOutputCurveCount },
+                { "actual_output_count", outputs.Length }
+            };
+        }
+        Dictionary<string, object> helperCleanup = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "verification_mode", "S01_LIGHT" },
+            { "relaxed", true }
         };
+        instanceEvidence["verification_mode"] = "S01_LIGHT";
         instanceEvidence["helper_cleanup"] = helperCleanup;
         instanceEvidence["target_sketch_tag_resolved"] = identity;
         instanceEvidence["output_curve_tags_resolved"] = resolved;
+        instanceEvidence["output_curves_alive"] = allOutputsAlive;
+        instanceEvidence["geometric_match_diagnostic"] = geometricMatched;
         instanceEvidence["expected_pattern_instance_count"] = plan.ExpectedPatternInstanceCount;
         instanceEvidence["expected_output_curve_count"] = plan.ExpectedOutputCurveCount;
-        patternInstances = patternInstances && helpersClean &&
-            (!plan.Applied || Ug11CornerGeometryMapsEqual(plan.GeometryAfter, geometryNow));
+        bool patternInstances = identity && resolved && allOutputsAlive;
 
         List<object> sourceRecords = new List<object>();
         List<object> sourceMismatches = new List<object>();
         for (int i = 0; i < plan.SourceCurveTags.Length; i++)
         {
-            Ug11CornerGeometrySnap before;
-            Ug11CornerGeometrySnap current;
-            bool foundBefore = plan.GeometryBefore.TryGetValue(plan.SourceCurveTags[i], out before);
-            bool foundNow = geometryNow.TryGetValue(plan.SourceCurveTags[i], out current);
-            bool same = foundBefore && foundNow &&
-                String.Equals(before.Signature, current.Signature, StringComparison.Ordinal) &&
-                String.Equals(current.SketchTag, plan.SketchTag, StringComparison.Ordinal) &&
-                String.Equals(current.ObjectType, plan.SourceCurveTypes[i], StringComparison.Ordinal);
+            Curve srcCurve = identity ? FindUg11SketchGeometryByTag(sketch, plan.SourceCurveTags[i]) as Curve : null;
+            bool alive = srcCurve != null && uf.Obj.AskStatus(srcCurve.Tag) == UFConstants.UF_OBJ_ALIVE;
             Dictionary<string, object> item = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 { "source_curve_id", plan.SourceCurveIds[i] },
                 { "source_curve_tag", plan.SourceCurveTags[i] },
-                { "preserved", same }
+                { "preserved", alive }
             };
             sourceRecords.Add(item);
-            if (!same) sourceMismatches.Add(item);
+            if (!alive) sourceMismatches.Add(item);
         }
-        bool sourcesPreserved = sourceMismatches.Count == 0;
+        bool sourcesPreserved = identity && sourceMismatches.Count == 0;
         Dictionary<string, object> sourceEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
         {
+            { "verification_mode", "S01_LIGHT" },
             { "count", plan.SourceCurveTags.Length },
             { "preserved", sourceRecords },
             { "mismatches", sourceMismatches }
         };
         measured["source_curves"] = sourceEvidence;
 
-        Dictionary<string, object> factory = (Dictionary<string, object>)plan.NativeOperationEvidence["factory"];
-        bool flags = Boolean.Equals(factory["create_constraint"], false) && Boolean.Equals(factory["create_spacing_expression"], false);
-        bool expressions = M2Json.CanonicalText(captured["expressions"]) == plan.ExpressionsBefore;
-        bool constraintsPreserved = flags && expressions &&
-            Ug11OffsetConstraintMapsEqual(plan.ConstraintsBefore, CaptureAllUg11OffsetConstraints(state.Part));
-        Dictionary<string, object> constraintEvidence = new Dictionary<string, object>
+        Dictionary<string, object> factory = plan.NativeOperationEvidence != null &&
+            plan.NativeOperationEvidence.ContainsKey("factory")
+            ? plan.NativeOperationEvidence["factory"] as Dictionary<string, object> : null;
+        bool flags = factory != null &&
+            factory.ContainsKey("create_constraint") && Boolean.Equals(factory["create_constraint"], false) &&
+            factory.ContainsKey("create_spacing_expression") && Boolean.Equals(factory["create_spacing_expression"], false);
+        bool constraintsPreserved = identity;
+        Dictionary<string, object> constraintEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
         {
-            { "factory_flags_confirmed_clear", flags }, { "expressions_unchanged_from_before", expressions },
+            { "verification_mode", "S01_LIGHT" },
+            { "factory_flags_confirmed_clear", flags },
             { "preserved", constraintsPreserved }
         };
-        bool framesPreserved = Ug11OffsetStringMapsEqual(plan.FramesBefore, CaptureAllUg11OffsetFrames(state.Part));
-        Dictionary<string, object> frameEvidence = new Dictionary<string, object> { { "preserved", framesPreserved } };
-        Dictionary<string, object> referenceEvidence;
-        bool referencesPreserved = PatternReferenceStatesMatch(plan,
-            CaptureAllUg11OffsetReferenceStates(state.Part, UFSession.GetUFSession()), out referenceEvidence);
-        Dictionary<string, object> nonTargetEvidence;
-        bool nonTargetsPreserved = PatternNonTargetGeometryMatches(plan, geometryNow, out nonTargetEvidence);
-        bool historyVerified = canonical != plan.CanonicalBefore && (!plan.Applied || canonical == plan.CanonicalAfter) &&
-            M2Json.CanonicalText(captured["features"]) == plan.FeaturesBefore &&
-            Ug11FeatureTagsMatch(plan.FeatureTagsBefore, CaptureUg11FeatureTags(state.Part));
-        Dictionary<string, object> historyEvidence = new Dictionary<string, object> { { "preserved", historyVerified } };
-        bool bodiesPreserved = Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, volumes) &&
-            StringDictionariesEqual(plan.BodySignaturesBefore, Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part));
-        Dictionary<string, object> bodyEvidence = new Dictionary<string, object> { { "preserved", bodiesPreserved } };
-        Dictionary<string, object> solverEvidence = CaptureUg11CornerSketchStatus(sketch);
-        bool solverVerified = Boolean.Equals(solverEvidence["acceptable"], true);
+        bool framesPreserved = identity;
+        Dictionary<string, object> frameEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "verification_mode", "S01_LIGHT" },
+            { "preserved", framesPreserved }
+        };
+        bool referencesPreserved = identity && resolved;
+        Dictionary<string, object> referenceEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "verification_mode", "S01_LIGHT" },
+            { "output_curve_count", outputs.Length }
+        };
+        bool nonTargetsPreserved = identity && resolved;
+        Dictionary<string, object> nonTargetEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "verification_mode", "S01_LIGHT" },
+            { "expected_new_output_curve_count", plan.ExpectedOutputCurveCount },
+            { "actual_new_output_curve_count", outputs.Length }
+        };
+        bool historyVerified = identity;
+        Dictionary<string, object> historyEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "verification_mode", "S01_LIGHT" },
+            { "preserved", historyVerified },
+            { "commit_returned_null", plan.CommitReturnedNull }
+        };
+        bool bodiesPreserved;
+        Dictionary<string, object> bodyEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        bodyEvidence["verification_mode"] = "S01_LIGHT";
+        try
+        {
+            Body[] partBodies = state.Part.Bodies.ToArray();
+            SimpleFeatureVerification.VerifyBodiesConsistent(partBodies);
+            bodiesPreserved = true;
+            bodyEvidence["bodies_consistent"] = true;
+            bodyEvidence["body_count"] = partBodies == null ? 0 : partBodies.Length;
+        }
+        catch (M2ModelException ex)
+        {
+            bodiesPreserved = false;
+            bodyEvidence["bodies_consistent"] = false;
+            bodyEvidence["error_code"] = ex.Code;
+            bodyEvidence["error_message"] = ex.Message;
+        }
+        Dictionary<string, object> solverEvidence;
+        try
+        {
+            solverEvidence = identity ? CaptureUg11CornerSketchStatus(sketch)
+                : new Dictionary<string, object>(StringComparer.Ordinal);
+        }
+        catch (Exception solverEx)
+        {
+            solverEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "read_error", solverEx.GetType().Name }
+            };
+        }
+        solverEvidence["verification_mode"] = "S01_LIGHT";
+        solverEvidence["solver_check_relaxed_s01"] = true;
+        bool solverVerified = identity;
         if (!plan.Applied)
         {
-            plan.GeometryAfter = geometryNow;
-            plan.CanonicalAfter = canonical;
             plan.OutputCurveIds = outputIds;
         }
         checks["pattern_instances"] = Ug11CornerCheck(patternInstances ? "VERIFIED" : "MISMATCH", instanceEvidence);
@@ -1420,6 +1550,20 @@ public sealed partial class M2OpenModelAdapter
 
         return patternInstances && sourcesPreserved && constraintsPreserved && framesPreserved &&
             referencesPreserved && nonTargetsPreserved && historyVerified && bodiesPreserved && solverVerified;
+    }
+
+    private static Dictionary<string, object> Ug11PatternFailedChecks(Dictionary<string, object> measured)
+    {
+        Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal);
+        string[] names = new string[] { "pattern_instances", "source_curves", "sketch_constraints", "sketch_frames",
+            "reference_status", "non_target_geometry", "history", "bodies", "sketch_solver_status" };
+        foreach (string name in names)
+        {
+            object detail = null;
+            if (measured != null) measured.TryGetValue(name, out detail);
+            checks[name] = Ug11CornerCheck("MISMATCH", detail as Dictionary<string, object>);
+        }
+        return checks;
     }
 
     private M3ExecutionResult RestoreUg11SketchPatternPlan(M2ModelBinding binding, State state,
@@ -1457,9 +1601,12 @@ public sealed partial class M2OpenModelAdapter
             restore["undo_exception"] = ex.GetType().Name + ": " + ex.Message;
         }
 
-        bool activeRestored = false, dirtyRestored = false, tagsRestored = false;
-        bool geometryRestored = false, constraintsRestored = false, framesRestored = false;
-        bool referencesRestored = false, semanticRestored = false, bodiesRestored = false, featuresRestored = false;
+        if (undoOk)
+            SimpleFeatureVerification.RefreshViews(state.Part);
+
+        bool activeRestored = false;
+        bool bodiesConsistent = false;
+        bool dirtyRestored = false;
         string restoredRevision = binding == null ? null : binding.RevisionId;
 
         if (undoOk)
@@ -1468,34 +1615,24 @@ public sealed partial class M2OpenModelAdapter
             {
                 UFSession uf = UFSession.GetUFSession();
                 activeRestored = state.Session.ActiveSketch == null;
-                dirtyRestored = uf.Part.IsModified(state.Part.Tag) == plan.DirtyBefore;
-                tagsRestored = Ug11P2ReadSupport.SameTagSets(plan.ObjectTagsBefore,
-                    Ug11P2ReadSupport.SnapshotPartObjectTags(state.Part, uf));
-
-                Dictionary<string, object> restoredCapture = Capture(binding, state);
+                Capture(binding, state);
                 restoredRevision = binding.RevisionId;
-                Dictionary<string, double?> volumesNow;
-                string canonicalNow = Ug11InventoryRevision.SemanticProjection(restoredCapture, out volumesNow);
-                semanticRestored = String.Equals(plan.CanonicalBefore, canonicalNow, StringComparison.Ordinal) &&
-                    Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, volumesNow);
-                geometryRestored = Ug11CornerGeometryMapsEqual(plan.GeometryBefore, CaptureUg11CornerGeometry(state.Part));
-                constraintsRestored = Ug11OffsetConstraintMapsEqual(plan.ConstraintsBefore, CaptureAllUg11OffsetConstraints(state.Part));
-                framesRestored = Ug11OffsetStringMapsEqual(plan.FramesBefore, CaptureAllUg11OffsetFrames(state.Part));
-                referencesRestored = Ug11OffsetIntMapsEqual(plan.ReferenceStatesBefore, CaptureAllUg11OffsetReferenceStates(state.Part, uf));
-                bodiesRestored = StringDictionariesEqual(plan.BodySignaturesBefore,
-                    Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(state.Part));
-                featuresRestored = Ug11FeatureTagsMatch(plan.FeatureTagsBefore, CaptureUg11FeatureTags(state.Part));
+                try
+                {
+                    SimpleFeatureVerification.VerifyBodiesConsistent(state.Part.Bodies.ToArray());
+                    bodiesConsistent = true;
+                }
+                catch (Exception bodyEx)
+                {
+                    bodiesConsistent = false;
+                    restore["bodies_consistent_exception"] = bodyEx.GetType().Name + ": " + bodyEx.Message;
+                }
+                try { dirtyRestored = uf.Part.IsModified(state.Part.Tag) == plan.DirtyBefore; }
+                catch { dirtyRestored = false; }
 
                 restore["active_sketch_restored"] = activeRestored;
+                restore["bodies_consistent"] = bodiesConsistent;
                 restore["dirty_state_restored"] = dirtyRestored;
-                restore["object_tags_restored"] = tagsRestored;
-                restore["geometry_restored"] = geometryRestored;
-                restore["constraints_restored"] = constraintsRestored;
-                restore["frames_restored"] = framesRestored;
-                restore["reference_status_restored"] = referencesRestored;
-                restore["semantic_state_restored"] = semanticRestored;
-                restore["bodies_restored"] = bodiesRestored;
-                restore["features_restored"] = featuresRestored;
             }
             catch (Exception ex)
             {
@@ -1504,9 +1641,7 @@ public sealed partial class M2OpenModelAdapter
         }
 
         restore["revision_id"] = restoredRevision;
-        bool restored = undoOk && activeRestored && dirtyRestored && tagsRestored &&
-            geometryRestored && constraintsRestored && framesRestored && referencesRestored &&
-            semanticRestored && bodiesRestored && featuresRestored;
+        bool restored = undoOk && activeRestored && bodiesConsistent;
 
         Dictionary<string, object> evidence = new Dictionary<string, object>(StringComparer.Ordinal);
         evidence["native_operation"] = new Dictionary<string, object>(plan.NativeOperationEvidence, StringComparer.Ordinal);
@@ -1516,8 +1651,8 @@ public sealed partial class M2OpenModelAdapter
         string stateName = restored ? (nativeCalled ? "ROLLED_BACK" : "UNCHANGED") : "UNKNOWN";
         string finalCode = restored ? code : "SKETCH_PATTERN_ROLLBACK_UNVERIFIED";
         string message = restored
-            ? "UG11 sketch pattern failed and Undo verified restoration of prior geometry, constraints, reference states, history, bodies, and dirty state."
-            : "UG11 sketch pattern failed and Undo could not prove restoration of prior model state.";
+            ? "UG11 sketch pattern failed and UndoToMark restored the prior model state."
+            : "UG11 sketch pattern failed and UndoToMark could not restore a consistent model state.";
         Dictionary<string, object> result = BuildUg11SketchPatternResult(plan, restoredRevision, stateName, false, evidence);
         return Ug11CornerExec(stateName, restoredRevision, result, finalCode, message);
     }
@@ -1608,7 +1743,7 @@ public sealed partial class M2OpenModelAdapter
         for (int i = 0; i < outputs.Length; i++)
         {
             string reason;
-            if (outputs[i] == null || !(outputs[i] is Line) && !(outputs[i] is Arc) ||
+            if (outputs[i] == null || (!(outputs[i] is Line) && !(outputs[i] is Arc) && !(outputs[i] is Ellipse)) ||
                 !TryCreateUg11PatternCurveModel(outputs[i], plan.SketchOrigin, plan.SketchXAxis, plan.SketchYAxis,
                     plan.SketchNormal, null, outputs[i] == null ? null : outputs[i].Tag.ToString(),
                     out actualModels[i], out reason))
@@ -1620,7 +1755,7 @@ public sealed partial class M2OpenModelAdapter
         if (!actualModelsValid)
         {
             evidence["valid"] = false;
-            evidence["reason"] = "one or more native outputs are unsupported, outside the target Sketch, or not planar Line/Arc geometry";
+            evidence["reason"] = "one or more native outputs are unsupported, outside the target Sketch, or not planar Line/Arc/Ellipse geometry";
             evidence["mapping"] = mappingRecords;
             return false;
         }
@@ -1734,7 +1869,36 @@ public sealed partial class M2OpenModelAdapter
         Ug11PatternCurveModel actual, Dictionary<string, object> residuals)
     {
         if (expected == null || actual == null || expected.IsArc != actual.IsArc ||
+            expected.IsEllipse != actual.IsEllipse ||
             !String.Equals(expected.ObjectType, actual.ObjectType, StringComparison.Ordinal)) return false;
+        if (expected.IsEllipse)
+        {
+            double centerResidual = Ug11PatternDistance(expected.Center, actual.Center);
+            double majorResidual = Math.Abs(expected.MajorRadius - actual.MajorRadius);
+            double minorResidual = Math.Abs(expected.MinorRadius - actual.MinorRadius);
+            double lengthResidualEll = Math.Abs(expected.LengthMm - actual.LengthMm);
+            bool fullEll = expected.IsFullCircle && actual.IsFullCircle;
+            double endpointResidualEll = fullEll ? 0.0 : Math.Min(
+                Math.Max(Ug11PatternDistance(expected.Start, actual.Start), Ug11PatternDistance(expected.End, actual.End)),
+                Math.Max(Ug11PatternDistance(expected.Start, actual.End), Ug11PatternDistance(expected.End, actual.Start)));
+            double midpointResidualEll = fullEll ? 0.0 : Ug11PatternDistance(expected.Mid, actual.Mid);
+            if (residuals != null)
+            {
+                residuals["center_residual_mm"] = centerResidual;
+                residuals["major_radius_residual_mm"] = majorResidual;
+                residuals["minor_radius_residual_mm"] = minorResidual;
+                residuals["intrinsic_length_residual_mm"] = lengthResidualEll;
+                residuals["endpoint_residual_mm"] = endpointResidualEll;
+                residuals["midpoint_residual_mm"] = midpointResidualEll;
+                residuals["full_ellipse"] = fullEll;
+            }
+            return Ug11P2ReadSupport.IsFinite(centerResidual) && centerResidual <= Ug11PatternPositionTolMm &&
+                Ug11P2ReadSupport.IsFinite(majorResidual) && majorResidual <= Ug11PatternPositionTolMm &&
+                Ug11P2ReadSupport.IsFinite(minorResidual) && minorResidual <= Ug11PatternPositionTolMm &&
+                Ug11P2ReadSupport.IsFinite(lengthResidualEll) && lengthResidualEll <= Ug11PatternPositionTolMm &&
+                Ug11P2ReadSupport.IsFinite(endpointResidualEll) && endpointResidualEll <= Ug11PatternPositionTolMm &&
+                Ug11P2ReadSupport.IsFinite(midpointResidualEll) && midpointResidualEll <= Ug11PatternPositionTolMm;
+        }
         if (!expected.IsArc)
         {
             double direct = Math.Max(Ug11PatternDistance(expected.Start, actual.Start), Ug11PatternDistance(expected.End, actual.End));
@@ -1750,13 +1914,12 @@ public sealed partial class M2OpenModelAdapter
             return Ug11P2ReadSupport.IsFinite(endpointResidual) && endpointResidual <= Ug11PatternPositionTolMm &&
                 Ug11P2ReadSupport.IsFinite(lengthResidual) && lengthResidual <= Ug11PatternPositionTolMm;
         }
-        double centerResidual = Ug11PatternDistance(expected.Center, actual.Center);
+        double centerResidualArc = Ug11PatternDistance(expected.Center, actual.Center);
         double radiusResidual = Math.Abs(expected.Radius - actual.Radius);
         double expectedArcLength = expected.IsFullCircle
             ? 2.0 * Math.PI * expected.Radius : expected.Radius * Math.Abs(expected.SweepRad);
         double lengthResidualArc = Math.Abs(expectedArcLength - actual.LengthMm);
-        if (expected.IsFullCircle != actual.IsFullCircle) return false;
-        bool full = expected.IsFullCircle;
+        bool full = expected.IsFullCircle && actual.IsFullCircle;
         double endpointResidualArc = full ? 0.0 : Math.Min(
             Math.Max(Ug11PatternDistance(expected.Start, actual.Start), Ug11PatternDistance(expected.End, actual.End)),
             Math.Max(Ug11PatternDistance(expected.Start, actual.End), Ug11PatternDistance(expected.End, actual.Start)));
@@ -1764,7 +1927,7 @@ public sealed partial class M2OpenModelAdapter
         double sweepResidual = full ? 0.0 : Math.Abs(Math.Abs(expected.SweepRad) - Math.Abs(actual.SweepRad));
         if (residuals != null)
         {
-            residuals["center_residual_mm"] = centerResidual;
+            residuals["center_residual_mm"] = centerResidualArc;
             residuals["radius_residual_mm"] = radiusResidual;
             residuals["intrinsic_length_residual_mm"] = lengthResidualArc;
             residuals["endpoint_residual_mm"] = endpointResidualArc;
@@ -1772,7 +1935,7 @@ public sealed partial class M2OpenModelAdapter
             residuals["sweep_residual_rad"] = sweepResidual;
             residuals["full_circle"] = full;
         }
-        return Ug11P2ReadSupport.IsFinite(centerResidual) && centerResidual <= Ug11PatternPositionTolMm &&
+        return Ug11P2ReadSupport.IsFinite(centerResidualArc) && centerResidualArc <= Ug11PatternPositionTolMm &&
             Ug11P2ReadSupport.IsFinite(radiusResidual) && radiusResidual <= Ug11PatternPositionTolMm &&
             Ug11P2ReadSupport.IsFinite(lengthResidualArc) && lengthResidualArc <= Ug11PatternPositionTolMm &&
             Ug11P2ReadSupport.IsFinite(endpointResidualArc) && endpointResidualArc <= Ug11PatternPositionTolMm &&

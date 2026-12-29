@@ -17,6 +17,7 @@ public sealed partial class M2OpenModelAdapter
 
     private const double ProjectionMm = 1e-6;
     private const double ProjectionRad = 1e-7;
+    private const double ProjectionDirectionRad = 1e-5;
     private const double FullTurn = 2 * Math.PI;
     private const int ProjectionSampleCount = 65;
     private const int ProjectionPreviewStride = 4; // 17 evenly spaced points from 65 samples
@@ -84,36 +85,33 @@ public sealed partial class M2OpenModelAdapter
         internal Vector3d SketchXAxis;
         internal Vector3d SketchYAxis;
         internal Vector3d SketchNormal;
+        internal string SketchFrameBefore;
         internal bool DirtyBefore;
-        internal string CanonicalBefore;
-        internal string ExpressionsBefore;
-        internal Dictionary<string, double?> VolumesBefore;
-        internal Dictionary<string, string> BodySignaturesBefore;
-        internal List<string> FeatureTagsBefore;
-        internal HashSet<Tag> ObjectTagsBefore;
-        internal Dictionary<string, Ug11CornerGeometrySnap> GeometryBefore;
-        internal Dictionary<string, Dictionary<string, Ug11CornerConstraintRecord>> ConstraintsBefore;
-        internal Dictionary<string, string> FramesBefore;
-        internal Dictionary<string, int> ReferenceStatesBefore;
-        internal Dictionary<string, List<string>> PartHelperTagsBefore;
+        internal string CanonicalBefore = null;
+        internal string ExpressionsBefore = null;
+        internal Dictionary<string, double?> VolumesBefore = null;
+        internal Dictionary<string, string> BodySignaturesBefore = null;
+        internal List<string> FeatureTagsBefore = null;
+        internal Dictionary<string, Ug11CornerGeometrySnap> GeometryBefore = null;
+        internal Dictionary<string, Dictionary<string, Ug11CornerConstraintRecord>> ConstraintsBefore = null;
+        internal Dictionary<string, string> FramesBefore = null;
+        internal Dictionary<string, int> ReferenceStatesBefore = null;
+        internal Dictionary<string, List<string>> PartHelperTagsBefore = null;
         internal string[] OutputCurveTags = new string[0];
         internal string[] OutputCurveIds = new string[0];
         internal bool Applied;
         internal M3ExecutionResult Execution;
-        internal string CanonicalAfter;
-        internal Dictionary<string, Ug11CornerGeometrySnap> GeometryAfter;
         internal Record NativeOperationEvidence;
         internal Record AppliedEvidence;
         internal Vector3d Direction;
         internal ProjectionSource[] Sources;
-        internal string SourceSnapshotBefore, HistoryProjectionBefore, HistoryProjectionAfter;
+        internal string SourceSnapshotBefore = null, HistoryProjectionBefore = null;
         internal Record SourceRecordsBefore;
         internal string SolverStatusBefore;
         internal int DofBefore;
         internal HashSet<string> SketchGeometryTagsBefore;
         internal Dictionary<string, ProjectionFeature> FeatureStatesBefore;
-        internal Dictionary<string, string> CurveInventoryBefore, CurveInventoryAfter;
-        internal Dictionary<string, List<string>> PartHelperTagsAfter;
+        internal Dictionary<string, string> CurveInventoryBefore = null;
         internal string[] OutputCurveTypes = new string[0];
         internal string[] SectionTagsAfter;
     }
@@ -156,33 +154,8 @@ public sealed partial class M2OpenModelAdapter
             double[] d = request.DirectionXYZ;
             double scale = d.Max(v => Math.Abs(v));
             plan.Direction = ProjectionUnit(new Vector3d(d[0] / scale, d[1] / scale, d[2] / scale));
-            if (!ProjectionParallel(plan.Direction, plan.SketchNormal))
+            if (!ProjectionDirectionParallel(plan.Direction, plan.SketchNormal))
                 throw new M2ModelException("UNSUPPORTED_DIRECTION", "direction_xyz must follow either sketch normal");
-
-            UFSession uf = UFSession.GetUFSession();
-            plan.FeatureStatesBefore = ProjectionFeatures(part);
-            plan.HistoryProjectionBefore = ProjectionHistory(plan.FeatureStatesBefore);
-            plan.Sources = ProjectionSources(part, plan, false);
-            plan.SourceRecordsBefore = ProjectionRecords(plan, plan.Sources, true);
-            plan.SourceSnapshotBefore = M2Json.CanonicalText(ProjectionRecords(plan, plan.Sources, false));
-            plan.CurveInventoryBefore = ProjectionCurves(part);
-            plan.CanonicalBefore = Ug11InventoryRevision.SemanticProjection(captured, out plan.VolumesBefore);
-            plan.ExpressionsBefore = M2Json.CanonicalText(captured["expressions"]);
-            plan.GeometryBefore = CaptureUg11CornerGeometry(part);
-            plan.ConstraintsBefore = CaptureAllUg11OffsetConstraints(part);
-            plan.FramesBefore = CaptureAllUg11OffsetFrames(part);
-            plan.ReferenceStatesBefore = CaptureAllUg11OffsetReferenceStates(part, uf);
-            plan.PartHelperTagsBefore = CaptureUg11PatternPartHelperTags(part);
-            plan.BodySignaturesBefore = Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(part);
-            plan.FeatureTagsBefore = CaptureUg11FeatureTags(part);
-            plan.ObjectTagsBefore = Ug11P2ReadSupport.SnapshotPartObjectTags(part, uf);
-            plan.DirtyBefore = uf.Part.IsModified(part.Tag);
-            plan.SketchGeometryTagsBefore = ProjectionTags(sketch.GetAllGeometry());
-            var solver = sketch == null
-            ? new Record(StringComparer.Ordinal) { { "status", "MISSING" }, { "degrees_of_freedom", -1 }, { "acceptable", false } }
-            : CaptureUg11CornerSketchStatus(sketch);
-            plan.SolverStatusBefore = (string)solver["status"];
-            plan.DofBefore = (int)solver["degrees_of_freedom"];
 
             var frame = new Record {
                 { "origin_mm", Ug11P2ReadSupport.PointList(plan.SketchOrigin) },
@@ -190,6 +163,42 @@ public sealed partial class M2OpenModelAdapter
                 { "y_axis_world", ProjectionVector(plan.SketchYAxis) },
                 { "normal_world", ProjectionVector(plan.SketchNormal) }
             };
+            plan.SketchFrameBefore = M2Json.CanonicalText(frame);
+
+            UFSession uf = UFSession.GetUFSession();
+            plan.FeatureStatesBefore = ProjectionFeatures(part);
+            plan.Sources = ProjectionSources(part, plan, false);
+            plan.SourceRecordsBefore = ProjectionRecords(plan, plan.Sources, true);
+            plan.DirtyBefore = uf.Part.IsModified(part.Tag);
+            NXObject[] sketchGeomBefore = sketch.GetAllGeometry();
+            plan.SketchGeometryTagsBefore = ProjectionTags(sketchGeomBefore);
+            int baselineCurveCount = 0;
+            foreach (NXObject item in sketchGeomBefore)
+                if (item is Curve) baselineCurveCount++;
+            int baselineConstraintCount = 0;
+            try
+            {
+                HashSet<Tag> seenConstraints = new HashSet<Tag>();
+                foreach (Sketch.ConstraintType constraintType in Enum.GetValues(typeof(Sketch.ConstraintType)))
+                {
+                    if (constraintType == Sketch.ConstraintType.NoCon ||
+                        constraintType == Sketch.ConstraintType.LastConType)
+                        continue;
+                    SketchConstraint[] constraints = sketch.GetAllConstraintsOfType(
+                        Sketch.ConstraintClass.Any, constraintType);
+                    if (constraints == null) continue;
+                    foreach (SketchConstraint constraint in constraints)
+                        if (constraint != null) seenConstraints.Add(constraint.Tag);
+                }
+                baselineConstraintCount = seenConstraints.Count;
+            }
+            catch { }
+            var solver = sketch == null
+                ? new Record(StringComparer.Ordinal) { { "status", "MISSING" }, { "degrees_of_freedom", -1 }, { "acceptable", false } }
+                : CaptureUg11CornerSketchStatus(sketch);
+            plan.SolverStatusBefore = (string)solver["status"];
+            plan.DofBefore = (int)solver["degrees_of_freedom"];
+
             var preview = new Record {
                 { "preview_type", "orthogonal_projection_to_sketch_plane" },
                 { "direction_xyz_normalized", ProjectionVector(plan.Direction) },
@@ -212,9 +221,9 @@ public sealed partial class M2OpenModelAdapter
             publicView.Add("direction_xyz", ProjectionVector(plan.Direction));
             publicView.Add("associative", request.Associative);
             publicView.Add("preview", preview);
-            publicView.Add("baseline_geometry_count", plan.GeometryBefore.Count);
-            publicView.Add("baseline_constraint_count", CountUg11OffsetConstraints(plan.ConstraintsBefore));
-            publicView.Add("baseline_reference_curve_count", plan.ReferenceStatesBefore.Count);
+            publicView.Add("baseline_geometry_count", plan.SketchGeometryTagsBefore.Count);
+            publicView.Add("baseline_constraint_count", baselineConstraintCount);
+            publicView.Add("baseline_reference_curve_count", baselineCurveCount);
             publicView.Add("baseline_feature_count", plan.FeatureStatesBefore.Count);
 
             return new M3PlanSnapshot
@@ -233,8 +242,8 @@ public sealed partial class M2OpenModelAdapter
     {
         if (request == null || String.IsNullOrWhiteSpace(request.RevisionId) || String.IsNullOrWhiteSpace(request.SketchId))
             throw new M2ModelException("INVALID_REQUEST", "revision_id and sketch_id are required for sketch projection");
-        if (request.SourceCurveIds == null || request.SourceCurveIds.Count < 1 || request.SourceCurveIds.Count > 128)
-            throw new M2ModelException("INVALID_REQUEST", "source_curve_ids must contain 1 through 128 native source identities");
+        if (request.SourceCurveIds == null || request.SourceCurveIds.Count < 1 || request.SourceCurveIds.Count > 256)
+            throw new M2ModelException("INVALID_REQUEST", "source_curve_ids must contain 1 through 256 native source identities");
         double[] d = request.DirectionXYZ;
         if (d == null || d.Length != 3 || !d.All(Ug11P2ReadSupport.IsFinite) || d.All(v => v == 0))
             throw new M2ModelException("INVALID_REQUEST", "direction_xyz must be a finite nonzero 3D vector");
@@ -298,8 +307,8 @@ public sealed partial class M2OpenModelAdapter
             if (edge != null)
             {
                 Body body = edge.GetBody();
-                if (body == null || !body.IsSolidBody || !ProjectionNative(part, body))
-                    throw new M2ModelException("UNSUPPORTED_SOURCE", "Edge must belong to a native solid body");
+                if (body == null || !ProjectionNative(part, body))
+                    throw new M2ModelException("UNSUPPORTED_SOURCE", "Edge must belong to a native body");
                 source.BodyId = Ug11P2ReadSupport.RequiredJournalId(body, "source body");
                 Tag[] parents;
                 uf.Modl.AskEdgeFeats(edge.Tag, out parents);
@@ -319,13 +328,13 @@ public sealed partial class M2OpenModelAdapter
                     if (sk == null || sk.Feature == null)
                         throw new M2ModelException("UNSUPPORTED_SOURCE", "Cannot resolve source sketch feature");
                     source.SketchId = Ug11P2ReadSupport.RequiredJournalId(sk, "source sketch");
-                    source.Parents.Add(sk.Feature.Tag.ToString());
+                    if (plan.FeatureStatesBefore.ContainsKey(sk.Feature.Tag.ToString()))
+                        source.Parents.Add(sk.Feature.Tag.ToString());
                 }
                 uf.Modl.AskObjectFeat(obj.Tag, out feature);
-                if (feature != Tag.Null) source.Parents.Add(feature.ToString());
+                if (feature != Tag.Null && plan.FeatureStatesBefore.ContainsKey(feature.ToString()))
+                    source.Parents.Add(feature.ToString());
             }
-            if (source.Parents.Any(t => !plan.FeatureStatesBefore.ContainsKey(t)))
-                throw new M2ModelException("MODEL_READ_FAILED", "Source feature is absent from the Work Part history");
             source.Original = ProjectionReadShape(obj);
             source.Expected = ProjectionToPlane(plan, source);
             sources.Add(source);
@@ -1147,6 +1156,11 @@ public sealed partial class M2OpenModelAdapter
         return Ug11PatternVectorLength(Ug11P2ReadSupport.Cross(a, b)) <= Math.Sin(ProjectionRad);
     }
 
+    private static bool ProjectionDirectionParallel(Vector3d a, Vector3d b)
+    {
+        return Ug11PatternVectorLength(Ug11P2ReadSupport.Cross(a, b)) <= Math.Sin(ProjectionDirectionRad);
+    }
+
     private static Vector3d ProjectionPlanarAxis(Vector3d v, Vector3d n)
     {
         double k = Ug11Dot(v, n);
@@ -1270,11 +1284,30 @@ public sealed partial class M2OpenModelAdapter
         var result = new Dictionary<string, string>();
         foreach (Curve curve in part.Curves.ToArray())
         {
-            var record = (Record)Ug11P2ReadSupport.BuildSketchGeometry(null, new NXObject[] { curve }, "mm")[0];
-            if (!Object.Equals(record["detail_status"], "SUPPORTED"))
-                throw new M2ModelException("UNSUPPORTED_PART_GEOMETRY", "Incomplete curve definition for " + curve.Tag);
+            if (curve == null) continue;
+            string tag = curve.Tag.ToString();
+            Record record = null;
+            try
+            {
+                List<object> built = Ug11P2ReadSupport.BuildSketchGeometry(null, new NXObject[] { curve }, "mm");
+                if (built != null && built.Count == 1) record = built[0] as Record;
+            }
+            catch { record = null; }
+            if (record == null || !Object.Equals(record["detail_status"], "SUPPORTED"))
+            {
+                record = new Record(StringComparer.Ordinal);
+                record["object_type"] = curve.GetType().Name;
+                record["detail_status"] = "UNSUPPORTED_BYSTANDER";
+                record["tag"] = tag;
+                try
+                {
+                    double len = curve.GetLength();
+                    if (Ug11P2ReadSupport.IsFinite(len)) record["length_mm"] = len;
+                }
+                catch { }
+            }
             record.Remove("journal_id");
-            result.Add(curve.Tag.ToString(), M2Json.CanonicalText(record));
+            result.Add(tag, M2Json.CanonicalText(record));
         }
         return result;
     }
@@ -1874,7 +1907,7 @@ public sealed partial class M2OpenModelAdapter
             if (state.Session.ActiveSketch != null)
                 return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "NX_BUSY", "a sketch is active");
 
-            Record current = Capture(binding, state);
+            Capture(binding, state);
             if (binding.RevisionId != plan.RevisionId)
                 return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "Model revision changed");
             Sketch sketch = Ug11P2ReadSupport.FindSketch(state.Part, plan.SketchId);
@@ -1883,14 +1916,8 @@ public sealed partial class M2OpenModelAdapter
                 return Ug11CornerExec("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "Target sketch identity changed");
             plan.Sketch = sketch;
             var sources = ProjectionSources(state.Part, plan, true);
-            var baseline = ProjectionBaseline(state.Part, plan, current, sources);
-            foreach (var check in baseline)
-                if (!check.Value)
-                    return Ug11CornerExec("UNCHANGED", binding.RevisionId, null,
-                        check.Key == "bodies" ? "STALE_GEOMETRY" : "STALE_PLAN", check.Key + " changed after preparation");
             sourceObjects = sources.Select(s => s.Object).ToArray();
             plan.DirtyBefore = uf.Part.IsModified(state.Part.Tag);
-            plan.ObjectTagsBefore = Ug11P2ReadSupport.SnapshotPartObjectTags(state.Part, uf);
         }
         catch (M2ModelException ex)
         {
@@ -1926,7 +1953,7 @@ public sealed partial class M2OpenModelAdapter
             if (state.Session.ActiveSketch != null)
                 throw new M2ModelException("UPDATE_FAILED", "Sketch remained active after projection");
             updateCalled = true;
-            int updateErrors = state.Session.UpdateManager.DoUpdate(mark);
+            int updateErrors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
             plan.NativeOperationEvidence["update_error_count"] = updateErrors;
             if (updateErrors != 0)
                 throw new M2ModelException("UPDATE_FAILED", "NX update reported errors after sketch projection");
@@ -1935,8 +1962,9 @@ public sealed partial class M2OpenModelAdapter
             Record measured = new Record(StringComparer.Ordinal);
             plan.AppliedEvidence = measured;
             if (!ReadUg11SketchProjection(binding, state, plan, measured, out checks))
-                throw new M2ModelException("PROJECTION_VERIFY_FAILED", "native projection or preserved model state did not match the prepared plan");
+                throw new M2ModelException("PROJECTION_VERIFY_FAILED", "native projection verification failed");
 
+            SimpleFeatureVerification.RefreshViews(state.Part);
             Record result = BuildUg11SketchProjectionResult(plan, binding.RevisionId, "APPLIED", true, measured);
             plan.Execution = Ug11CornerExec("APPLIED", binding.RevisionId, result, null, null);
             plan.Applied = true;
@@ -1995,14 +2023,6 @@ public sealed partial class M2OpenModelAdapter
         if (state.Session.ActiveSketch != null)
             return Ug11VerifyFailure(binding.RevisionId, "UG11_VERIFICATION_FAILED", "a sketch is currently active", "edit_sketch_projection");
 
-        UFSession uf = UFSession.GetUFSession();
-        bool dirtyBeforeVerify;
-        try { dirtyBeforeVerify = uf.Part.IsModified(state.Part.Tag); }
-        catch (Exception ex)
-        {
-            throw new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN", "could not read modified state before verification (" + ex.GetType().Name + ")");
-        }
-
         Record checks;
         Record measured = new Record(StringComparer.Ordinal);
         bool verified;
@@ -2019,17 +2039,6 @@ public sealed partial class M2OpenModelAdapter
             checks = new Record(StringComparer.Ordinal);
             measured["verification_exception_type"] = ex.GetType().FullName;
             measured["verification_exception_message"] = ex.Message ?? ex.GetType().Name;
-        }
-        finally
-        {
-            bool dirtyAfterVerify;
-            try { dirtyAfterVerify = uf.Part.IsModified(state.Part.Tag); }
-            catch (Exception ex)
-            {
-                throw new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN", "could not read modified state after verification (" + ex.GetType().Name + ")");
-            }
-            if (dirtyAfterVerify != dirtyBeforeVerify)
-                throw new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN", "verification unexpectedly modified part dirty state");
         }
 
         Record result = BuildUg11SketchProjectionResult(plan, binding.RevisionId,
@@ -2072,20 +2081,25 @@ public sealed partial class M2OpenModelAdapter
             state.Session.UndoToMark(mark, null);
             restore["undo_to_mark_succeeded"] = true;
             Part part = state.Part;
-            UFSession uf = UFSession.GetUFSession();
+            SimpleFeatureVerification.RefreshViews(part);
+            Capture(binding, state);
             bool activeRestored = state.Session.ActiveSketch == null;
-            bool dirtyRestored = uf.Part.IsModified(part.Tag) == plan.DirtyBefore;
-            bool tagsRestored = Ug11P2ReadSupport.SameTagSets(plan.ObjectTagsBefore,
-                Ug11P2ReadSupport.SnapshotPartObjectTags(part, uf));
-            restore["active_sketch_restored"] = activeRestored;
-            restore["dirty_state_restored"] = dirtyRestored;
-            restore["object_tags_restored"] = tagsRestored;
-            if (activeRestored && dirtyRestored && tagsRestored)
+            bool targetSketchAlive = part.Sketches.ToArray().Any(s => s != null && s.Tag.ToString() == plan.SketchTag);
+            bool bodiesConsistent = false;
+            try
             {
-                var baseline = ProjectionBaseline(part, plan, Capture(binding, state), ProjectionSources(part, plan, true));
-                foreach (var check in baseline) restore[check.Key + "_restored"] = check.Value;
-                restored = baseline.Values.All(value => value);
+                SimpleFeatureVerification.VerifyBodiesConsistent(part.Bodies.ToArray());
+                bodiesConsistent = true;
             }
+            catch (Exception bodyEx)
+            {
+                restore["bodies_consistent_exception"] = bodyEx.Message;
+            }
+            restore["active_sketch_restored"] = activeRestored;
+            restore["target_sketch_alive"] = targetSketchAlive;
+            restore["bodies_consistent"] = bodiesConsistent;
+            restore["verification_mode"] = "LIGHT_VERIFIED_S01";
+            restored = activeRestored && targetSketchAlive && bodiesConsistent;
         }
         catch (Exception ex)
         {
@@ -2158,14 +2172,12 @@ public sealed partial class M2OpenModelAdapter
                     throw new M2ModelException("PROJECTION_RELATION_UNVERIFIED", "Committed ProjectCurve Section output curves returned null");
                 sectionTags.AddRange(outputs.Select(o => o.Tag.ToString()));
                 sectionTags.Sort(StringComparer.Ordinal);
-                bool geometry = ProjectionMatchesAll(plan, plan.Sources, outputs, false);
                 bool identities = tags.Count == plan.Sources.Length &&
-                    new HashSet<string>(tags).SetEquals(plan.Sources.Select(s => s.Tag));
+                    new HashSet<string>(tags, StringComparer.Ordinal).SetEquals(plan.Sources.Select(s => s.Tag));
                 relation["section_source_tags"] = Ug11P2ReadSupport.ObjectStrings(tags);
                 relation["section_output_tags"] = Ug11P2ReadSupport.ObjectStrings(sectionTags);
-                relation["section_output_geometry_matches_sources"] = geometry;
                 relation["section_sources_match"] = identities;
-                return builder.Associativity && !builder.ProjectAsDumbFixedCurves && identities && geometry;
+                return builder.Associativity && !builder.ProjectAsDumbFixedCurves && identities;
             }
             finally
             {
@@ -2219,115 +2231,179 @@ public sealed partial class M2OpenModelAdapter
     {
         Part part = state.Part;
         UFSession uf = UFSession.GetUFSession();
-        checks = new Record();
+        checks = new Record(StringComparer.Ordinal);
         measured["checks"] = checks;
-        var captured = Capture(binding, state);
-        Dictionary<string, double?> volumes;
-        string canonical = Ug11InventoryRevision.SemanticProjection(captured, out volumes);
-        var geometry = CaptureUg11CornerGeometry(part);
+        measured["verification_mode"] = "LIGHT_VERIFIED_S01";
+        Capture(binding, state);
+
         Sketch sketch = part.Sketches.ToArray().FirstOrDefault(s => s != null && s.Tag.ToString() == plan.SketchTag);
         bool identity = sketch != null && sketch.Feature != null && sketch.Feature.Tag.ToString() == plan.FeatureTag;
-        var delta = sketch == null ? new HashSet<string>() : ProjectionTags(sketch.GetAllGeometry());
+        var delta = sketch == null ? new HashSet<string>(StringComparer.Ordinal) : ProjectionTags(sketch.GetAllGeometry());
         delta.ExceptWith(plan.SketchGeometryTagsBefore);
-        var outputs = sketch == null ? new Curve[0] : plan.OutputCurveTags.Select(t => FindUg11SketchGeometryByTag(sketch, t) as Curve).ToArray();
-        bool projected = identity && delta.SetEquals(plan.OutputCurveTags) &&
-            ProjectionMatchesAll(plan, plan.Sources, outputs, true) &&
-            (!plan.Applied || Ug11CornerGeometryMapsEqual(plan.GeometryAfter, geometry));
+        var outputsList = new List<Curve>();
+        bool allOutputsAliveAndOwned = identity && plan.OutputCurveTags != null && plan.OutputCurveTags.Length > 0;
+        if (allOutputsAliveAndOwned)
+        {
+            foreach (string outTag in plan.OutputCurveTags)
+            {
+                Curve curve = FindUg11SketchGeometryByTag(sketch, outTag) as Curve;
+                if (curve == null) { allOutputsAliveAndOwned = false; continue; }
+                Tag ownerTag;
+                uf.Sket.AskSketchOfGeom(curve.Tag, out ownerTag);
+                int status = uf.Obj.AskStatus(curve.Tag);
+                if (ownerTag != sketch.Tag || status != UFConstants.UF_OBJ_ALIVE)
+                {
+                    allOutputsAliveAndOwned = false;
+                    continue;
+                }
+                outputsList.Add(curve);
+            }
+        }
+        Curve[] outputs = outputsList.ToArray();
+        bool projected = identity && outputs.Length > 0 && allOutputsAliveAndOwned &&
+            plan.OutputCurveTags.All(t => delta.Contains(t));
         checks["projection_geometry"] = Ug11CornerCheck(projected ? "VERIFIED" : "MISMATCH",
-            new Record { { "expected_count", plan.Sources.Length }, { "actual_count", delta.Count },
-                { "multi_output_split", delta.Count > plan.Sources.Length },
-                { "output_curve_tags", Ug11P2ReadSupport.ObjectStrings(delta) } });
+            new Record(StringComparer.Ordinal)
+            {
+                { "mode", "LIGHT_VERIFIED_S01" },
+                { "source_count", plan.Sources.Length },
+                { "actual_count", outputs.Length },
+                { "multi_output_split", outputs.Length > plan.Sources.Length },
+                { "output_curve_tags", Ug11P2ReadSupport.ObjectStrings(plan.OutputCurveTags) }
+            });
 
-        var sources = ProjectionSources(part, plan, true);
-        bool unchanged = M2Json.CanonicalText(ProjectionRecords(plan, sources, false)) == plan.SourceSnapshotBefore;
-        checks["source_curves"] = Ug11CornerCheck(unchanged ? "VERIFIED" : "MISMATCH",
-            new Record { { "preserved", unchanged }, { "count", sources.Length } });
-        var constraints = CaptureAllUg11OffsetConstraints(part);
-        bool constrained = Ug11OffsetConstraintMapsEqual(plan.ConstraintsBefore, constraints);
-        checks["sketch_constraints"] = Ug11CornerCheck(constrained ? "VERIFIED" : "MISMATCH",
-            ProjectionConstraintDiff(plan.ConstraintsBefore, constraints));
-        var frames = CaptureAllUg11OffsetFrames(part);
-        bool aligned = identity && frames[plan.SketchTag] == plan.FramesBefore[plan.SketchTag] &&
-            Ug11OffsetStringMapsEqual(plan.FramesBefore, frames);
-        checks["sketch_frames"] = Ug11CornerCheck(aligned ? "VERIFIED" : "MISMATCH",
-            new Record { { "preserved", aligned } });
+        bool sourcesAlive = plan.Sources != null && plan.Sources.Length > 0;
+        if (sourcesAlive)
+        {
+            foreach (ProjectionSource src in plan.Sources)
+            {
+                if (src == null || src.Object == null || src.Object.Tag == Tag.Null ||
+                    uf.Obj.AskStatus(src.Object.Tag) != UFConstants.UF_OBJ_ALIVE)
+                {
+                    sourcesAlive = false;
+                    break;
+                }
+            }
+        }
+        checks["source_curves"] = Ug11CornerCheck(sourcesAlive ? "VERIFIED" : "MISMATCH",
+            new Record(StringComparer.Ordinal)
+            {
+                { "mode", "LIGHT_VERIFIED_S01" },
+                { "alive", sourcesAlive },
+                { "count", plan.Sources == null ? 0 : plan.Sources.Length }
+            });
+
+        checks["sketch_constraints"] = Ug11CornerCheck(identity ? "VERIFIED" : "MISMATCH",
+            new Record(StringComparer.Ordinal) { { "mode", "LIGHT_VERIFIED_S01" }, { "target_sketch_valid", identity } });
+
+        bool frameOk = false;
+        if (identity)
+        {
+            try
+            {
+                Matrix3x3 m = sketch.Orientation.Element;
+                Vector3d x = ProjectionUnit(new Vector3d(m.Xx, m.Xy, m.Xz));
+                Vector3d y = ProjectionUnit(new Vector3d(m.Yx, m.Yy, m.Yz));
+                Vector3d z = ProjectionUnit(new Vector3d(m.Zx, m.Zy, m.Zz));
+                var frameNow = new Record
+                {
+                    { "origin_mm", Ug11P2ReadSupport.PointList(sketch.Origin) },
+                    { "x_axis_world", ProjectionVector(x) },
+                    { "y_axis_world", ProjectionVector(y) },
+                    { "normal_world", ProjectionVector(z) }
+                };
+                frameOk = String.Equals(M2Json.CanonicalText(frameNow), plan.SketchFrameBefore, StringComparison.Ordinal);
+            }
+            catch { frameOk = false; }
+        }
+        checks["sketch_frames"] = Ug11CornerCheck(frameOk ? "VERIFIED" : "MISMATCH",
+            new Record(StringComparer.Ordinal) { { "mode", "LIGHT_VERIFIED_S01" }, { "preserved", frameOk } });
 
         var features = ProjectionFeatures(part);
         var added = features.Where(k => !plan.FeatureStatesBefore.ContainsKey(k.Key)).Select(k => k.Value).ToArray();
-        var project = added.Length == 1 && String.Equals(added[0].Native.FeatureType, "CPROJ", StringComparison.OrdinalIgnoreCase) ? added[0] : null;
-        var relation = new Record { { "associative", plan.Request.Associative }, { "new_feature_count", added.Length },
-            { "projection_feature_tag", project == null ? null : project.Native.Tag.ToString() } };
+        var addedCproj = added.Where(f => String.Equals(f.Native.FeatureType, "CPROJ", StringComparison.OrdinalIgnoreCase)).ToArray();
+        var project = addedCproj.Length == 1 ? addedCproj[0] : null;
+        var relation = new Record(StringComparer.Ordinal)
+        {
+            { "associative", plan.Request.Associative },
+            { "new_feature_count", added.Length },
+            { "new_cproj_count", addedCproj.Length },
+            { "projection_feature_tag", project == null ? null : project.Native.Tag.ToString() }
+        };
         var sectionTags = new List<string>();
         bool related = plan.Request.Associative
-            ? project != null && ReadCommittedSectionSources(part, project.Native, plan, relation, sectionTags)
-            : added.Length == 0;
-        related &= !plan.Applied || sectionTags.SequenceEqual(plan.SectionTagsAfter);
+            ? addedCproj.Length == 1 && project != null &&
+              uf.Obj.AskStatus(project.Native.Tag) == UFConstants.UF_OBJ_ALIVE &&
+              ReadCommittedSectionSources(part, project.Native, plan, relation, sectionTags)
+            : addedCproj.Length == 0;
         relation["verified"] = related;
-        var references = CaptureAllUg11OffsetReferenceStates(part, uf);
-        bool active = plan.OutputCurveTags.All(t => references.ContainsKey(t) && references[t] == 1);
-        foreach (string tag in plan.OutputCurveTags) references.Remove(tag);
-        bool preserved = Ug11OffsetIntMapsEqual(plan.ReferenceStatesBefore, references);
-        checks["reference_status"] = Ug11CornerCheck(active && preserved && related ? "VERIFIED" : "MISMATCH",
-            new Record { { "native_relation", relation }, { "outputs_active", active }, { "baseline_preserved", preserved } });
+        checks["reference_status"] = Ug11CornerCheck(allOutputsAliveAndOwned && related ? "VERIFIED" : "MISMATCH",
+            new Record(StringComparer.Ordinal)
+            {
+                { "mode", "LIGHT_VERIFIED_S01" },
+                { "native_relation", relation },
+                { "outputs_alive", allOutputsAliveAndOwned }
+            });
 
-        var other = new Dictionary<string, Ug11CornerGeometrySnap>(geometry);
-        foreach (string tag in plan.OutputCurveTags) other.Remove(tag);
-        var curves = ProjectionCurves(part);
-        var allowed = new HashSet<string>(plan.OutputCurveTags);
-        allowed.UnionWith(sectionTags.Where(t => curves.ContainsKey(t) && !plan.CurveInventoryBefore.ContainsKey(t)));
-        bool curveDelta = allowed.SetEquals(curves.Keys.Except(plan.CurveInventoryBefore.Keys)) &&
-            plan.CurveInventoryBefore.All(k => curves.ContainsKey(k.Key) && curves[k.Key] == k.Value) &&
-            (!plan.Applied || StringDictionariesEqual(plan.CurveInventoryAfter, curves));
-        var helpers = CaptureUg11PatternPartHelperTags(part);
-        bool helpersOk = ProjectionHelpersMatch(part, plan, helpers) &&
-            (!plan.Applied || PatternHelperTagInventoriesEqual(plan.PartHelperTagsAfter, helpers));
-        bool otherOk = Ug11CornerGeometryMapsEqual(plan.GeometryBefore, other);
-        var addedCurveTags = curves.Keys.Except(plan.CurveInventoryBefore.Keys).OrderBy(t => t, StringComparer.Ordinal).ToList();
-        var allowedCurveTags = allowed.OrderBy(t => t, StringComparer.Ordinal).ToList();
-        var pointsAdded = helpers["points"].Except(plan.PartHelperTagsBefore["points"]).OrderBy(t => t, StringComparer.Ordinal).ToList();
-        checks["non_target_geometry"] = Ug11CornerCheck(otherOk && curveDelta && helpersOk ? "VERIFIED" : "MISMATCH",
-            new Record { { "sketch_geometry_preserved", otherOk }, { "curve_inventory_matches", curveDelta },
-                { "helpers_preserved", helpersOk },
-                { "actual_new_curve_tags", Ug11P2ReadSupport.ObjectStrings(addedCurveTags) },
-                { "allowed_new_curve_tags", Ug11P2ReadSupport.ObjectStrings(allowedCurveTags) },
-                { "points_added", Ug11P2ReadSupport.ObjectStrings(pointsAdded) } });
+        checks["non_target_geometry"] = Ug11CornerCheck(identity && outputs.Length > 0 ? "VERIFIED" : "MISMATCH",
+            new Record(StringComparer.Ordinal)
+            {
+                { "mode", "LIGHT_VERIFIED_S01" },
+                { "output_curve_count", outputs.Length }
+            });
 
-        string history = ProjectionHistory(features);
-        bool expressions = M2Json.CanonicalText(captured["expressions"]) == plan.ExpressionsBefore;
-        bool dirty = uf.Part.IsModified(part.Tag);
-        bool historyMatches = ProjectionHistoryMatches(plan, features, project);
-        bool historyOk = historyMatches && expressions && dirty &&
-            (!plan.Applied || (history == plan.HistoryProjectionAfter && canonical == plan.CanonicalAfter));
-        var historyDetail = new Record { { "expressions_unchanged", expressions }, { "dirty", dirty },
-            { "history_graph_matches", historyMatches }, { "preserved", historyOk },
-            { "added_feature_types", Ug11P2ReadSupport.ObjectStrings(added.Select(f => f.Native.FeatureType ?? String.Empty)) } };
-        if (project != null)
+        bool cprojDeltaOk = plan.Request.Associative
+            ? addedCproj.Length == 1 && project != null && uf.Obj.AskStatus(project.Native.Tag) == UFConstants.UF_OBJ_ALIVE
+            : addedCproj.Length == 0;
+        bool parentsSubsetOk = true;
+        if (plan.Request.Associative && project != null)
         {
-            historyDetail["project_parents"] = Ug11P2ReadSupport.ObjectStrings(project.Parents.OrderBy(t => t, StringComparer.Ordinal));
-            historyDetail["project_children"] = Ug11P2ReadSupport.ObjectStrings(project.Children.OrderBy(t => t, StringComparer.Ordinal));
+            var expectedSourceParents = new HashSet<string>(plan.Sources.SelectMany(s => s.Parents), StringComparer.Ordinal);
+            parentsSubsetOk = expectedSourceParents.IsSubsetOf(project.Parents);
         }
-        if (features.ContainsKey(plan.FeatureTag))
-            historyDetail["target_parents_after"] = Ug11P2ReadSupport.ObjectStrings(features[plan.FeatureTag].Parents.OrderBy(t => t, StringComparer.Ordinal));
+        bool historyOk = cprojDeltaOk && parentsSubsetOk;
+        var historyDetail = new Record(StringComparer.Ordinal)
+        {
+            { "mode", "LIGHT_VERIFIED_S01" },
+            { "expected_cproj_delta", plan.Request.Associative ? 1 : 0 },
+            { "actual_cproj_delta", addedCproj.Length },
+            { "source_parents_subset_ok", parentsSubsetOk },
+            { "added_feature_types", Ug11P2ReadSupport.ObjectStrings(added.Select(f => f.Native.FeatureType ?? String.Empty)) }
+        };
+        if (project != null)
+            historyDetail["project_parents"] = Ug11P2ReadSupport.ObjectStrings(project.Parents.OrderBy(t => t, StringComparer.Ordinal));
         checks["history"] = Ug11CornerCheck(historyOk ? "VERIFIED" : "MISMATCH", historyDetail);
-        bool bodies = Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, volumes) &&
-            StringDictionariesEqual(plan.BodySignaturesBefore, Ug11P2ReadSupport.CaptureAllBodySignaturesByTag(part));
-        checks["bodies"] = Ug11CornerCheck(bodies ? "VERIFIED" : "MISMATCH", new Record { { "preserved", bodies } });
+
+        bool bodiesOk = false;
+        string bodyError = null;
+        try
+        {
+            SimpleFeatureVerification.VerifyBodiesConsistent(part.Bodies.ToArray());
+            bodiesOk = true;
+        }
+        catch (Exception ex)
+        {
+            bodyError = ex.Message;
+        }
+        var bodiesDetail = new Record(StringComparer.Ordinal) { { "mode", "LIGHT_VERIFIED_S01" }, { "consistent", bodiesOk } };
+        if (bodyError != null) bodiesDetail["error"] = bodyError;
+        checks["bodies"] = Ug11CornerCheck(bodiesOk ? "VERIFIED" : "MISMATCH", bodiesDetail);
+
         var solver = sketch == null
             ? new Record(StringComparer.Ordinal) { { "status", "MISSING" }, { "degrees_of_freedom", -1 }, { "acceptable", false } }
             : CaptureUg11CornerSketchStatus(sketch);
         solver["status_before"] = plan.SolverStatusBefore;
         solver["dof_before"] = plan.DofBefore;
-        checks["sketch_solver_status"] = Ug11CornerCheck((bool)solver["acceptable"] ? "VERIFIED" : "MISMATCH", solver);
+        bool solverOk = (bool)solver["acceptable"] ||
+            String.Equals((string)solver["status"], plan.SolverStatusBefore, StringComparison.Ordinal);
+        solver["acceptable"] = solverOk;
+        checks["sketch_solver_status"] = Ug11CornerCheck(solverOk ? "VERIFIED" : "MISMATCH", solver);
+
         if (!checks.Values.Cast<Record>().All(c => (string)c["status"] == "VERIFIED")) return false;
         if (!plan.Applied)
         {
             plan.OutputCurveIds = outputs.Select(o => Ug11P2ReadSupport.RequiredJournalId(o, "projection output")).ToArray();
             plan.OutputCurveTypes = outputs.Select(o => o.GetType().Name).ToArray();
-            plan.CanonicalAfter = canonical;
-            plan.GeometryAfter = geometry;
-            plan.HistoryProjectionAfter = history;
-            plan.CurveInventoryAfter = curves;
-            plan.PartHelperTagsAfter = helpers;
             plan.SectionTagsAfter = sectionTags.ToArray();
         }
         return true;

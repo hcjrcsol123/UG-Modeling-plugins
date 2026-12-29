@@ -67,25 +67,104 @@ public static class F21SweepDefinitionComparison
     }
     private static string Domain(List<Dictionary<string,object>> records)
     {return V2SketchProfileAnalyzer.F12DomainFingerprint(records);}
+    private static string ExpectedMatchMode(string kind)
+    {
+        if(kind=="LINE")return "UNORDERED_ENDPOINTS";
+        if(kind=="ARC")return "CIRCLE_SUPPORT_AND_ORIENTATION_INSENSITIVE_DOMAIN";
+        if(kind=="ELLIPSE")return "ELLIPSE_SUPPORT_AND_ORIENTATION_INSENSITIVE_DOMAIN";
+        if(kind=="SPLINE")return "CARTESIAN_POLES_POSITIVE_RELATIVE_WEIGHTS_KNOTS_AND_DOMAIN_SAMPLES";
+        throw Invalid("unsupported geometry kind "+kind);
+    }
+    private static void ValidateOptionalBooleanFields(Dictionary<string,object> feature)
+    {
+        object raw;
+        if(feature.TryGetValue("mode",out raw) && raw!=null)
+        {
+            string mode=Text(raw,"mode");
+            if(mode!="create" && mode!="unite" && mode!="subtract" && mode!="intersect")
+                throw Invalid("mode must be create, unite, subtract, or intersect");
+        }
+        if(feature.TryGetValue("boolean_mode",out raw) && raw!=null)
+        {
+            string mode=Text(raw,"boolean_mode");
+            if(mode!="create" && mode!="unite" && mode!="subtract" && mode!="intersect")
+                throw Invalid("boolean_mode must be create, unite, subtract, or intersect");
+        }
+        if(feature.TryGetValue("target_body_id",out raw) && raw!=null) Text(raw,"target_body_id");
+        if(feature.TryGetValue("boolean_feature_id",out raw) && raw!=null) Text(raw,"boolean_feature_id");
+        if(feature.TryGetValue("boolean_feature_tag",out raw) && raw!=null) Text(raw,"boolean_feature_tag");
+        if(feature.TryGetValue("output_body_id",out raw) && raw!=null) Text(raw,"output_body_id");
+    }
     private static void ValidateLine(Dictionary<string,object> record)
     {
-        Equal(Text(Field(record,"curve_type"),"curve_type"),"Line","curve_type");
+        string curveType=Text(Field(record,"curve_type"),"curve_type");
         Dictionary<string,object> geometry=Map(Field(record,"geometry"),"geometry");
-        string[] required={"kind","start","end","length_mm","parameter_start","parameter_end","domain_samples","is_closed_domain"};
-        if(geometry.Count!=required.Length)throw Invalid("LINE geometry fields are incomplete or unsupported");
-        foreach(string key in required)Field(geometry,key);
-        Equal(Text(geometry["kind"],"kind"),"LINE","geometry kind");
-        if(!(geometry["is_closed_domain"] is bool) || (bool)geometry["is_closed_domain"])throw Invalid("LINE must have open domain");
-        double[] start=Vector(geometry["start"],"start"),end=Vector(geometry["end"],"end");
-        double len=Number(geometry["length_mm"],"length_mm"),distance=Distance(start,end);
-        if(len<=Tol || distance<=Tol || Math.Abs(len-distance)>Tol || Number(geometry["parameter_start"],"parameter_start")>=Number(geometry["parameter_end"],"parameter_end"))
-            throw Invalid("LINE length or parameter domain is inconsistent");
-        IList samples=List(geometry["domain_samples"],"domain_samples");if(samples.Count!=5)throw Invalid("LINE samples incomplete");
-        for(int i=0;i<5;i++)
+        string kind=Text(Field(geometry,"kind"),"geometry kind");
+        if(!(Field(geometry,"is_closed_domain") is bool))throw Invalid(kind+" is_closed_domain must be a boolean");
+        double pStart=Number(Field(geometry,"parameter_start"),"parameter_start");
+        double pEnd=Number(Field(geometry,"parameter_end"),"parameter_end");
+        double len=Number(Field(geometry,"length_mm"),"length_mm");
+        if(len<=Tol || pStart>=pEnd)throw Invalid(kind+" length or parameter domain is inconsistent");
+        IList samples=List(Field(geometry,"domain_samples"),"domain_samples");
+        if(samples.Count!=5)throw Invalid(kind+" samples incomplete");
+        for(int i=0;i<5;i++) Vector(samples[i],"domain sample");
+
+        if(kind=="LINE")
         {
-            double t=(double)i/4.0;double[] expected=new double[]{start[0]+t*(end[0]-start[0]),start[1]+t*(end[1]-start[1]),start[2]+t*(end[2]-start[2])};
-            if(Distance(Vector(samples[i],"domain sample"),expected)>Tol)throw Invalid("LINE samples inconsistent");
+            Equal(curveType,"Line","curve_type");
+            string[] required={"kind","start","end","length_mm","parameter_start","parameter_end","domain_samples","is_closed_domain"};
+            if(geometry.Count!=required.Length)throw Invalid("LINE geometry fields are incomplete or unsupported");
+            foreach(string key in required)Field(geometry,key);
+            if((bool)geometry["is_closed_domain"])throw Invalid("LINE must have open domain");
+            double[] start=Vector(geometry["start"],"start"),end=Vector(geometry["end"],"end");
+            double distance=Distance(start,end);
+            if(distance<=Tol || Math.Abs(len-distance)>Tol)throw Invalid("LINE length or endpoints are inconsistent");
+            for(int i=0;i<5;i++)
+            {
+                double t=(double)i/4.0;double[] expected=new double[]{start[0]+t*(end[0]-start[0]),start[1]+t*(end[1]-start[1]),start[2]+t*(end[2]-start[2])};
+                if(Distance(Vector(samples[i],"domain sample"),expected)>Tol)throw Invalid("LINE samples inconsistent");
+            }
         }
+        else if(kind=="ARC")
+        {
+            Equal(curveType,"Arc","curve_type");
+            Vector(Field(geometry,"center"),"center");
+            if(Number(Field(geometry,"radius_mm"),"radius_mm")<=Tol)throw Invalid("ARC radius_mm must be positive");
+            Vector(Field(geometry,"axis_x"),"axis_x");
+            Vector(Field(geometry,"axis_y"),"axis_y");
+            Vector(Field(geometry,"normal"),"normal");
+            Number(Field(geometry,"start_angle_rad"),"start_angle_rad");
+            Number(Field(geometry,"end_angle_rad"),"end_angle_rad");
+        }
+        else if(kind=="ELLIPSE")
+        {
+            Equal(curveType,"Ellipse","curve_type");
+            Vector(Field(geometry,"center"),"center");
+            if(Number(Field(geometry,"major_radius_mm"),"major_radius_mm")<=Tol ||
+               Number(Field(geometry,"minor_radius_mm"),"minor_radius_mm")<=Tol)
+                throw Invalid("ELLIPSE radii must be positive");
+            Vector(Field(geometry,"major_axis"),"major_axis");
+            Vector(Field(geometry,"minor_axis"),"minor_axis");
+            Vector(Field(geometry,"normal"),"normal");
+            Number(Field(geometry,"rotation_rad"),"rotation_rad");
+            Number(Field(geometry,"native_polar_start_rad"),"native_polar_start_rad");
+            Number(Field(geometry,"native_polar_end_rad"),"native_polar_end_rad");
+        }
+        else if(kind=="SPLINE")
+        {
+            Equal(curveType,"Spline","curve_type");
+            Dictionary<string,object> nurbs=Map(Field(geometry,"nurbs_definition"),"nurbs_definition");
+            int order=Integer(Field(nurbs,"order"),"nurbs order");
+            int poleCount=Integer(Field(nurbs,"pole_count"),"nurbs pole_count");
+            if(order<=0 || poleCount<=0)throw Invalid("SPLINE nurbs order or pole_count invalid");
+            if(!(Field(nurbs,"rational") is bool))throw Invalid("SPLINE rational must be a boolean");
+            if(List(Field(nurbs,"poles"),"nurbs poles").Count!=poleCount)throw Invalid("SPLINE poles count mismatch");
+            if(List(Field(nurbs,"knots"),"nurbs knots").Count!=poleCount+order)throw Invalid("SPLINE knots count mismatch");
+            Number(Field(nurbs,"start_parameter"),"nurbs start_parameter");
+            Number(Field(nurbs,"end_parameter"),"nurbs end_parameter");
+        }
+        else throw Invalid("unsupported curve kind "+kind);
+
         string fingerprint=Text(Field(record,"geometry_fingerprint"),"geometry_fingerprint");
         List<Dictionary<string,object>> computed=new List<Dictionary<string,object>>{new Dictionary<string,object>{{"geometry",geometry}}};
         List<Dictionary<string,object>> supplied=new List<Dictionary<string,object>>{new Dictionary<string,object>{{"geometry_fingerprint",fingerprint}}};
@@ -182,8 +261,10 @@ public static class F21SweepDefinitionComparison
             Dictionary<string,object> output=outputs[index];string outputId=Text(Field(output,"section_output_jid"),"section_output_jid");
             Equal(Text(Field(pair,"section_output_jid"),"pair output identifier"),outputId,"pair output identifier");
             if(Field(pair,"actual_source_jid")!=null || !Equivalent(source,output))throw Invalid("pair geometry or source identity does not match");
-            Status(pair,"geometry_match","UNORDERED_ENDPOINTS");Dictionary<string,object> matchEvidence=Map(Field(pair,"geometry_match_evidence"),"geometry_match_evidence");
-            Status(matchEvidence,"kind","LINE");Status(matchEvidence,"status","EQUIVALENT");Status(matchEvidence,"match_mode","UNORDERED_ENDPOINTS");
+            string expectedKind=Text(Field(Map(Field(source,"geometry"),"source geometry"),"kind"),"source kind");
+            string expectedMatchMode=ExpectedMatchMode(expectedKind);
+            Status(pair,"geometry_match",expectedMatchMode);Dictionary<string,object> matchEvidence=Map(Field(pair,"geometry_match_evidence"),"geometry_match_evidence");
+            Status(matchEvidence,"kind",expectedKind);Status(matchEvidence,"status","EQUIVALENT");Status(matchEvidence,"match_mode",expectedMatchMode);
             if(Number(Field(matchEvidence,"tolerance_mm"),"tolerance_mm")!=Tol)throw Invalid("pair tolerance differs");
             mapping.Add(id,new Dictionary<string,object>{{"section_output_jid",outputId},{"actual_record_index",index},{"geometry",Field(output,"geometry")}});
         }
@@ -208,6 +289,7 @@ public static class F21SweepDefinitionComparison
         {
             Text(entry.Key,"feature id");Dictionary<string,object> feature=Map(entry.Value,"feature definition");
             Equal(Text(Field(feature,"feature_id"),"feature_id"),entry.Key,"feature identity");
+            ValidateOptionalBooleanFields(feature);
             mappings.Add(entry.Key,ValidateSection(feature));
             Dictionary<string,object> projectedFeature=Map(normalized[entry.Key],"projected feature");
             Dictionary<string,object> section=Map(Field(projectedFeature,"section_evidence"),"projected section");

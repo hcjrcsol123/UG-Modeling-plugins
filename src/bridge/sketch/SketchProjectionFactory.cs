@@ -225,12 +225,11 @@ public static class V2SketchProjectionFactory
 #endif
     }
 
-#if UG11_DIRECT || UG11_NATIVE_TRIAL || UG11_EXPERIMENTAL
     private static Point3d SourceHelpPoint(NXObject source)
     {
-        // Evaluate the true interior midpoint of any Curve or solid Edge (including
-        // trimmed circular edges, ellipses, and splines) so the Section help point
-        // always lies on the selected trimmed geometry.
+        // Evaluate the true interior midpoint of any Curve or Edge (including
+        // trimmed circular edges, ellipses, splines, conics, and sheet-body edges)
+        // so the Section help point always lies on the selected trimmed geometry.
         UFSession uf = UFSession.GetUFSession();
         IntPtr evaluator = IntPtr.Zero;
         try
@@ -258,21 +257,6 @@ public static class V2SketchProjectionFactory
             edge.GetVertices(out first, out second);
             return first;
         }
-        Line line = source as Line;
-        if (line != null) return line.StartPoint;
-        throw new M2ModelException("UNSUPPORTED_CURVE_TYPE",
-            "UG11 sketch projection requires an evaluable native Curve or solid Edge");
-    }
-#else
-    private static Point3d SourceHelpPoint(NXObject source)
-    {
-        Edge edge = source as Edge;
-        if (edge != null)
-        {
-            Point3d first, second;
-            edge.GetVertices(out first, out second);
-            return first;
-        }
 
         Line line = source as Line;
         if (line != null) return line.StartPoint;
@@ -291,9 +275,8 @@ public static class V2SketchProjectionFactory
         }
 
         throw new M2ModelException("UNSUPPORTED_CURVE_TYPE",
-            "F10 supports source Line and circular Arc curves or linear and circular solid Edges only");
+            "Native sketch projection requires an evaluable Curve or Edge");
     }
-#endif
 
     private static Dictionary<string, NXObject> SketchGeometryByTag(Sketch sketch, string stage)
     {

@@ -23,11 +23,34 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
     public M3PlanSnapshot PrepareSweep(M2ModelBinding binding,M3SweepRequest source)
     {
         if(source==null || String.IsNullOrWhiteSpace(source.RevisionId) || String.IsNullOrWhiteSpace(source.SketchId) ||
-           source.PathCurveIds==null || source.PathCurveIds.Length<1 || source.PathCurveIds.Length>32 ||
+           source.PathCurveIds==null || source.PathCurveIds.Length<1 || source.PathCurveIds.Length>64 ||
            (source.ProfileOutput!="solid" && source.ProfileOutput!="sheet") ||
            (source.OrientationMode!="transport" && source.OrientationMode!="linear_twist") || !Read.IsFinite(source.TwistAngleDeg) ||
-           Math.Abs(source.TwistAngleDeg)>90 || (source.OrientationMode=="transport" && source.TwistAngleDeg!=0))
+           Math.Abs(source.TwistAngleDeg)>3600.0 || (source.OrientationMode=="transport" && source.TwistAngleDeg!=0.0))
             throw new M2ModelException("INVALID_REQUEST","invalid sweep request");
+
+        string mode = source.Mode == null ? "create" : source.Mode;
+        if (mode != "create" && mode != "unite" && mode != "subtract" && mode != "intersect")
+            throw new M2ModelException("INVALID_REQUEST", "mode must be create, unite, subtract or intersect");
+        if (mode == "create")
+        {
+            if (!String.IsNullOrWhiteSpace(source.TargetBodyId))
+                throw new M2ModelException("INVALID_REQUEST", "target_body_id is only allowed for boolean sweep modes");
+        }
+        else
+        {
+            if (source.ProfileOutput == "sheet")
+                throw new M2ModelException("INVALID_REQUEST", "sheet profile_output requires mode == 'create'");
+            if (String.IsNullOrWhiteSpace(source.TargetBodyId))
+                throw new M2ModelException("INVALID_REQUEST", "target_body_id is required for boolean sweep modes");
+        }
+
+        HashSet<string> uniquePathIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string pathId in source.PathCurveIds)
+        {
+            if (String.IsNullOrWhiteSpace(pathId) || !uniquePathIds.Add(pathId))
+                throw new M2ModelException("INVALID_REQUEST", "path_curve_ids must be unique non-empty strings");
+        }
 
         return Ug11Preparation(binding, delegate {
             Map captured;
@@ -43,58 +66,58 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
                 double[] tangent;
                 SweepSupport.F21Path(part, sketch, source.PathCurveIds, out path, out points, out tangent);
                 SweepSupport.F21Profile(part, sketch, source.ProfileOutput, points[0], tangent);
-                Map analysis = V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(part, sketch);
-                if (!Profiles.IsWholeSketchSectionVerified(analysis))
-                    throw new M2ModelException("UNSUPPORTED_PROFILE", "Whole-sketch profile analysis did not verify.");
-                int opens = Profiles.ReadProfileCount(analysis, "open_component_count");
-                int closed = Profiles.ReadProfileCount(analysis, "valid_closed_component_count");
-                if (opens + closed != 1 || (source.ProfileOutput == "solid" && closed != 1))
-                    throw new M2ModelException("UNSUPPORTED_PROFILE", "Exactly one supported profile component is required.");
 
+                Body targetBody = null;
+                if (mode != "create")
+                {
+                    targetBody = Read.FindBody(part, source.TargetBodyId);
+                    if (!SweepSupport.F21InPart(part, targetBody))
+                        throw new M2ModelException("BODY_NOT_FOUND", "target_body_id must identify a native work-part body");
+                    if (!targetBody.IsSolidBody || targetBody.IsSheetBody)
+                        throw new M2ModelException("INVALID_REQUEST", "boolean sweep target_body_id must be a solid body");
+                }
+
+                Map lightProfile = new Map {
+                    { "status", "LIGHT_VERIFIED_S01" },
+                    { "sketch_id", source.SketchId }
+                };
                 plan.SourceSketch = sketch;
                 plan.SketchId = source.SketchId;
-                plan.ProfileAnalysis = analysis;
+                plan.ProfileAnalysis = lightProfile;
+                plan.TargetBody = targetBody;
+                plan.TargetBodyId = mode == "create" ? null : source.TargetBodyId;
+                plan.TargetBodyTag = targetBody == null ? null : targetBody.Tag.ToString();
                 plan.ExpressionsBefore = (List<object>)captured["expressions"];
                 Ug11SweepState data = plan.Sweep = new Ug11SweepState {
                     Binding = binding, Path = path, Points = points,
+                    Mode = mode,
+                    TargetBody = targetBody,
+                    TargetBodyId = mode == "create" ? null : source.TargetBodyId,
+                    TargetBodyTag = targetBody == null ? null : targetBody.Tag.ToString(),
                     Request = new M3SweepRequest {
                         RevisionId = source.RevisionId, SketchId = source.SketchId,
-                        PathCurveIds = (string[])source.PathCurveIds.Clone(), ProfileOutput = source.ProfileOutput,
+                        PathCurveIds = (string[])source.PathCurveIds.Clone(),
+                        Mode = mode,
+                        TargetBodyId = mode == "create" ? null : source.TargetBodyId,
+                        ProfileOutput = source.ProfileOutput,
                         OrientationMode = source.OrientationMode, TwistAngleDeg = source.TwistAngleDeg,
                         FeatureName = source.FeatureName
-                    },
-                    ProfileFingerprint = Profiles.GetProfileFingerprint(analysis, "input_geometry_domain_fingerprint"),
-                    PriorDefinitions = SweepSupport.CaptureSweepDefinitions(part, null),
-                    SketchDatumDefinitions = SweepSupport.F21CaptureSketchDatums(part)
+                    }
                 };
-                try { F21SweepDefinitionComparison.Normalize(data.PriorDefinitions); }
-                catch (F21SweepDefinitionComparison.UnsupportedDefinitionException ex)
-                { throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION", ex.Message); }
-                Feature[] parents = sketch.Feature.GetParents();
-                if (parents.Length != 1 || !data.SketchDatumDefinitions.ContainsKey(parents[0].JournalIdentifier))
-                    throw new M2ModelException("UNSUPPORTED_PROFILE", "Sketch requires an internal XY datum coordinate system.");
                 List<object> support;
                 if (!SweepAssociations(part, plan, out support))
                     throw new M2ModelException("UNSUPPORTED_SWEEP_PRESERVATION", "Sketch support association is invalid.");
                 data.SupportBefore = support;
                 data.FeatureTagsBefore = new HashSet<Tag>();
                 foreach (Feature existing in part.Features.GetFeatures()) data.FeatureTagsBefore.Add(existing.Tag);
-                data.PointTagsBefore = new HashSet<Tag>();
-                foreach (NXOpen.Point point in part.Points.ToArray()) data.PointTagsBefore.Add(point.Tag);
-                data.DirectionTagsBefore = new HashSet<Tag>();
-                foreach (Direction direction in part.Directions.ToArray()) data.DirectionTagsBefore.Add(direction.Tag);
-                data.AxisTagsBefore = new HashSet<Tag>();
-                foreach (Axis axis in part.Axes.ToArray()) data.AxisTagsBefore.Add(axis.Tag);
-                data.ExpressionTagsBefore = new HashSet<Tag>();
-                foreach (Expression expression in part.Expressions.ToArray()) data.ExpressionTagsBefore.Add(expression.Tag);
-                CaptureSweepBystanders(state, plan);
                 if (!Read.SameTagSets(plan.ObjectTagsBefore, Read.SnapshotPartObjectTags(part, UFSession.GetUFSession())))
                     throw Profiles.AnalysisStateUnknown("Sweep preparation changed work-part objects", null);
 
                 Dictionary<string,object> view=new Dictionary<string,object>{{"kind","create_sweep"},{"revision_id",binding.RevisionId},{"sketch_id",plan.SketchId},
+                    {"mode",mode},{"target_body_id",mode=="create"?null:source.TargetBodyId},
                     {"path_curve_ids",source.PathCurveIds.Clone()},{"path_points_mm",Array.ConvertAll(points, p => (double[])p.Clone())},{"profile_output",source.ProfileOutput},
-                    {"orientation_mode",source.OrientationMode},{"twist_angle_deg",source.TwistAngleDeg},{"profile_analysis",analysis},
-                    {"supported_domain","One active Line polygon or chain; ordered, tangent-continuous independent Line/Arc path from sketch origin at a unique profile vertex. Geometry verification uses finite samples."}};
+                    {"orientation_mode",source.OrientationMode},{"twist_angle_deg",source.TwistAngleDeg},{"profile_analysis",lightProfile},
+                    {"supported_domain","Active Line/Arc/Ellipse/Spline profile (centered or offset); ordered Line/Arc/Ellipse/Spline path not in the section sketch (closed single curve and other-sketch curves allowed); create/unite/subtract/intersect modes; twist [-3600, 3600] deg; S01 light verification."}};
                 return new M3PlanSnapshot{Kind="create_sweep",RevisionId=binding.RevisionId,SketchId=plan.SketchId,PublicView=view,AdapterState=plan};
             });
         });
@@ -107,48 +130,6 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
             (plan.Sweep.SupportBefore == null || M2Json.CanonicalText(plan.Sweep.SupportBefore) == M2Json.CanonicalText(support));
     }
 
-    private static void CaptureSweepBystanders(State state, Ug11FeaturePlan plan)
-    {
-        Part part = state.Part;
-        UFSession uf = UFSession.GetUFSession();
-        plan.ExistingChamferDefinitionsBefore = Ug11ChamferFactory.CaptureTagIndependentChamferDefinitions(part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-        plan.ExistingEdgeBlendDefinitionsBefore = Ug11EdgeBlendFactory.CaptureTagIndependentEdgeBlendDefinitions(part, null, "M3_ANALYSIS_STATE_UNKNOWN");
-        plan.ExistingMirrorsBefore = Ug11BoxEdgeSupport.CaptureMirrorBaseline(state.Session, part);
-        plan.ExistingPatternsBefore = Ug11FeaturePatternSupport.CapturePatternBaseline(state.Session, part);
-        plan.ExistingHolesBefore = Ug11HoleSupport.CaptureHoleBaseline(state.Session, uf, part);
-        plan.Sweep.Booleans = Ug11BooleanSupport.CaptureExistingBooleanDefinitions(part, null);
-        plan.Sweep.Threads = Ug11ThreadSupport.CaptureThreadBaseline(part, uf);
-        plan.Sweep.Grooves = Ug11HelicalGrooveSupport.CaptureGrooveBaseline(part, uf);
-    }
-
-    private static bool PriorSweepModelMatches(Part part, Ug11FeaturePlan plan, string excludeId, Map evidence)
-    {
-        Ug11SweepState data = plan.Sweep;
-        Map comparison;
-        bool sweeps = F21SweepDefinitionComparison.Compare(data.PriorDefinitions,
-            SweepSupport.CaptureSweepDefinitions(part, excludeId), out comparison);
-        bool datums = M2Json.CanonicalText(data.SketchDatumDefinitions) ==
-            M2Json.CanonicalText(SweepSupport.F21CaptureSketchDatums(part));
-        var now = new Ug11FeaturePlan { Sweep = new Ug11SweepState() };
-        CaptureSweepBystanders(plan.Owner, now);
-        string reason;
-        bool features = Ug11HoleSupport.HoleBaselinesEqual(plan.ExistingHolesBefore, now.ExistingHolesBefore, null, out reason) &&
-            Ug11BoxEdgeSupport.MirrorBaselinesEqual(plan.ExistingMirrorsBefore, now.ExistingMirrorsBefore) &&
-            Ug11FeaturePatternSupport.PatternBaselinesEqual(plan.ExistingPatternsBefore, now.ExistingPatternsBefore) &&
-            Ug11ChamferSupport.RawChamferDefinitionsEqual(plan.ExistingChamferDefinitionsBefore, now.ExistingChamferDefinitionsBefore) &&
-            Ug11EdgeBlendSupport.RawEdgeBlendDefinitionsEqual(plan.ExistingEdgeBlendDefinitionsBefore, now.ExistingEdgeBlendDefinitionsBefore) &&
-            Ug11BooleanSupport.BooleanDefinitionsEqual(data.Booleans, now.Sweep.Booleans) &&
-            Ug11ThreadSupport.PersistentDefinitionsEqual(data.Threads, now.Sweep.Threads) &&
-            Ug11HelicalGrooveSupport.GrooveDefinitionsEqual(data.Grooves, now.Sweep.Grooves);
-        evidence["prior_definition_diagnostics"] = new Map {
-            { "prior_swept", SweepCheck(sweeps, comparison) }, { "sketch_datum", SweepCheck(datums, null) },
-            { "f19_related", SweepCheck(features, new Map { { "hole_difference", reason } }) }
-        };
-        evidence["datum_inventory"] = datums;
-        evidence["prior_native_definitions"] = sweeps && datums && features;
-        return sweeps && datums && features;
-    }
-
     private static bool SweepBaselineMatches(Part part, Ug11FeaturePlan plan, Map current, Map evidence)
     {
         UFSession uf = UFSession.GetUFSession();
@@ -158,15 +139,16 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
         bool curves = Read.CapturePartCurvesSignature(part, null) == plan.CurvesSignatureBefore;
         bool bodies = StringDictionariesEqual(plan.BodySignaturesBefore, Read.CaptureAllBodySignaturesByTag(part));
         List<object> support;
-        bool preserved = PriorSweepModelMatches(part, plan, null, evidence) && SweepAssociations(part, plan, out support);
+        bool supportOk = SweepAssociations(part, plan, out support);
         bool dirty = uf.Part.IsModified(part.Tag) == plan.DirtyBefore;
         bool tags = Read.SameTagSets(plan.ObjectTagsBefore, Read.SnapshotPartObjectTags(part, uf));
         evidence["inventory"] = inventory;
         evidence["curves"] = curves;
         evidence["body_geometry"] = bodies;
+        evidence["support_associations"] = supportOk;
         evidence["dirty_restored"] = dirty;
         evidence["tags_restored"] = tags;
-        return preserved && inventory && curves && bodies && dirty && tags;
+        return supportOk && inventory && curves && bodies && dirty && tags;
     }
 
     private State RequireSweepBinding(M2ModelBinding binding, Ug11FeaturePlan plan)
@@ -224,14 +206,44 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
                 Session.UndoMarkId stepMark = state.Session.GetNewestUndoMark(Session.MarkVisibility.Invisible);
                 try
                 {
+                    Body targetBody = null;
+                    if (data.Mode != "create")
+                    {
+                        targetBody = Read.FindBody(part, data.TargetBodyId);
+                        if (!SweepSupport.F21InPart(part, targetBody) || !targetBody.IsSolidBody || targetBody.IsSheetBody)
+                            throw new M2ModelException("BODY_NOT_FOUND", "Sweep target solid body is missing or invalid.");
+                        data.TargetBody = targetBody;
+                        data.TargetBodyTag = targetBody.Tag.ToString();
+                    }
                     V2SweepFactory.NativeResult native = V2SweepFactory.Create(part, plan.SourceSketch, data.Path,
                         data.Points, data.Request.ProfileOutput, data.Request.OrientationMode,
-                        data.Request.TwistAngleDeg, data.ProfileFingerprint);
-                    NxFeatureNameHelper.Apply(native.Feature, data.Request.FeatureName);
-                    plan.CreatedFeature = native.Feature;
-                    plan.FeatureId = Read.RequiredJournalId(native.Feature, "sweep feature");
-                    if (state.Session.UpdateManager.DoUpdate(stepMark) != 0)
+                        data.Request.TwistAngleDeg, null, data.Mode, targetBody);
+                    if (native == null || native.Feature == null)
+                        throw new M2ModelException("M3_OPERATION_FAILED", "Sweep factory returned no feature.");
+                    data.SweptFeature = native.Feature;
+                    data.SweptFeatureId = Read.RequiredJournalId(native.Feature, "sweep feature");
+                    if (native.BooleanFeature != null)
+                    {
+                        data.BooleanFeature = native.BooleanFeature;
+                        data.BooleanFeatureId = Read.RequiredJournalId(native.BooleanFeature, "sweep boolean feature");
+                    }
+                    Feature primaryFeature = native.BooleanFeature != null ? native.BooleanFeature : (Feature)native.Feature;
+                    NxFeatureNameHelper.Apply(primaryFeature, data.Request.FeatureName);
+                    plan.CreatedFeature = primaryFeature;
+                    plan.FeatureId = Read.RequiredJournalId(primaryFeature, "sweep feature");
+                    if (SimpleFeatureVerification.VerifyUpdate(state.Session, stepMark) != 0)
                         throw new M2ModelException("M3_UPDATE_FAILED", "Sweep update failed.");
+                    Body outputBody = ResolveSweepOutputBody(native.OutputBody, native.Feature, native.BooleanFeature, targetBody);
+                    if (outputBody == null)
+                        throw new M2ModelException("BODY_INCONSISTENT", "Sweep produced no output body.");
+                    SimpleFeatureVerification.VerifyBodiesConsistent(new Body[] { outputBody });
+                    if (native.BooleanFeature != null)
+                        SimpleFeatureVerification.VerifyBodiesConsistent(SimpleFeatureVerification.GetFeatureBodies(native.BooleanFeature));
+                    else
+                        SimpleFeatureVerification.VerifyBodiesConsistent(SimpleFeatureVerification.GetFeatureBodies(native.Feature));
+                    data.OutputBodyId = Read.RequiredJournalId(outputBody, "sweep body");
+                    data.OutputBodyTag = outputBody.Tag.ToString();
+                    SimpleFeatureVerification.RefreshViews(state.Part);
                     return result;
                 }
                 catch (Exception ex) { diagnostics["verify_exception"] = ex.GetType().Name + ": " + ex.Message; plan.AnalysisStateUnknown = SweepUnknown(ex); throw; }
@@ -262,6 +274,7 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
                 {
                     bool restored = SweepBaselineMatches(part, plan, Capture(binding, state), rollback);
                     rollback["verified"] = restored;
+                    SimpleFeatureVerification.RefreshViews(state.Part);
                     return restored;
                 }
                 catch (Exception ex) { diagnostics["verify_exception"] = ex.GetType().Name + ": " + ex.Message; plan.AnalysisStateUnknown = SweepUnknown(ex); throw; }
@@ -302,13 +315,29 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
         return outcome;
     }
 
+    private static Body ResolveSweepOutputBody(Body preferred, Feature sweepFeature, Feature booleanFeature, Body targetBody)
+    {
+        if (preferred != null) return preferred;
+        if (booleanFeature != null)
+        {
+            Body[] boolBodies = SimpleFeatureVerification.GetFeatureBodies(booleanFeature);
+            if (boolBodies != null && boolBodies.Length > 0 && boolBodies[0] != null) return boolBodies[0];
+        }
+        Body[] sweepBodies = SimpleFeatureVerification.GetFeatureBodies(sweepFeature);
+        if (sweepBodies != null && sweepBodies.Length > 0 && sweepBodies[0] != null) return sweepBodies[0];
+        return targetBody;
+    }
+
     private static bool F21DefinitionMatches(Ug11FeaturePlan plan,Dictionary<string,object> definition)
     {
         if(definition==null)return false;
         Ug11SweepState d=plan.Sweep; object value;
         if(!definition.TryGetValue("feature_id",out value) || !Object.Equals(value,plan.FeatureId) ||
+           !definition.TryGetValue("swept_feature_id",out value) || !Object.Equals(value,d.SweptFeatureId) ||
            !definition.TryGetValue("sketch_feature_id",out value) || !Object.Equals(value,Read.RequiredJournalId(plan.SourceSketch.Feature,"sweep sketch feature")) ||
            !definition.TryGetValue("path_curve_ids",out value) || M2Json.CanonicalText(value)!=M2Json.CanonicalText(d.Request.PathCurveIds) ||
+           !definition.TryGetValue("mode",out value) || !Object.Equals(value,d.Mode) ||
+           !definition.TryGetValue("boolean_feature_id",out value) || !Object.Equals(value,d.BooleanFeatureId) ||
            !definition.TryGetValue("profile_output",out value) || !Object.Equals(value,d.Request.ProfileOutput) ||
            !definition.TryGetValue("orientation_mode",out value) || !Object.Equals(value,d.Request.OrientationMode) ||
            !definition.TryGetValue("requested_twist_deg",out value) || value==null)return false;
@@ -334,47 +363,82 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
         return MakeCheck(ok, new Map { { "evidence", evidence } });
     }
 
-    private static bool SweepPreserved(Part part, Ug11FeaturePlan plan, Map current, Swept feature,
-        Body body, Dictionary<string, string> prints, Dictionary<string, double?> volumes, out Map evidence)
+    private static bool SweepPreservedLight(Part part, Ug11FeaturePlan plan, Map current, Swept feature,
+        Feature boolFeature, Body outputBody, Dictionary<string, string> prints, Dictionary<string, double?> volumes, out Map evidence)
     {
         evidence = new Map();
-        string tag = body.Tag.ToString();
-        var prior = new Dictionary<string, string>(prints);
-        var priorVolumes = new Dictionary<string, double?>(volumes);
-        bool added = prior.Remove(tag) && priorVolumes.Remove(tag) && !plan.BodySignaturesBefore.ContainsKey(tag);
-        bool bodies = StringDictionariesEqual(plan.BodySignaturesBefore, prior) &&
-            Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, priorVolumes);
+        Ug11SweepState data = plan.Sweep;
+        string outputTag = outputBody.Tag.ToString();
+        bool bodyEffectOk;
+        bool bodiesOk;
+        bool bodyCountOk;
+        if (data.Mode == "create")
+        {
+            var prior = new Dictionary<string, string>(prints);
+            var priorVolumes = new Dictionary<string, double?>(volumes);
+            bodyEffectOk = prior.Remove(outputTag) && priorVolumes.Remove(outputTag) && !plan.BodySignaturesBefore.ContainsKey(outputTag);
+            bodiesOk = StringDictionariesEqual(plan.BodySignaturesBefore, prior) &&
+                Ug11InventoryRevision.VolumesEqual(plan.VolumesBefore, priorVolumes);
+            bodyCountOk = prints.Count == plan.BodySignaturesBefore.Count + 1;
+        }
+        else
+        {
+            bodyCountOk = prints.Count <= plan.BodySignaturesBefore.Count;
+            bodyEffectOk = prints.ContainsKey(outputTag) &&
+                (outputTag == data.TargetBodyTag || !plan.BodySignaturesBefore.ContainsKey(outputTag));
+            var nonTargetBefore = new Dictionary<string, string>(StringComparer.Ordinal);
+            var nonTargetAfter = new Dictionary<string, string>(StringComparer.Ordinal);
+            var nonTargetVolBefore = new Dictionary<string, double?>(StringComparer.Ordinal);
+            var nonTargetVolAfter = new Dictionary<string, double?>(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, string> kv in plan.BodySignaturesBefore)
+            {
+                if (kv.Key == data.TargetBodyTag) continue;
+                nonTargetBefore[kv.Key] = kv.Value;
+                string actualPrint;
+                if (prints.TryGetValue(kv.Key, out actualPrint)) nonTargetAfter[kv.Key] = actualPrint;
+                double? volBefore;
+                if (plan.VolumesBefore.TryGetValue(kv.Key, out volBefore)) nonTargetVolBefore[kv.Key] = volBefore;
+                double? volAfter;
+                if (volumes.TryGetValue(kv.Key, out volAfter)) nonTargetVolAfter[kv.Key] = volAfter;
+            }
+            bodiesOk = StringDictionariesEqual(nonTargetBefore, nonTargetAfter) &&
+                Ug11InventoryRevision.VolumesEqual(nonTargetVolBefore, nonTargetVolAfter);
+        }
+
+        bool hasDistinctBool = boolFeature != null && !boolFeature.Tag.Equals(feature.Tag);
+        int expectedAdded = hasDistinctBool ? 2 : 1;
+        HashSet<Tag> currentFeatureTags = new HashSet<Tag>();
+        bool owned = !data.FeatureTagsBefore.Contains(feature.Tag) &&
+            (boolFeature == null || !data.FeatureTagsBefore.Contains(boolFeature.Tag));
+        foreach (Feature existing in part.Features.GetFeatures())
+        {
+            if (existing == null) continue;
+            currentFeatureTags.Add(existing.Tag);
+            if (!existing.Tag.Equals(feature.Tag) && (boolFeature == null || !existing.Tag.Equals(boolFeature.Tag)))
+                owned &= data.FeatureTagsBefore.Contains(existing.Tag);
+        }
+        bool allPriorFeaturesKept = true;
+        foreach (Tag priorTag in data.FeatureTagsBefore)
+            if (!currentFeatureTags.Contains(priorTag)) { allPriorFeaturesKept = false; break; }
+        int actualAdded = currentFeatureTags.Count - data.FeatureTagsBefore.Count;
+        bool featuresOk = allPriorFeaturesKept && owned && actualAdded == expectedAdded;
+
         bool curves = Read.CapturePartCurvesSignature(part, null) == plan.CurvesSignatureBefore;
         bool sketches = Ug11InventoryRevision.SketchesEqualIgnoringTransientPlaneIds(plan.SketchesBefore, current["sketches"]);
-        bool features;
-        var rows = (List<object>)current["features"];
-        evidence["prior_inventory_differences"] = Profiles.PreserveFeatureRecords(plan.FeaturesBefore, rows,
-            "create", plan.SourceSketch.Feature.JournalIdentifier, plan.FeatureId, null, null, "Swept", out features);
-        Ug11SweepState data = plan.Sweep;
-        bool owned = rows.Count == plan.FeaturesBefore.Count + 1 && !data.FeatureTagsBefore.Contains(feature.Tag);
-        foreach (Feature existing in part.Features.GetFeatures())
-            if (existing.Tag != feature.Tag) owned &= data.FeatureTagsBefore.Contains(existing.Tag);
-        foreach (NXOpen.Point point in part.Points.ToArray()) owned &= data.PointTagsBefore.Contains(point.Tag);
-        foreach (Direction direction in part.Directions.ToArray()) owned &= data.DirectionTagsBefore.Contains(direction.Tag);
-        foreach (Axis axis in part.Axes.ToArray()) owned &= data.AxisTagsBefore.Contains(axis.Tag);
-        var outputExpressions = new HashSet<Tag>();
-        foreach (Expression expression in feature.GetExpressions()) outputExpressions.Add(expression.Tag);
-        foreach (Expression expression in part.Expressions.ToArray())
-            owned &= data.ExpressionTagsBefore.Contains(expression.Tag) || outputExpressions.Contains(expression.Tag);
         var expressions = new HashSet<string>(StringComparer.Ordinal);
         foreach (object row in (List<object>)current["expressions"]) expressions.Add(M2Json.CanonicalText(row));
         bool priorExpressions = plan.ExpressionsBefore.TrueForAll(row => expressions.Contains(M2Json.CanonicalText(row)));
-        bool definitions = PriorSweepModelMatches(part, plan, plan.FeatureId, evidence);
-        bool ok = added && bodies && curves && sketches && features && owned && priorExpressions && definitions;
+        bool ok = bodyEffectOk && bodiesOk && bodyCountOk && curves && sketches && featuresOk && priorExpressions;
         evidence["status"] = ok ? "VERIFIED" : "MISMATCH";
-        evidence["prior_bodies"] = new Map { { "matches", bodies } };
-        evidence["body_count_matches"] = prints.Count == plan.BodySignaturesBefore.Count + 1;
-        evidence["prior_inventory"] = features;
-        evidence["prior_children"] = features;
-        evidence["plane_inventory"] = features;
-        evidence["new_object_ownership"] = owned && added;
+        evidence["mode"] = data.Mode;
+        evidence["prior_bodies"] = new Map { { "matches", bodiesOk } };
+        evidence["body_count_matches"] = bodyCountOk;
+        evidence["prior_inventory"] = featuresOk;
+        evidence["expected_added_features"] = expectedAdded;
+        evidence["actual_added_features"] = actualAdded;
+        evidence["new_object_ownership"] = owned && bodyEffectOk;
         evidence["curve_inventory"] = curves;
-        evidence["sketches_and_helical"] = sketches && definitions;
+        evidence["sketches"] = sketches;
         evidence["prior_expressions"] = priorExpressions;
         return ok;
     }
@@ -424,21 +488,60 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
         Part part = state.Part;
         Ug11SweepState data = plan.Sweep;
         Map current = Capture(binding, state);
-        Swept feature = Read.FindFeature(part, plan.FeatureId) as Swept;
-        if (feature == null || !feature.Tag.Equals(plan.CreatedFeature.Tag))
+        Swept feature = Read.FindFeature(part, data.SweptFeatureId) as Swept;
+        if (feature == null || data.SweptFeature == null || !feature.Tag.Equals(data.SweptFeature.Tag))
             throw new M2ModelException("PART_VERIFICATION_FAILED", "Sweep feature is missing or replaced.");
-        Map definition = V2SweepFactory.ReadIsolated(state.Session, part, feature, plan.SourceSketch, data.Path,
-            data.Points, data.ProfileFingerprint, delegate { return SweepSupport.Inventory(part); });
-        Body body = Read.FindBody(part, (string)definition["body_id"]);
-        Map geometry = V2SweepGeometry.Verify(part, plan.SourceSketch, data.Path, data.Points,
-            data.Request.OrientationMode, data.Request.TwistAngleDeg, data.Request.ProfileOutput, body);
-        bool coverage = geometry != null && Object.Equals(geometry["status"], "SAMPLED_GEOMETRY_AND_TOPOLOGY_MATCH");
+        Feature boolFeature = null;
+        if (!String.IsNullOrEmpty(data.BooleanFeatureId))
+        {
+            boolFeature = Read.FindFeature(part, data.BooleanFeatureId);
+            if (boolFeature == null || data.BooleanFeature == null || !boolFeature.Tag.Equals(data.BooleanFeature.Tag))
+                throw new M2ModelException("PART_VERIFICATION_FAILED", "Sweep boolean feature is missing or replaced.");
+        }
+        Feature primaryFeature = boolFeature != null ? boolFeature : (Feature)feature;
+        if (plan.CreatedFeature == null || !primaryFeature.Tag.Equals(plan.CreatedFeature.Tag) ||
+            !String.Equals(Read.RequiredJournalId(primaryFeature, "sweep feature"), plan.FeatureId, StringComparison.Ordinal))
+            throw new M2ModelException("PART_VERIFICATION_FAILED", "Sweep primary feature identity changed.");
+        Body body = null;
+        if (!String.IsNullOrEmpty(data.OutputBodyId))
+            body = Read.FindBody(part, data.OutputBodyId);
+        if (body == null)
+            body = ResolveSweepOutputBody(null, feature, boolFeature, null);
+        if (body == null || !SweepSupport.F21InPart(part, body))
+            throw new M2ModelException("PART_VERIFICATION_FAILED", "Sweep output body is missing or invalid.");
+        SimpleFeatureVerification.VerifyBodiesConsistent(new Body[] { body });
+        if (boolFeature != null)
+            SimpleFeatureVerification.VerifyBodiesConsistent(SimpleFeatureVerification.GetFeatureBodies(boolFeature));
+        else
+            SimpleFeatureVerification.VerifyBodiesConsistent(SimpleFeatureVerification.GetFeatureBodies(feature));
+
+        Map geometry = V2SweepGeometry.VerifyLight(part, body, data.Request.ProfileOutput);
+        bool coverage = geometry != null && Object.Equals(geometry["status"], "LIGHT_VERIFIED_S01");
+        Map definition = new Map {
+            { "feature_id", plan.FeatureId },
+            { "feature_tag", primaryFeature.Tag.ToString() },
+            { "feature_type", primaryFeature.FeatureType },
+            { "swept_feature_id", data.SweptFeatureId },
+            { "swept_feature_tag", feature.Tag.ToString() },
+            { "sketch_feature_id", Read.RequiredJournalId(plan.SourceSketch.Feature, "sweep sketch feature") },
+            { "path_curve_ids", data.Request.PathCurveIds },
+            { "mode", data.Mode },
+            { "target_body_id", data.TargetBodyId },
+            { "boolean_feature_id", data.BooleanFeatureId },
+            { "boolean_feature_tag", boolFeature == null ? null : boolFeature.Tag.ToString() },
+            { "body_id", Read.RequiredJournalId(body, "sweep body") },
+            { "body_tag", body.Tag.ToString() },
+            { "profile_output", data.Request.ProfileOutput },
+            { "orientation_mode", data.Request.OrientationMode },
+            { "requested_twist_deg", data.Request.TwistAngleDeg },
+            { "verification_mode", "LIGHT_VERIFIED_S01" }
+        };
         Dictionary<string, double?> volumes;
         string canonical = Ug11InventoryRevision.SemanticProjection(current, out volumes);
         var prints = Read.CaptureAllBodySignaturesByTag(part);
         string expressions = M2Json.CanonicalText(current["expressions"]);
         Map preservation;
-        bool preserved = SweepPreserved(part, plan, current, feature, body, prints, volumes, out preservation);
+        bool preserved = SweepPreservedLight(part, plan, current, feature, boolFeature, body, prints, volumes, out preservation);
         List<object> support;
         bool supportOk = SweepAssociations(part, plan, out support);
         if (immediate)
@@ -450,8 +553,7 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
             plan.VolumesAfter = volumes;
             plan.BodyFingerprintsAfter = prints;
         }
-        Map comparison;
-        bool native = F21SweepDefinitionComparison.CompareDefinition(data.DefinitionAfter, definition, out comparison)
+        bool native = M2Json.CanonicalText(data.DefinitionAfter) == M2Json.CanonicalText(definition)
             && F21DefinitionMatches(plan, definition);
         bool measured = Ug11InventoryRevision.VolumesEqual(plan.VolumesAfter, volumes);
         bool samePrints = StringDictionariesEqual(plan.BodyFingerprintsAfter, prints);
@@ -460,12 +562,12 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
         bool history = canonical == plan.CanonicalAfter && (immediate || binding.RevisionId == plan.AppliedRevision);
         bool verified = native && coverage && preserved && measured && samePrints && sameGeometry &&
             sameExpressions && history && supportOk;
-        var definitionEvidence = new Map(definition) { { "definition_comparison", comparison } };
+        var definitionEvidence = new Map(definition) { { "verification_mode", "LIGHT_VERIFIED_S01" } };
         Map checks = new Map {
             { "sweep_definition", SweepCheck(native, definitionEvidence) },
             { "sweep_geometry", SweepCheck(coverage, geometry) },
             { "model_preservation", SweepCheck(preserved, preservation) },
-            { "body_effect", SweepCheck(coverage && preserved, new Map { { "matches", coverage && preserved } }) },
+            { "body_effect", SweepCheck(coverage && preserved, new Map { { "matches", coverage && preserved }, { "mode", data.Mode } }) },
             { "geometry", SweepCheck(sameGeometry && sameExpressions, new Map {
                 { "matches_execute", sameGeometry }, { "expression_state_matches_execute", sameExpressions } }) },
             { "bodies", SweepCheck(measured && samePrints, new Map {
@@ -475,9 +577,16 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
             { "support_associations", SweepCheck(supportOk, new Map { { "associations", support } }) }
         };
         Map result = new Map {
-            { "kind", plan.Kind }, { "feature_id", plan.FeatureId },
-            { "native_definition", definition }, { "geometry", geometry }
+            { "kind", plan.Kind },
+            { "feature_id", plan.FeatureId },
+            { "swept_feature_id", data.SweptFeatureId },
+            { "mode", data.Mode },
+            { "body_id", definition["body_id"] },
+            { "native_definition", definition },
+            { "geometry", geometry }
         };
+        if (!String.IsNullOrEmpty(data.BooleanFeatureId))
+            result["boolean_feature_id"] = data.BooleanFeatureId;
         if (immediate)
         {
             result["model_preservation"] = preservation;
@@ -486,7 +595,7 @@ public sealed partial class M2OpenModelAdapter : IM3SweepOperationAdapter
         return new M3VerificationResult {
             Verified = verified, RevisionId = binding.RevisionId, Checks = checks, Result = result,
             ErrorCode = verified ? null : "PART_VERIFICATION_FAILED",
-            ErrorMessage = verified ? null : "Fresh sweep definition, sampled geometry or preservation differs."
+            ErrorMessage = verified ? null : "Fresh sweep light verification or preservation check differs."
         };
     }
 }

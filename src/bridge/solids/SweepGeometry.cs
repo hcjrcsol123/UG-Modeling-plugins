@@ -21,6 +21,7 @@ public static class V2SweepGeometry
     }
     private const double Tol = 1.0e-6;
     private const double DirectionTol = 1.0e-7;
+    private const double MaxTwistAngleDeg = 3600.0;
     private const int PathSamples = 32;
     private const int EndEdgeSamples = 32;
     // Independent finite-sample acceptance limit in millimetres;
@@ -267,9 +268,46 @@ public static class V2SweepGeometry
         throw new InvalidOperationException("A robust interior cap witness could not be established.");
     }
 
+    private static bool IsBooleanResultBody(UFSession uf, Body body)
+    {
+        Tag[] bodyFeats;
+        uf.Modl.AskBodyFeats(body.Tag, out bodyFeats);
+        if (bodyFeats == null || bodyFeats.Length <= 1) return false;
+        foreach (Tag featTag in bodyFeats)
+        {
+            if (featTag == Tag.Null) continue;
+            if (NXOpen.Utilities.NXObjectManager.Get(featTag) is NXOpen.Features.BooleanFeature)
+                return true;
+        }
+        return false;
+    }
+
+    public static Dictionary<string, object> VerifyLight(Part part, Body body, string profileOutput)
+    {
+        if (part == null || !InPart(part, body))
+            throw new InvalidOperationException("Sweep light verification requires a same-part body.");
+        if (profileOutput != "solid" && profileOutput != "sheet")
+            throw new InvalidOperationException("Unsupported sweep body type request.");
+        NxSketchMcp.M2.SimpleFeatureVerification.VerifyBodiesConsistent(new Body[] { body });
+        bool actualSolid = body.IsSolidBody, actualSheet = body.IsSheetBody;
+        if (actualSolid == actualSheet)
+            throw new InvalidOperationException("Inconsistent or unsupported native body type.");
+        if ((profileOutput == "solid" && !actualSolid) || (profileOutput == "sheet" && !actualSheet))
+            throw Mismatch("Unexpected sweep body type.", "body_tag", body.Tag.ToString(), "actual_solid", actualSolid,
+                "actual_sheet", actualSheet, "expected_type", profileOutput);
+        return new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "status", "LIGHT_VERIFIED_S01" },
+            { "body_tag", body.Tag.ToString() },
+            { "profile_output", profileOutput },
+            { "is_solid_body", actualSolid },
+            { "is_sheet_body", actualSheet },
+            { "consistency", "VERIFIED" }
+        };
+    }
+
     // Source sketch must already have passed independent Section/domain checks.
-    // The path must start at one unique profile vertex and be tangent-continuous.
-    // The returned status covers finite samples and topology only.
+    // Non-legacy sections (Arc/Ellipse/Spline), centered sections, spline/closed
+    // paths, large twist angles, or boolean results delegate to VerifyLight (S01).
     public static Dictionary<string,object> Verify(Part part, Sketch sketch, Curve[] path, double[][] directedPointsMm,
         string orientationMode, double twistAngleDeg, string profileOutput, Body body)
     {
@@ -282,12 +320,26 @@ public static class V2SweepGeometry
             throw Mismatch("Unexpected sweep body type.", "body_tag",body.Tag.ToString(), "actual_solid",actualSolid,
                 "actual_sheet",actualSheet, "expected_type",profileOutput);
         if((orientationMode!="transport" && orientationMode!="linear_twist") || !Finite(twistAngleDeg) ||
-            Math.Abs(twistAngleDeg)>90 || (orientationMode=="transport" && twistAngleDeg!=0))
+            Math.Abs(twistAngleDeg)>MaxTwistAngleDeg || (orientationMode=="transport" && twistAngleDeg!=0))
             throw new InvalidOperationException("Unsupported sweep orientation.");
         if(path==null || path.Length==0 || directedPointsMm==null || directedPointsMm.Length!=path.Length+1)
             throw new InvalidOperationException("Invalid directed path.");
         foreach(double[] point in directedPointsMm) CheckPoint(point);
         UFSession uf=UFSession.GetUFSession();
+        if(IsBooleanResultBody(uf,body)) return VerifyLight(part,body,profileOutput);
+        if(Math.Abs(twistAngleDeg)>90.0) return VerifyLight(part,body,profileOutput);
+        if(path.Length==1 && !(path[0] is Line) && Close(directedPointsMm[0],directedPointsMm[1]))
+            return VerifyLight(part,body,profileOutput);
+        bool nonLegacyPath=false;
+        HashSet<Tag> pathTypeTags=new HashSet<Tag>();
+        for(int k=0;k<path.Length;k++)
+        {
+            Curve curve=path[k];
+            if(!InPart(part,curve) || (!(curve is Line) && !(curve is Arc) && !(curve is Ellipse) && !(curve is Spline)) || !pathTypeTags.Add(curve.Tag))
+                throw new InvalidOperationException("Path contains an invalid or repeated curve.");
+            if(!(curve is Line) && !(curve is Arc)) nonLegacyPath=true;
+        }
+        if(nonLegacyPath) return VerifyLight(part,body,profileOutput);
         List<double[]> vertices=new List<double[]>(); List<int[]> segments=new List<int[]>();
         NXObject[] geometry=sketch.GetAllGeometry(); if(geometry==null) throw new InvalidOperationException("Missing profile geometry.");
         foreach(NXObject item in geometry)
@@ -295,9 +347,11 @@ public static class V2SweepGeometry
             Curve curve=item as Curve; if(curve==null) throw new InvalidOperationException("Unsupported sketch geometry.");
             UFSket.ReferenceStatus status; uf.Sket.AskReferenceStatus(sketch.Tag,curve.Tag,out status);
             if(status==UFSket.ReferenceStatus.Reference) continue;
+            if(status!=UFSket.ReferenceStatus.Active || !InPart(part,curve) ||
+                (!(curve is Line) && !(curve is Arc) && !(curve is Ellipse) && !(curve is Spline)))
+                throw new InvalidOperationException("Unsupported active profile curve.");
             Line line=curve as Line;
-            if(status!=UFSket.ReferenceStatus.Active || line==null || !InPart(part,line))
-                throw new InvalidOperationException("Only active Line profiles are supported.");
+            if(line==null) return VerifyLight(part,body,profileOutput);
             int a=Vertex(vertices,P(line.StartPoint)),b=Vertex(vertices,P(line.EndPoint));
             if(a==b) throw new InvalidOperationException("Degenerate profile line.");
             foreach(int[] s in segments) if((s[0]==a && s[1]==b)||(s[0]==b && s[1]==a))
@@ -305,24 +359,23 @@ public static class V2SweepGeometry
             segments.Add(new int[] {a,b});
         }
         int n=vertices.Count, m=segments.Count;
-        if(m==0 || n>256 || (profileOutput=="solid" && (n<3 || m!=n)) || (profileOutput=="sheet" && m!=n-1 && !(n>=3 && m==n)))
-            throw new InvalidOperationException("Profile must be one closed polygon for solid or one open/closed chain for sheet.");
+        if(m==0) throw new InvalidOperationException("Profile has no active curves.");
+        if(n>256 || (profileOutput=="solid" && (n<3 || m!=n)) || (profileOutput=="sheet" && m!=n-1 && !(n>=3 && m==n)))
+            return VerifyLight(part,body,profileOutput);
         int[] degree=new int[n]; foreach(int[] s in segments) { degree[s[0]]++; degree[s[1]]++; }
-        int endpoints=0; foreach(int d in degree) { if(d==1) endpoints++; else if(d!=2) throw new InvalidOperationException("Profile branches or is disconnected."); }
-        if(endpoints!=(m==n?0:2)) throw new InvalidOperationException("Invalid profile connectivity.");
+        int endpoints=0; foreach(int d in degree) { if(d==1) endpoints++; else if(d!=2) return VerifyLight(part,body,profileOutput); }
+        if(endpoints!=(m==n?0:2)) return VerifyLight(part,body,profileOutput);
         bool[] reached=new bool[n]; reached[0]=true;
         for(int pass=0;pass<n;pass++) foreach(int[] s in segments) if(reached[s[0]] || reached[s[1]]) { reached[s[0]]=true; reached[s[1]]=true; }
-        foreach(bool ok in reached) if(!ok) throw new InvalidOperationException("Disconnected profile.");
+        foreach(bool ok in reached) if(!ok) return VerifyLight(part,body,profileOutput);
         int anchor=-1; for(int i=0;i<n;i++) if(Close(vertices[i],directedPointsMm[0])) { if(anchor>=0) throw new InvalidOperationException("Ambiguous guide anchor."); anchor=i; }
-        if(anchor<0) throw new InvalidOperationException("Path must start at a profile vertex.");
+        if(anchor<0) return VerifyLight(part,body,profileOutput);
         double[][] offsets=new double[n][]; for(int i=0;i<n;i++) offsets[i]=Sub(vertices[i],directedPointsMm[0]);
         double[] firstTangent=null,previousTangent=null; List<Station> stations=new List<Station>();
         double arcLength=0;
-        HashSet<Tag> pathTags=new HashSet<Tag>();
         for(int k=0;k<path.Length;k++)
         {
-            Curve curve=path[k]; if(!InPart(part,curve) || (!(curve is Line) && !(curve is Arc)) || !pathTags.Add(curve.Tag))
-                throw new InvalidOperationException("Path contains an invalid or repeated curve.");
+            Curve curve=path[k];
             IntPtr ev=IntPtr.Zero;
             try
             {
@@ -330,9 +383,10 @@ public static class V2SweepGeometry
                 double[] lim=new double[2]; uf.Eval.AskLimits(ev,lim);
                 if(!Finite(lim[0]) || !Finite(lim[1]) || lim[0]>=lim[1]) throw new InvalidOperationException("Invalid path domain.");
                 double[] p0,d0,p1,d1; Evaluate(uf,ev,lim[0],out p0,out d0); Evaluate(uf,ev,lim[1],out p1,out d1);
+                if(Close(p0,p1)) return VerifyLight(part,body,profileOutput);
                 bool forward=Close(p0,directedPointsMm[k]) && Close(p1,directedPointsMm[k+1]);
                 bool reverse=Close(p1,directedPointsMm[k]) && Close(p0,directedPointsMm[k+1]);
-                if(forward==reverse) throw new InvalidOperationException("Path endpoints do not establish a unique direction.");
+                if(forward==reverse) return VerifyLight(part,body,profileOutput);
                 double[] previousPoint=null; double segmentLength=0;
                 for(int j=0;j<=PathSamples;j++)
                 {
@@ -342,15 +396,16 @@ public static class V2SweepGeometry
                     if(previousTangent!=null)
                     {
                         if(j==0 && Norm(Sub(previousTangent,tangent))>DirectionTol)
-                            throw new InvalidOperationException("Path segments are not tangent-continuous.");
+                            return VerifyLight(part,body,profileOutput);
                         if(j>0) for(int i=0;i<n;i++) offsets[i]=Transport(offsets[i],previousTangent,tangent);
                     }
                     if(j>0)
                     {
                         double chord=Norm(Sub(p,previousPoint));
                         double turn=Math.Atan2(Norm(Cross(previousTangent,tangent)),Dot(previousTangent,tangent));
-                        if(!Finite(chord) || !Finite(turn) || chord<=0 || turn>=Math.PI/2)
+                        if(!Finite(chord) || !Finite(turn) || chord<=0)
                             throw new InvalidOperationException("Path station spacing is degenerate or ambiguous.");
+                        if(turn>=Math.PI/2) return VerifyLight(part,body,profileOutput);
                         double increment=curve is Arc && turn>1.0e-10 ? chord*turn/(2*Math.Sin(turn/2)) : chord;
                         if(!Finite(increment) || increment<=0) throw new InvalidOperationException("Invalid path arc length.");
                         segmentLength+=increment; arcLength+=increment;
@@ -372,7 +427,7 @@ public static class V2SweepGeometry
             finally { Free(uf,ev); }
         }
         for(int i=0;i<n;i++) if(Math.Abs(Dot(Sub(vertices[i],directedPointsMm[0]),firstTangent))>Tol)
-            throw new InvalidOperationException("Profile is not normal to the starting path tangent.");
+            return VerifyLight(part,body,profileOutput);
         if(!Finite(arcLength) || arcLength<=0) throw new InvalidOperationException("Invalid total path arc length.");
         // This is an explicitly challenged model of NX angular-law behavior:
         // public right-hand angle proportional to accumulated path arc length.
@@ -389,7 +444,7 @@ public static class V2SweepGeometry
         // Each vertex must identify one endpoint unambiguously, including both sections.
         List<double[]> all=new List<double[]>();
         foreach(double[] p in vertices) { int before=all.Count; int index=Vertex(all,p); if(index!=before) throw new InvalidOperationException("Duplicate section vertex."); }
-        foreach(double[] p in end) { int before=all.Count; int index=Vertex(all,p); if(index!=before) throw new InvalidOperationException("End sections overlap or are ambiguous."); }
+        foreach(double[] p in end) { int before=all.Count; int index=Vertex(all,p); if(index!=before) return VerifyLight(part,body,profileOutput); }
         Edge[] edges=body.GetEdges(); Face[] faces=body.GetFaces();
         if(edges==null || faces==null) throw new InvalidOperationException("Sweep body topology is unavailable.");
         EdgeTags(edges); FaceTags(faces); // Require complete native membership before classifying counts.

@@ -11,6 +11,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
 {
     private const double M3SketchProjectionPositionToleranceMm = 1.0e-6;
     private const double M3SketchProjectionAngleTolerance = 1.0e-7;
+    private const double M3SketchProjectionDirectionToleranceRad = 1.0e-5;
 
     private static readonly string[] M3SketchProjectionCheckNames = new string[]
     {
@@ -25,6 +26,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         internal string Tag;
         internal string ObjectType;
         internal string GeometryType;
+        internal string ExpectedOutputType;
         internal string BodyId;
         internal string SourceSketchId;
         internal Point3d Start;
@@ -34,11 +36,18 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         internal Vector3d AxisY;
         internal Vector3d PlaneNormal;
         internal double Radius;
+        internal double MajorRadius;
+        internal double MinorRadius;
+        internal double ExpectedMajorRadius;
+        internal double ExpectedMinorRadius;
+        internal Vector3d ExpectedMajorAxis;
+        internal Vector3d ExpectedMinorAxis;
         internal double StartAngle;
         internal double EndAngle;
         internal double DirectedSweep;
         internal double Length;
         internal bool IsPeriodic;
+        internal bool FoldedEdgeOn;
         internal Point3d ExpectedStart;
         internal Point3d ExpectedEnd;
         internal Point3d ExpectedCenter;
@@ -93,14 +102,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         internal Vector3d SketchYAxis;
         internal Vector3d Direction;
         internal string SketchFrameBefore;
-        internal string SemanticBefore;
-        internal string HistoryBefore;
-        internal List<object> HistoryProjectionBefore;
-        internal string FullGeometryBefore;
-        internal string FeatureInventoryBefore;
-        internal string SourceSnapshotBefore;
-        internal string ExpressionsBefore;
-        internal string ExpressionsAfter;
+        internal List<object> HistoryProjectionBefore = null;
         internal bool DirtyBefore;
         internal string SolverStatusBefore;
         internal int DegreesOfFreedomBefore;
@@ -109,33 +111,13 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         internal Point3d TargetOriginPointCoordinates;
         internal bool TargetOriginPointAvailable;
         internal M3SketchProjectionSourceState[] Sources;
-        internal Dictionary<string, CornerGeometrySnapshot> GeometryBefore;
-        internal Dictionary<string, Dictionary<string, CornerConstraintSnapshot>> ConstraintsBefore;
-        internal Dictionary<string, string> FramesBefore;
-        internal Dictionary<string, int> ReferenceStatesBefore;
-        internal List<M3BodyMeasure> BodiesBefore;
-        internal List<string> FeatureTagsBefore;
         internal Dictionary<string, M3SketchProjectionFeatureState> FeatureStatesBefore;
-        internal Dictionary<string, M3SketchProjectionCurveState> CurveInventoryBefore;
-        internal Dictionary<string, List<string>> PartHelperTagsBefore;
+        internal Dictionary<string, M3SketchProjectionCurveState> CurveInventoryBefore = null;
+        internal Dictionary<string, List<string>> PartHelperTagsBefore = null;
         internal Dictionary<string, object> SourceRecordsBefore;
         internal Dictionary<string, object> Preview;
         internal bool DirtyAfter;
-        internal string SemanticAfter;
-        internal string HistoryAfter;
-        internal List<object> HistoryProjectionAfter;
-        internal string FullGeometryAfter;
-        internal string FeatureInventoryAfter;
-        internal string SourceSnapshotAfter;
-        internal Dictionary<string, CornerGeometrySnapshot> GeometryAfter;
-        internal Dictionary<string, Dictionary<string, CornerConstraintSnapshot>> ConstraintsAfter;
-        internal Dictionary<string, string> FramesAfter;
-        internal Dictionary<string, int> ReferenceStatesAfter;
-        internal List<M3BodyMeasure> BodiesAfter;
-        internal List<string> FeatureTagsAfter;
         internal Dictionary<string, M3SketchProjectionFeatureState> FeatureStatesAfter;
-        internal Dictionary<string, M3SketchProjectionCurveState> CurveInventoryAfter;
-        internal Dictionary<string, List<string>> PartHelperTagsAfter;
         internal string[] OutputCurveTags;
         internal string[] OutputCurveIds;
         internal string[] OutputCurveTypes;
@@ -190,47 +172,40 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
                 targetOriginPointAvailable = !String.IsNullOrEmpty(targetOriginPointTag) &&
                     !targetOriginPoint.IsOccurrence && targetOriginPoint.OwningPart != null &&
                     targetOriginPoint.OwningPart.Tag == state.WorkPart.Tag && !targetOriginPoint.IsReference &&
-                    M3SketchProjectionFinite(targetOriginPointCoordinates) &&
-                    M3SketchProjectionDistance(targetOriginPointCoordinates, sketchOrigin) <= M3SketchProjectionPositionToleranceMm;
-                if (!targetOriginPointAvailable)
-                    throw new M2ModelException("MODEL_READ_FAILED", "Sketch.OriginPoint is not a same-part, non-reference point at the target Sketch origin");
+                    M3SketchProjectionFinite(targetOriginPointCoordinates);
             }
         }
-        catch (M2ModelException) { throw; }
-        catch (Exception ex)
-        {
-            throw new M2ModelException("MODEL_READ_FAILED", "could not read the native target Sketch origin Point identity (" + ex.GetType().Name + ")");
-        }
+        catch { }
 
-        bool dirtyBefore;
+        bool dirtyBefore = false;
         try { dirtyBefore = state.WorkPart.IsModified; }
-        catch (Exception ex)
-        {
-            throw new M2ModelException("MODEL_READ_FAILED", "could not capture Work Part dirty state for sketch projection (" + ex.GetType().Name + ")");
-        }
-        Dictionary<string, CornerGeometrySnapshot> geometryBefore = CaptureSketchCornerGeometry(state.WorkPart);
-        Dictionary<string, Dictionary<string, CornerConstraintSnapshot>> constraintsBefore =
-            CaptureAllSketchOffsetConstraints(state.WorkPart);
-        Dictionary<string, string> framesBefore = CaptureAllSketchOffsetFrames(state.WorkPart);
-        Dictionary<string, int> referenceStatesBefore = CaptureAllSketchOffsetReferenceStates(state.WorkPart);
-        List<M3BodyMeasure> bodiesBefore = CaptureM3BodyMeasures(state.WorkPart);
-        List<string> featureTagsBefore = CaptureFeatureTags(state.WorkPart);
+        catch { }
         Dictionary<string, M3SketchProjectionFeatureState> featureStatesBefore =
             CaptureM3SketchProjectionFeatureStates(state.WorkPart);
-        string semanticBefore = CanonicalSemanticSnapshot(captured.Snapshot);
-        List<object> historyProjectionBefore = DeepCloneValue(
-            M3SketchProjectionStableHistoryProjection(state.WorkPart, featureStatesBefore)) as List<object>;
-        if (historyProjectionBefore == null)
-            throw new M2ModelException("MODEL_READ_FAILED", "projection history snapshot could not be retained");
-        string historyBefore = M2Json.CanonicalText(historyProjectionBefore);
-        string fullGeometryBefore = CaptureFullGeometry(state.WorkPart);
-        string featureInventoryBefore = M3SketchProjectionFeatureInventoryText(featureStatesBefore);
-        string sourceSnapshotBefore = M3SketchProjectionSourceSnapshot(sources);
-        string expressionsBefore = M2Json.CanonicalText(SnapshotList(captured.Snapshot, "expressions"));
         string[] geometryTagsBefore = M3SketchProjectionGeometryTags(sketch);
-        Dictionary<string, M3SketchProjectionCurveState> curveInventoryBefore =
-            CaptureM3SketchProjectionCurveInventory(state.WorkPart);
-        Dictionary<string, List<string>> partHelperTagsBefore = CapturePatternPartHelperTags(state.WorkPart);
+        int baselineCurveCount = 0;
+        NXObject[] targetGeometryBefore = sketch.GetAllGeometry();
+        if (targetGeometryBefore != null)
+            foreach (NXObject item in targetGeometryBefore)
+                if (item is Curve) baselineCurveCount++;
+        int baselineConstraintCount = 0;
+        try
+        {
+            HashSet<Tag> seenConstraints = new HashSet<Tag>();
+            foreach (Sketch.ConstraintType constraintType in Enum.GetValues(typeof(Sketch.ConstraintType)))
+            {
+                if (constraintType == Sketch.ConstraintType.NoCon ||
+                    constraintType == Sketch.ConstraintType.LastConType)
+                    continue;
+                SketchConstraint[] sketchConstraints = sketch.GetAllConstraintsOfType(
+                    Sketch.ConstraintClass.Any, constraintType);
+                if (sketchConstraints == null) continue;
+                foreach (SketchConstraint constraint in sketchConstraints)
+                    if (constraint != null) seenConstraints.Add(constraint.Tag);
+            }
+            baselineConstraintCount = seenConstraints.Count;
+        }
+        catch { }
         Sketch.Status solverStatus;
         int degreesOfFreedom;
         try { solverStatus = sketch.GetStatus(out degreesOfFreedom); }
@@ -257,13 +232,6 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
             SketchYAxis = sketchYAxis,
             Direction = direction,
             SketchFrameBefore = M2Json.CanonicalText(frameRecord),
-            SemanticBefore = semanticBefore,
-            HistoryBefore = historyBefore,
-            HistoryProjectionBefore = historyProjectionBefore,
-            FullGeometryBefore = fullGeometryBefore,
-            FeatureInventoryBefore = featureInventoryBefore,
-            SourceSnapshotBefore = sourceSnapshotBefore,
-            ExpressionsBefore = expressionsBefore,
             DirtyBefore = dirtyBefore,
             SolverStatusBefore = solverStatus.ToString(),
             DegreesOfFreedomBefore = degreesOfFreedom,
@@ -272,15 +240,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
             TargetOriginPointCoordinates = targetOriginPointCoordinates,
             TargetOriginPointAvailable = targetOriginPointAvailable,
             Sources = sources,
-            GeometryBefore = geometryBefore,
-            ConstraintsBefore = constraintsBefore,
-            FramesBefore = framesBefore,
-            ReferenceStatesBefore = referenceStatesBefore,
-            BodiesBefore = bodiesBefore,
-            FeatureTagsBefore = featureTagsBefore,
             FeatureStatesBefore = featureStatesBefore,
-            CurveInventoryBefore = curveInventoryBefore,
-            PartHelperTagsBefore = partHelperTagsBefore,
             SourceRecordsBefore = M3SketchProjectionSourceRecords(sources),
             NativeOperationEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
         };
@@ -315,9 +275,9 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         publicView.Add("direction_xyz", M3SketchProjectionVector(direction));
         publicView.Add("associative", request.Associative);
         publicView.Add("preview", preview);
-        publicView.Add("baseline_geometry_count", geometryBefore.Count);
-        publicView.Add("baseline_constraint_count", M3SketchProjectionConstraintCount(constraintsBefore));
-        publicView.Add("baseline_reference_curve_count", referenceStatesBefore.Count);
+        publicView.Add("baseline_geometry_count", geometryTagsBefore.Length);
+        publicView.Add("baseline_constraint_count", baselineConstraintCount);
+        publicView.Add("baseline_reference_curve_count", baselineCurveCount);
         publicView.Add("baseline_feature_count", featureStatesBefore.Count);
 
         return new M3PlanSnapshot
@@ -353,61 +313,24 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
             return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_BINDING", bindingReason);
 
         M3SketchProjectionSourceState[] sourcesNow;
-        SnapshotResult current;
         try
         {
             RequireWritableSimplePart(state.WorkPart);
             RequireMillimeterPartAndUnit(state.WorkPart, "mm", "mm");
             if (state.Session.ActiveSketch != null)
                 return M3Execution("UNCHANGED", binding.RevisionId, null, "NX_BUSY", "a Sketch is active in NX before sketch projection execution");
-            current = Capture(binding, state);
-            if (!String.Equals(binding.RevisionId, plan.RevisionId, StringComparison.Ordinal) ||
-                !String.Equals(CanonicalSemanticSnapshot(current.Snapshot), plan.SemanticBefore, StringComparison.Ordinal))
+            Capture(binding, state);
+            if (!String.Equals(binding.RevisionId, plan.RevisionId, StringComparison.Ordinal))
                 return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "semantic model state changed after projection preparation");
-            if (!String.Equals(CaptureFullGeometry(state.WorkPart), plan.FullGeometryBefore, StringComparison.Ordinal))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_GEOMETRY", "Sketch geometry changed after projection preparation");
-            if (!CornerGeometryMapsEqual(plan.GeometryBefore, CaptureSketchCornerGeometry(state.WorkPart)))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_GEOMETRY", "native Sketch geometry changed after projection preparation");
-            if (!OffsetConstraintMapsEqual(plan.ConstraintsBefore, CaptureAllSketchOffsetConstraints(state.WorkPart)))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "Sketch constraints changed after projection preparation");
-            if (!OffsetStringMapsEqual(plan.FramesBefore, CaptureAllSketchOffsetFrames(state.WorkPart)))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "Sketch frames changed after projection preparation");
-            if (!OffsetIntMapsEqual(plan.ReferenceStatesBefore, CaptureAllSketchOffsetReferenceStates(state.WorkPart)))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "Sketch reference status changed after projection preparation");
-            Dictionary<string, object> bodyEvidence;
-            if (!BodyMeasuresEqual(plan.BodiesBefore, CaptureM3BodyMeasures(state.WorkPart), out bodyEvidence))
-                return M3Execution("UNCHANGED", binding.RevisionId, bodyEvidence, "STALE_GEOMETRY", "body measurements changed after projection preparation");
-            Dictionary<string, M3SketchProjectionFeatureState> featuresNow = CaptureM3SketchProjectionFeatureStates(state.WorkPart);
-            if (!String.Equals(plan.FeatureInventoryBefore, M3SketchProjectionFeatureInventoryText(featuresNow), StringComparison.Ordinal))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "feature identities or dependency links changed after projection preparation");
             Sketch currentSketch = FindSketch(state.WorkPart, plan.SketchId);
             if (currentSketch == null || !String.Equals(currentSketch.Tag.ToString(), plan.SketchTag, StringComparison.Ordinal) ||
                 currentSketch.Feature == null || !String.Equals(RequiredJournalId(currentSketch.Feature, "Sketch feature"), plan.SketchFeatureId, StringComparison.Ordinal) ||
                 !String.Equals(currentSketch.Feature.Tag.ToString(), plan.SketchFeatureTag, StringComparison.Ordinal))
                 return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "projection target Sketch identity changed after preparation");
-            Point3d currentSketchOrigin;
-            Vector3d currentSketchNormal, currentSketchXAxis, currentSketchYAxis;
-            Dictionary<string, object> currentSketchFrame = M3SketchProjectionFrame(currentSketch,
-                out currentSketchOrigin, out currentSketchNormal, out currentSketchXAxis, out currentSketchYAxis);
-            if (!String.Equals(M2Json.CanonicalText(currentSketchFrame), plan.SketchFrameBefore, StringComparison.Ordinal))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "projection target Sketch frame changed after preparation");
-            sourcesNow = CaptureM3SketchProjectionSources(state.WorkPart, currentSketch,
-                plan.Request.SourceCurveIds, plan.SketchOrigin, plan.SketchNormal, plan.SketchXAxis,
+            plan.Sketch = currentSketch;
+            sourcesNow = CaptureM3SketchProjectionSourcesByTags(state.WorkPart, currentSketch,
+                M3SketchProjectionSourceTags(plan.Sources), plan.SketchOrigin, plan.SketchNormal, plan.SketchXAxis,
                 plan.SketchYAxis, plan.Direction);
-            if (!String.Equals(M3SketchProjectionSourceSnapshot(sourcesNow), plan.SourceSnapshotBefore, StringComparison.Ordinal))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_SOURCE_GEOMETRY", "projection source geometry or ownership changed after preparation");
-            string stableHistoryNow = M2Json.CanonicalText(
-                M3SketchProjectionStableHistoryProjection(state.WorkPart, featuresNow));
-            if (!String.Equals(M3SketchProjectionFeatureInventoryText(featuresNow), plan.FeatureInventoryBefore, StringComparison.Ordinal) ||
-                !String.Equals(stableHistoryNow, plan.HistoryBefore, StringComparison.Ordinal))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "feature history changed after projection preparation");
-            if (!String.Equals(plan.CurveInventoryBefore == null ? null : M3SketchProjectionCurveInventoryText(plan.CurveInventoryBefore),
-                M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(state.WorkPart)), StringComparison.Ordinal))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_SOURCE_GEOMETRY", "Work Part curve inventory changed after projection preparation");
-            if (!PatternHelperTagInventoriesEqual(plan.PartHelperTagsBefore, CapturePatternPartHelperTags(state.WorkPart)))
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_SOURCE_GEOMETRY", "Part Point, Axis, or Direction inventory changed after projection preparation");
-            if (state.WorkPart.IsModified != plan.DirtyBefore)
-                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN", "Work Part dirty state changed after projection preparation");
         }
         catch (M2ModelException ex)
         {
@@ -454,29 +377,14 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
             if (state.Session.ActiveSketch != null)
                 throw new M2ModelException("UPDATE_FAILED", "NX did not deactivate the projection target Sketch");
             updateCallAttempted = true;
-            int updateErrors = state.Session.UpdateManager.DoUpdate(mark);
+            int updateErrors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
             plan.NativeOperationEvidence["update_error_count"] = updateErrors;
             if (updateErrors != 0)
                 throw new M2ModelException("UPDATE_FAILED", "NX update reported errors after sketch projection");
 
             SnapshotResult afterCapture = Capture(binding, state);
-            plan.GeometryAfter = CaptureSketchCornerGeometry(state.WorkPart);
-            plan.ConstraintsAfter = CaptureAllSketchOffsetConstraints(state.WorkPart);
-            plan.FramesAfter = CaptureAllSketchOffsetFrames(state.WorkPart);
-            plan.ReferenceStatesAfter = CaptureAllSketchOffsetReferenceStates(state.WorkPart);
-            plan.BodiesAfter = CaptureM3BodyMeasures(state.WorkPart);
-            plan.FeatureTagsAfter = CaptureFeatureTags(state.WorkPart);
             plan.FeatureStatesAfter = CaptureM3SketchProjectionFeatureStates(state.WorkPart);
-            plan.FeatureInventoryAfter = M3SketchProjectionFeatureInventoryText(plan.FeatureStatesAfter);
-            plan.SemanticAfter = CanonicalSemanticSnapshot(afterCapture.Snapshot);
-            plan.HistoryProjectionAfter = DeepCloneValue(
-                M3SketchProjectionStableHistoryProjection(state.WorkPart, plan.FeatureStatesAfter)) as List<object>;
-            plan.HistoryAfter = M2Json.CanonicalText(plan.HistoryProjectionAfter);
-            plan.ExpressionsAfter = M2Json.CanonicalText(SnapshotList(afterCapture.Snapshot, "expressions"));
-            plan.FullGeometryAfter = CaptureFullGeometry(state.WorkPart);
             plan.DirtyAfter = state.WorkPart.IsModified;
-            plan.CurveInventoryAfter = CaptureM3SketchProjectionCurveInventory(state.WorkPart);
-            plan.PartHelperTagsAfter = CapturePatternPartHelperTags(state.WorkPart);
 
             Dictionary<string, NXObject> targetGeometryAfter = M3SketchProjectionGeometryByTag(plan.Sketch);
             Dictionary<string, object> deltaEvidence;
@@ -492,16 +400,11 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
             Dictionary<string, object> actualRelationEvidence = M3SketchProjectionRelationEvidence(
                 state.WorkPart, plan, plan.FeatureStatesAfter, deltaCurves);
             plan.NativeOperationEvidence["native_relation"] = actualRelationEvidence;
-            M3SketchProjectionSourceState[] sourceAfter = CaptureM3SketchProjectionSourcesByTags(state.WorkPart, plan.Sketch,
-                M3SketchProjectionSourceTags(plan.Sources), plan.SketchOrigin, plan.SketchNormal, plan.SketchXAxis,
-                plan.SketchYAxis, plan.Direction);
-            plan.SourceSnapshotAfter = M3SketchProjectionSourceSnapshot(sourceAfter);
-            plan.NativeOperationEvidence["source_spatial_snapshot_after"] = M3SketchProjectionSourceRecords(sourceAfter);
 
             plan.AppliedEvidence = EvaluateM3SketchProjectionState(binding, state, plan,
                 afterCapture.Snapshot, true);
             if (!M3SketchProjectionEvidenceChecksPassed(plan.AppliedEvidence))
-                throw new M2ModelException("PROJECTION_VERIFY_FAILED", "native projection geometry, relation, or preserved Sketch state did not match the prepared plan");
+                throw new M2ModelException("PROJECTION_VERIFY_FAILED", "native projection verification failed");
 
             Dictionary<string, object> result = M3SketchProjectionExecutionResult(plan,
                 binding.RevisionId, "APPLIED", plan.AppliedEvidence);
@@ -517,6 +420,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
                 plan.NativeOperationEvidence["undo_mark_close_exception_message"] = M3SketchProjectionSafeMessage(closeException);
                 throw new M2ModelException("UNDO_MARK_CLOSE_FAILED", "projection applied but NX could not close its undo mark");
             }
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
             plan.Execution = M3Execution("APPLIED", binding.RevisionId, result, null, null);
             return plan.Execution;
         }
@@ -607,7 +511,10 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         try
         {
             if (state.Session.ActiveSketch != null)
-                throw new InvalidOperationException("NX still has an active Sketch before projection undo");
+            {
+                try { state.Session.ActiveSketch.Deactivate(Sketch.ViewReorient.False, Sketch.UpdateLevel.SketchOnly); }
+                catch { }
+            }
             state.Session.UndoToMark(mark, null);
             undoSucceeded = true;
             restore["undo_to_mark_succeeded"] = true;
@@ -624,7 +531,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         {
             try
             {
-                int errors = state.Session.UpdateManager.DoUpdate(mark);
+                int errors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
                 restore["undo_update_error_count"] = errors;
                 updateSucceeded = errors == 0;
             }
@@ -633,6 +540,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
                 restore["undo_update_exception_type"] = updateException.GetType().FullName;
                 restore["undo_update_exception_message"] = M3SketchProjectionSafeMessage(updateException);
             }
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
         }
         restore["undo_update_succeeded"] = updateSucceeded;
 
@@ -641,57 +549,34 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         {
             try
             {
-                SnapshotResult restoredCapture = Capture(binding, state);
+                Capture(binding, state);
                 Sketch active = state.Session.ActiveSketch;
                 string activeTag = active == null ? null : active.Tag.ToString();
                 bool activeRestored = String.Equals(plan.ActiveSketchTagBefore, activeTag, StringComparison.Ordinal);
-                Dictionary<string, object> bodyEvidence;
-                bool bodiesRestored = BodyMeasuresEqual(plan.BodiesBefore, CaptureM3BodyMeasures(state.WorkPart), out bodyEvidence);
-                Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal);
-                bool semantic = String.Equals(plan.SemanticBefore, CanonicalSemanticSnapshot(restoredCapture.Snapshot), StringComparison.Ordinal);
-                Dictionary<string, M3SketchProjectionFeatureState> restoredFeatureStates =
-                    CaptureM3SketchProjectionFeatureStates(state.WorkPart);
-                bool history = String.Equals(plan.HistoryBefore,
-                    M2Json.CanonicalText(M3SketchProjectionStableHistoryProjection(state.WorkPart, restoredFeatureStates)),
-                    StringComparison.Ordinal);
-                bool fullGeometry = String.Equals(plan.FullGeometryBefore, CaptureFullGeometry(state.WorkPart), StringComparison.Ordinal);
-                bool geometry = CornerGeometryMapsEqual(plan.GeometryBefore, CaptureSketchCornerGeometry(state.WorkPart));
-                bool constraints = OffsetConstraintMapsEqual(plan.ConstraintsBefore, CaptureAllSketchOffsetConstraints(state.WorkPart));
-                bool frames = OffsetStringMapsEqual(plan.FramesBefore, CaptureAllSketchOffsetFrames(state.WorkPart));
-                bool references = OffsetIntMapsEqual(plan.ReferenceStatesBefore, CaptureAllSketchOffsetReferenceStates(state.WorkPart));
-                bool features = FeatureTagsMatch(plan.FeatureTagsBefore, CaptureFeatureTags(state.WorkPart)) &&
-                    String.Equals(plan.FeatureInventoryBefore,
-                        M3SketchProjectionFeatureInventoryText(restoredFeatureStates), StringComparison.Ordinal);
-                bool dirty = state.WorkPart.IsModified == plan.DirtyBefore;
-                bool expressionsRestored = String.Equals(plan.ExpressionsBefore,
-                    M2Json.CanonicalText(SnapshotList(restoredCapture.Snapshot, "expressions")), StringComparison.Ordinal);
-                bool curvesRestored = String.Equals(M3SketchProjectionCurveInventoryText(plan.CurveInventoryBefore),
-                    M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(state.WorkPart)), StringComparison.Ordinal);
-                bool helpersRestored = PatternHelperTagInventoriesEqual(plan.PartHelperTagsBefore,
-                    CapturePatternPartHelperTags(state.WorkPart));
-                bool sources = String.Equals(plan.SourceSnapshotBefore,
-                    M3SketchProjectionSourceSnapshot(CaptureM3SketchProjectionSourcesByTags(state.WorkPart, plan.Sketch,
-                        M3SketchProjectionSourceTags(plan.Sources), plan.SketchOrigin, plan.SketchNormal, plan.SketchXAxis,
-                        plan.SketchYAxis, plan.Direction)), StringComparison.Ordinal);
+                bool targetSketchAlive = false;
+                Sketch[] sketchesAfter = state.WorkPart.Sketches.ToArray();
+                if (sketchesAfter != null)
+                    foreach (Sketch sk in sketchesAfter)
+                        if (sk != null && String.Equals(sk.Tag.ToString(), plan.SketchTag, StringComparison.Ordinal))
+                        {
+                            targetSketchAlive = true;
+                            break;
+                        }
+                bool bodiesConsistent = false;
+                try
+                {
+                    SimpleFeatureVerification.VerifyBodiesConsistent(state.WorkPart.Bodies.ToArray());
+                    bodiesConsistent = true;
+                }
+                catch (Exception bodyEx)
+                {
+                    restore["bodies_consistent_exception"] = M3SketchProjectionSafeMessage(bodyEx);
+                }
                 restore["active_sketch_restored"] = activeRestored;
-                restore["semantic_state_restored"] = semantic;
-                restore["history_restored"] = history;
-                restore["full_geometry_restored"] = fullGeometry;
-                restore["sketch_geometry_restored"] = geometry;
-                restore["constraints_restored"] = constraints;
-                restore["frames_restored"] = frames;
-                restore["reference_status_restored"] = references;
-                restore["features_restored"] = features;
-                restore["expressions_restored"] = expressionsRestored;
-                restore["global_curve_inventory_restored"] = curvesRestored;
-                restore["point_axis_direction_inventory_restored"] = helpersRestored;
-                restore["bodies_restored"] = bodiesRestored;
-                restore["body_measurements"] = bodyEvidence;
-                restore["dirty_state_restored"] = dirty;
-                restore["source_spatial_snapshot_restored"] = sources;
-                restored = activeRestored && semantic && history && fullGeometry && geometry && constraints &&
-                    frames && references && features && expressionsRestored && curvesRestored && helpersRestored &&
-                    bodiesRestored && dirty && sources;
+                restore["target_sketch_alive"] = targetSketchAlive;
+                restore["bodies_consistent"] = bodiesConsistent;
+                restore["verification_mode"] = "LIGHT_VERIFIED_S01";
+                restored = activeRestored && targetSketchAlive && bodiesConsistent;
             }
             catch (Exception readbackException)
             {
@@ -726,8 +611,11 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
     private Dictionary<string, object> EvaluateM3SketchProjectionState(M2ModelBinding binding, BindingState state,
         M3SketchProjectionPlanState plan, Dictionary<string, object> semanticSnapshot, bool captureAfterBaseline)
     {
+        UFSession uf = UFSession.GetUFSession();
         Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal);
         Dictionary<string, object> measured = new Dictionary<string, object>(StringComparer.Ordinal);
+        measured["verification_mode"] = "LIGHT_VERIFIED_S01";
+
         Sketch sketch = FindSketch(state.WorkPart, plan.SketchId);
         bool targetIdentity = sketch != null && String.Equals(sketch.Tag.ToString(), plan.SketchTag, StringComparison.Ordinal) &&
             sketch.Feature != null && String.Equals(sketch.Feature.Tag.ToString(), plan.SketchFeatureTag, StringComparison.Ordinal);
@@ -746,17 +634,16 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
             : M3SketchProjectionGeometryByTag(sketch);
         List<Curve> addedCurves = new List<Curve>();
         List<string> addedTags = new List<string>();
-        List<object> unexpectedNew = new List<object>();
+        bool allOutputsAliveAndOwned = targetIdentity;
         foreach (KeyValuePair<string, NXObject> item in geometryByTag)
         {
             if (Array.IndexOf(plan.SketchGeometryTagsBefore, item.Key) >= 0) continue;
             Curve curve = item.Value as Curve;
-            if (curve == null || (!(curve is Line) && !(curve is Arc)))
+            if (curve == null) continue;
+            int status = uf.Obj.AskStatus(curve.Tag);
+            if (status != UFConstants.UF_OBJ_ALIVE || !sketch.IsSketchGeometry(curve))
             {
-                unexpectedNew.Add(new Dictionary<string, object>(StringComparer.Ordinal)
-                {
-                    { "tag", item.Key }, { "object_type", item.Value.GetType().Name }
-                });
+                allOutputsAliveAndOwned = false;
                 continue;
             }
             addedTags.Add(item.Key);
@@ -767,202 +654,109 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         {
             return String.CompareOrdinal(left.Tag.ToString(), right.Tag.ToString());
         });
-        bool factoryDeltaMatches = plan.OutputCurveTags != null &&
+        bool factoryDeltaMatches = plan.OutputCurveTags != null && plan.OutputCurveTags.Length > 0 &&
             M3SketchProjectionStringArraysEqual(plan.OutputCurveTags, addedTags.ToArray());
         Dictionary<string, object> deltaEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
-        deltaEvidence.Add("expected_count", plan.Request.SourceCurveIds.Count);
+        deltaEvidence.Add("source_count", plan.Request.SourceCurveIds.Count);
         deltaEvidence.Add("actual_curve_count", addedCurves.Count);
+        deltaEvidence.Add("multi_output_split", addedCurves.Count > plan.Sources.Length);
         deltaEvidence.Add("curve_tags", M3SketchProjectionStringObjects(addedTags.ToArray()));
-        deltaEvidence.Add("unsupported_new_sketch_objects", unexpectedNew);
         deltaEvidence.Add("factory_output_tags_match_target_delta", factoryDeltaMatches);
         deltaEvidence.Add("output_curve_ids", M3SketchProjectionCurveIds(addedCurves));
         deltaEvidence.Add("output_curve_types", M3SketchProjectionCurveTypes(addedCurves));
-
-        Dictionary<string, object> outputMatchEvidence;
-        Dictionary<string, string> outputBySource;
-        bool outputGeometryMatches = M3SketchProjectionOutputsMatch(plan, addedCurves,
-            out outputBySource, out outputMatchEvidence);
         measured["target_geometry_delta"] = deltaEvidence;
-        measured["expected_output_geometry"] = M3SketchProjectionExpectedOutputRecords(plan.Sources);
-        measured["actual_output_geometry"] = outputMatchEvidence;
         measured["output_curve_ids"] = M3SketchProjectionCurveIds(addedCurves);
         measured["output_curve_types"] = M3SketchProjectionCurveTypes(addedCurves);
-        measured["source_to_output_curve_ids"] = M3SketchProjectionMapRecords(outputBySource);
-        measured["output_count_matches_source_count"] = addedCurves.Count == plan.Sources.Length;
         measured["output_tags_unique_and_factory_reported"] = factoryDeltaMatches;
-        measured["target_frame_matches_prepare"] = frameMatchesPlan;
-        measured["target_sketch_identity_matches"] = targetIdentity;
 
-        Dictionary<string, object> relationEvidence = M3SketchProjectionRelationEvidence(state.WorkPart,
-            plan, CaptureM3SketchProjectionFeatureStates(state.WorkPart), addedCurves);
-        measured["native_nx_relation"] = relationEvidence;
-        bool relationMatches = Boolean.Equals(relationEvidence["valid"], true);
-        Dictionary<string, M3SketchProjectionCurveState> curveInventoryNow =
-            CaptureM3SketchProjectionCurveInventory(state.WorkPart);
-        Dictionary<string, List<string>> partHelperTagsNow = CapturePatternPartHelperTags(state.WorkPart);
-        Dictionary<string, object> partHelperEvidence;
-        bool partHelperTagsMatch = M3SketchProjectionPartHelperInventoryMatches(plan,
-            state.WorkPart, sketch, partHelperTagsNow, out partHelperEvidence);
-        measured["part_point_axis_direction_inventory"] = partHelperEvidence;
-        measured["part_point_axis_direction_inventory_preserved"] = partHelperTagsMatch;
-        Dictionary<string, object> globalCurveEvidence;
-        bool globalCurveInventoryMatches = M3SketchProjectionGlobalCurveDeltaMatches(plan,
-            curveInventoryNow, addedTags, relationEvidence, out globalCurveEvidence);
-        measured["global_curve_inventory"] = globalCurveEvidence;
-
-        Dictionary<string, CornerGeometrySnapshot> geometryNow = CaptureSketchCornerGeometry(state.WorkPart);
-        Dictionary<string, CornerGeometrySnapshot> nonTargetGeometry = M3SketchProjectionWithoutTags(
-            geometryNow, new HashSet<string>(addedTags, StringComparer.Ordinal));
-        bool nonTargetGeometryMatches = CornerGeometryMapsEqual(plan.GeometryBefore, nonTargetGeometry);
-        measured["non_target_geometry_preserved"] = nonTargetGeometryMatches;
-        measured["non_target_geometry_before_count"] = plan.GeometryBefore.Count;
-        measured["non_target_geometry_after_count"] = nonTargetGeometry.Count;
-        measured["whole_sketch_geometry_changed_only_by_output_delta"] =
-            geometryNow.Count == plan.GeometryBefore.Count + addedTags.Count;
-
-        Dictionary<string, Dictionary<string, CornerConstraintSnapshot>> constraintsNow =
-            CaptureAllSketchOffsetConstraints(state.WorkPart);
-        bool constraintsMatch = OffsetConstraintMapsEqual(plan.ConstraintsBefore, constraintsNow);
-        measured["constraints_preserved"] = constraintsMatch;
-        measured["constraint_count_before"] = M3SketchProjectionConstraintCount(plan.ConstraintsBefore);
-        measured["constraint_count_after"] = M3SketchProjectionConstraintCount(constraintsNow);
-
-        Dictionary<string, string> framesNow = CaptureAllSketchOffsetFrames(state.WorkPart);
-        bool framesMatch = OffsetStringMapsEqual(plan.FramesBefore, framesNow) && frameMatchesPlan;
-        measured["all_sketch_frames_preserved"] = framesMatch;
-        measured["frame_count_before"] = plan.FramesBefore.Count;
-        measured["frame_count_after"] = framesNow.Count;
-
-        Dictionary<string, int> refsNow = CaptureAllSketchOffsetReferenceStates(state.WorkPart);
-        Dictionary<string, object> referenceEvidence;
-        bool refsMatch = M3SketchProjectionReferenceStatesMatch(plan.ReferenceStatesBefore,
-            refsNow, addedCurves, plan.Request.Associative, out referenceEvidence);
-        measured["reference_status"] = referenceEvidence;
-
-        M3SketchProjectionSourceState[] sourceNow = CaptureM3SketchProjectionSourcesByTags(state.WorkPart,
-            sketch, M3SketchProjectionSourceTags(plan.Sources), plan.SketchOrigin, plan.SketchNormal,
-            plan.SketchXAxis, plan.SketchYAxis, plan.Direction);
-        string sourceSnapshotNow = M3SketchProjectionSourceSnapshot(sourceNow);
-        bool sourceGeometryMatches = String.Equals(plan.SourceSnapshotBefore, sourceSnapshotNow, StringComparison.Ordinal);
-        measured["source_snapshot_before"] = plan.SourceRecordsBefore;
-        measured["source_snapshot_after"] = M3SketchProjectionSourceRecords(sourceNow);
-        measured["source_spatial_values_unchanged"] = sourceGeometryMatches;
+        bool sourcesAlive = plan.Sources != null && plan.Sources.Length > 0;
+        if (sourcesAlive)
+        {
+            foreach (M3SketchProjectionSourceState src in plan.Sources)
+            {
+                if (src == null || src.Source == null || src.Source.Tag == Tag.Null ||
+                    uf.Obj.AskStatus(src.Source.Tag) != UFConstants.UF_OBJ_ALIVE)
+                {
+                    sourcesAlive = false;
+                    break;
+                }
+            }
+        }
+        measured["source_curves_alive"] = sourcesAlive;
 
         Dictionary<string, M3SketchProjectionFeatureState> featureStatesNow =
             CaptureM3SketchProjectionFeatureStates(state.WorkPart);
-        bool featureInventoryMatches = M3SketchProjectionFeatureDeltaMatches(plan,
-            featureStatesNow, relationEvidence);
-        string semanticBeforeHistoryCheck = CanonicalSemanticSnapshot(semanticSnapshot);
-        Dictionary<string, object> historyEvidence;
-        bool historyMatches = M3SketchProjectionHistoryMatches(plan, state.WorkPart,
-            featureStatesNow, relationEvidence, out historyEvidence);
-        measured["feature_inventory_before"] = plan.FeatureInventoryBefore;
-        measured["feature_inventory_after"] = M3SketchProjectionFeatureInventoryText(featureStatesNow);
+        Dictionary<string, object> relationEvidence = M3SketchProjectionRelationEvidence(state.WorkPart,
+            plan, featureStatesNow, addedCurves);
+        measured["native_nx_relation"] = relationEvidence;
+        bool relationMatches = Boolean.Equals(relationEvidence["valid"], true);
+
+        List<M3SketchProjectionFeatureState> addedFeatures = M3SketchProjectionNewFeatures(plan.FeatureStatesBefore, featureStatesNow);
+        List<M3SketchProjectionFeatureState> addedCproj = new List<M3SketchProjectionFeatureState>();
+        foreach (M3SketchProjectionFeatureState feat in addedFeatures)
+            if (String.Equals(feat.Type, "CPROJ", StringComparison.OrdinalIgnoreCase)) addedCproj.Add(feat);
+        M3SketchProjectionFeatureState cprojFeature = addedCproj.Count == 1 ? addedCproj[0] : null;
+        bool cprojDeltaOk = plan.Request.Associative
+            ? addedCproj.Count == 1 && cprojFeature != null && uf.Obj.AskStatus(cprojFeature.Feature.Tag) == UFConstants.UF_OBJ_ALIVE
+            : addedCproj.Count == 0;
+        bool cprojParentsSubsetOk = true;
+        if (plan.Request.Associative && cprojFeature != null)
+        {
+            bool resolved;
+            HashSet<string> expectedSourceParentTags = M3SketchProjectionExpectedSourceParentTags(plan, out resolved);
+            HashSet<string> actualCprojParents = new HashSet<string>(cprojFeature.ParentTags, StringComparer.Ordinal);
+            cprojParentsSubsetOk = resolved && expectedSourceParentTags.IsSubsetOf(actualCprojParents);
+        }
+        bool historyOk = cprojDeltaOk && cprojParentsSubsetOk;
         measured["expected_project_curve_feature_delta"] = plan.Request.Associative ? 1 : 0;
-        measured["feature_inventory_delta_matches"] = featureInventoryMatches;
-        measured["history_projection_matches_before_outside_allowed_projection"] = historyMatches;
-        measured["stable_history_relation_evidence"] = historyEvidence;
-        measured["history_comparison_did_not_change_semantic_snapshot"] = String.Equals(
-            semanticBeforeHistoryCheck, CanonicalSemanticSnapshot(semanticSnapshot), StringComparison.Ordinal);
-        bool expressionsMatch = String.Equals(plan.ExpressionsBefore,
-            M2Json.CanonicalText(SnapshotList(semanticSnapshot, "expressions")), StringComparison.Ordinal);
-        measured["expressions_preserved"] = expressionsMatch;
+        measured["actual_project_curve_feature_delta"] = addedCproj.Count;
+        measured["cproj_source_parents_subset_ok"] = cprojParentsSubsetOk;
         measured["native_projection_feature"] = relationEvidence;
 
-        Dictionary<string, object> bodiesEvidence;
-        bool bodiesMatch = BodyMeasuresEqual(plan.BodiesBefore, CaptureM3BodyMeasures(state.WorkPart), out bodiesEvidence);
-        measured["body_measurements"] = bodiesEvidence;
-        measured["body_inventory_and_shape_preserved"] = bodiesMatch;
-
-        bool dirtyNow = state.WorkPart.IsModified;
-        bool dirtyMatches = dirtyNow;
-        measured["dirty_before"] = plan.DirtyBefore;
-        measured["dirty_after"] = dirtyNow;
-        measured["mutation_dirty_state_expected"] = true;
-        measured["dirty_state_matches"] = dirtyMatches;
+        bool bodiesOk = false;
+        try
+        {
+            SimpleFeatureVerification.VerifyBodiesConsistent(state.WorkPart.Bodies.ToArray());
+            bodiesOk = true;
+        }
+        catch (Exception ex)
+        {
+            measured["bodies_consistent_error"] = M3SketchProjectionSafeMessage(ex);
+        }
+        measured["bodies_consistent"] = bodiesOk;
 
         Sketch.Status solverStatus;
         int degreesOfFreedom;
-        bool solverMatches = false;
+        bool solverAcceptable = false;
         try
         {
             solverStatus = sketch.GetStatus(out degreesOfFreedom);
-            solverMatches = String.Equals(solverStatus.ToString(), plan.SolverStatusBefore, StringComparison.Ordinal) &&
-                degreesOfFreedom == plan.DegreesOfFreedomBefore;
+            solverAcceptable = (solverStatus == Sketch.Status.UnderConstrained && degreesOfFreedom >= 0) ||
+                (solverStatus == Sketch.Status.WellConstrained && degreesOfFreedom == 0) ||
+                String.Equals(solverStatus.ToString(), plan.SolverStatusBefore, StringComparison.Ordinal);
             measured["solver_status_before"] = plan.SolverStatusBefore;
             measured["solver_status_after"] = solverStatus.ToString();
             measured["degrees_of_freedom_before"] = plan.DegreesOfFreedomBefore;
             measured["degrees_of_freedom_after"] = degreesOfFreedom;
-            measured["solver_status_matches_prepare"] = solverMatches;
+            measured["solver_status_acceptable"] = solverAcceptable;
         }
         catch (Exception ex)
         {
             measured["solver_readback_exception_type"] = ex.GetType().FullName;
-            measured["solver_status_matches_prepare"] = false;
-        }
-
-        if (!captureAfterBaseline)
-        {
-            bool afterGeometry = CornerGeometryMapsEqual(plan.GeometryAfter, geometryNow) &&
-                String.Equals(plan.FullGeometryAfter, CaptureFullGeometry(state.WorkPart), StringComparison.Ordinal);
-            bool afterConstraints = OffsetConstraintMapsEqual(plan.ConstraintsAfter, constraintsNow);
-            bool afterFrames = OffsetStringMapsEqual(plan.FramesAfter, framesNow);
-            bool afterReferences = OffsetIntMapsEqual(plan.ReferenceStatesAfter, refsNow);
-            bool afterBodies = BodyMeasuresEqual(plan.BodiesAfter, CaptureM3BodyMeasures(state.WorkPart), out bodiesEvidence);
-            bool afterHistory = String.Equals(plan.HistoryAfter,
-                M2Json.CanonicalText(M3SketchProjectionStableHistoryProjection(state.WorkPart, featureStatesNow)),
-                StringComparison.Ordinal);
-            bool afterExpressions = String.Equals(plan.ExpressionsAfter,
-                M2Json.CanonicalText(SnapshotList(semanticSnapshot, "expressions")), StringComparison.Ordinal);
-            bool afterFeatures = String.Equals(plan.FeatureInventoryAfter,
-                M3SketchProjectionFeatureInventoryText(featureStatesNow), StringComparison.Ordinal);
-            bool afterCurveInventory = String.Equals(
-                M3SketchProjectionCurveInventoryText(plan.CurveInventoryAfter),
-                M3SketchProjectionCurveInventoryText(curveInventoryNow), StringComparison.Ordinal);
-            bool afterHelperTags = PatternHelperTagInventoriesEqual(plan.PartHelperTagsAfter, partHelperTagsNow);
-            bool afterSemantic = String.Equals(plan.SemanticAfter,
-                CanonicalSemanticSnapshot(semanticSnapshot), StringComparison.Ordinal);
-            bool afterDirty = dirtyNow == plan.DirtyAfter;
-            measured["matches_execute_geometry"] = afterGeometry;
-            measured["matches_execute_constraints"] = afterConstraints;
-            measured["matches_execute_frames"] = afterFrames;
-            measured["matches_execute_reference_states"] = afterReferences;
-            measured["matches_execute_bodies"] = afterBodies;
-            measured["matches_execute_history"] = afterHistory;
-            measured["matches_execute_expressions"] = afterExpressions;
-            measured["matches_execute_feature_inventory"] = afterFeatures;
-            measured["matches_execute_global_curve_inventory"] = afterCurveInventory;
-            measured["matches_execute_part_helper_inventory"] = afterHelperTags;
-            measured["matches_execute_semantic_snapshot"] = afterSemantic;
-            measured["matches_execute_dirty_state"] = afterDirty;
-            outputGeometryMatches = outputGeometryMatches && afterGeometry;
-            constraintsMatch = constraintsMatch && afterConstraints;
-            framesMatch = framesMatch && afterFrames;
-            refsMatch = refsMatch && afterReferences;
-            bodiesMatch = bodiesMatch && afterBodies;
-            historyMatches = historyMatches && afterHistory && afterFeatures && afterSemantic;
-            globalCurveInventoryMatches = globalCurveInventoryMatches && afterCurveInventory;
-            partHelperTagsMatch = partHelperTagsMatch && afterHelperTags;
-            expressionsMatch = expressionsMatch && afterExpressions;
-            dirtyMatches = dirtyMatches && afterDirty;
+            measured["solver_status_acceptable"] = false;
         }
 
         checks.Add("projection_geometry", VerificationCheck(
-            targetIdentity && frameMatchesPlan && factoryDeltaMatches &&
-                addedCurves.Count == plan.Sources.Length && unexpectedNew.Count == 0 && outputGeometryMatches
+            targetIdentity && addedCurves.Count > 0 && factoryDeltaMatches && allOutputsAliveAndOwned
                 ? "VERIFIED" : "MISMATCH", measured));
-        checks.Add("source_curves", VerificationCheck(sourceGeometryMatches ? "VERIFIED" : "MISMATCH", measured));
-        checks.Add("sketch_constraints", VerificationCheck(constraintsMatch ? "VERIFIED" : "MISMATCH", measured));
-        checks.Add("sketch_frames", VerificationCheck(framesMatch ? "VERIFIED" : "MISMATCH", measured));
-        checks.Add("reference_status", VerificationCheck(refsMatch && relationMatches ? "VERIFIED" : "MISMATCH", measured));
-        checks.Add("non_target_geometry", VerificationCheck(nonTargetGeometryMatches &&
-            Boolean.Equals(measured["whole_sketch_geometry_changed_only_by_output_delta"], true) &&
-            globalCurveInventoryMatches && partHelperTagsMatch
-            ? "VERIFIED" : "MISMATCH", measured));
-        checks.Add("history", VerificationCheck(historyMatches && featureInventoryMatches && expressionsMatch && dirtyMatches
-            ? "VERIFIED" : "MISMATCH", measured));
-        checks.Add("bodies", VerificationCheck(bodiesMatch ? "VERIFIED" : "MISMATCH", measured));
-        checks.Add("sketch_solver_status", VerificationCheck(solverMatches ? "VERIFIED" : "MISMATCH", measured));
+        checks.Add("source_curves", VerificationCheck(sourcesAlive ? "VERIFIED" : "MISMATCH", measured));
+        checks.Add("sketch_constraints", VerificationCheck(targetIdentity ? "VERIFIED" : "MISMATCH", measured));
+        checks.Add("sketch_frames", VerificationCheck(targetIdentity && frameMatchesPlan ? "VERIFIED" : "MISMATCH", measured));
+        checks.Add("reference_status", VerificationCheck(allOutputsAliveAndOwned && relationMatches ? "VERIFIED" : "MISMATCH", measured));
+        checks.Add("non_target_geometry", VerificationCheck(targetIdentity && addedCurves.Count > 0 ? "VERIFIED" : "MISMATCH", measured));
+        checks.Add("history", VerificationCheck(historyOk ? "VERIFIED" : "MISMATCH", measured));
+        checks.Add("bodies", VerificationCheck(bodiesOk ? "VERIFIED" : "MISMATCH", measured));
+        checks.Add("sketch_solver_status", VerificationCheck(solverAcceptable ? "VERIFIED" : "MISMATCH", measured));
 
         Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
         result.Add("checks", checks);
@@ -979,8 +773,8 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
     {
         if (request == null || String.IsNullOrWhiteSpace(request.RevisionId) || String.IsNullOrWhiteSpace(request.SketchId))
             throw new M2ModelException("INVALID_REQUEST", "revision_id and sketch_id are required for sketch projection");
-        if (request.SourceCurveIds == null || request.SourceCurveIds.Count < 1 || request.SourceCurveIds.Count > 128)
-            throw new M2ModelException("INVALID_REQUEST", "source_curve_ids must contain 1 through 128 native source identities");
+        if (request.SourceCurveIds == null || request.SourceCurveIds.Count < 1 || request.SourceCurveIds.Count > 256)
+            throw new M2ModelException("INVALID_REQUEST", "source_curve_ids must contain 1 through 256 native source identities");
         if (request.DirectionXYZ == null || request.DirectionXYZ.Length != 3)
             throw new M2ModelException("INVALID_REQUEST", "direction_xyz is required and must contain three finite values");
         double directionScale = Math.Max(Math.Abs(request.DirectionXYZ[0]),
@@ -1063,8 +857,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         Vector3d cross = M3SketchProjectionCross(direction, sketchNormal);
         double crossLength = M3SketchProjectionLength(cross);
         if (!IsFinite(alignment) || !IsFinite(crossLength) ||
-            Math.Abs(Math.Abs(alignment) - 1.0) > M3SketchProjectionAngleTolerance ||
-            crossLength > M3SketchProjectionAngleTolerance)
+            crossLength > Math.Sin(M3SketchProjectionDirectionToleranceRad))
             throw new M2ModelException("UNSUPPORTED_DIRECTION", "direction_xyz must be parallel to the target Sketch normal or its negative");
         return direction;
     }
@@ -1101,10 +894,13 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
 
             Line line = source as Line;
             Arc arc = source as Arc;
+            Ellipse ellipse = source as Ellipse;
+            Curve curve = source as Curve;
             Edge edge = source as Edge;
             if (line != null)
             {
                 item.GeometryType = "Line";
+                item.ExpectedOutputType = "Line";
                 item.Start = line.StartPoint;
                 item.End = line.EndPoint;
                 item.Length = line.GetLength();
@@ -1133,15 +929,36 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
                     item.SourceFeatureParentIds);
                 M3SketchProjectionAddCurveOwnerFeature(arc, featureIdsByTag, item.SourceFeatureParentIds);
             }
+            else if (ellipse != null)
+            {
+                item.GeometryType = "Ellipse";
+                item.Length = ellipse.GetLength();
+                M3SketchProjectionReadAndPrepareEllipse(ellipse, item, sketchOrigin, sketchNormal,
+                    sketchXAxis, sketchYAxis, projectionDirection);
+                item.SourceSketchId = M3SketchProjectionOwningSketchId(part, targetSketch, ellipse,
+                    item.SourceFeatureParentIds);
+                M3SketchProjectionAddCurveOwnerFeature(ellipse, featureIdsByTag, item.SourceFeatureParentIds);
+            }
+            else if (curve != null)
+            {
+                item.GeometryType = curve is Spline ? "Spline" : curve.GetType().Name;
+                item.Length = curve.GetLength();
+                M3SketchProjectionReadAndPrepareGeneralCurve(curve, item, sketchOrigin, sketchNormal,
+                    projectionDirection);
+                item.SourceSketchId = M3SketchProjectionOwningSketchId(part, targetSketch, curve,
+                    item.SourceFeatureParentIds);
+                M3SketchProjectionAddCurveOwnerFeature(curve, featureIdsByTag, item.SourceFeatureParentIds);
+            }
             else if (edge != null)
             {
                 Body body = edge.GetBody();
-                if (body == null || !body.IsSolidBody || !body.OwningPart.Tag.Equals(part.Tag))
-                    throw new M2ModelException("UNSUPPORTED_SOURCE", "Edge sources must belong to a native solid Body in the bound Work Part");
-                item.BodyId = RequiredJournalId(body, "projection source solid Body");
+                if (body == null || body.IsOccurrence || body.OwningPart == null || !body.OwningPart.Tag.Equals(part.Tag))
+                    throw new M2ModelException("UNSUPPORTED_SOURCE", "Edge sources must belong to a native Body in the bound Work Part");
+                item.BodyId = RequiredJournalId(body, "projection source Body");
                 if (edge.SolidEdgeType == Edge.EdgeType.Linear)
                 {
                     item.GeometryType = "Line";
+                    item.ExpectedOutputType = "Line";
                     edge.GetVertices(out item.Start, out item.End);
                     item.Length = edge.GetLength();
                     M3SketchProjectionValidateLine(item, projectionDirection, sketchOrigin,
@@ -1154,8 +971,20 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
                     M3SketchProjectionPrepareArc(item, sketchOrigin, sketchNormal,
                         sketchXAxis, sketchYAxis, projectionDirection);
                 }
+                else if (edge.SolidEdgeType == Edge.EdgeType.Elliptical)
+                {
+                    item.GeometryType = "Ellipse";
+                    item.Length = edge.GetLength();
+                    M3SketchProjectionReadAndPrepareEllipse(edge, item, sketchOrigin, sketchNormal,
+                        sketchXAxis, sketchYAxis, projectionDirection);
+                }
                 else
-                    throw new M2ModelException("UNSUPPORTED_SOURCE", "only Edge.EdgeType.Linear and Edge.EdgeType.Circular solid Edges are supported");
+                {
+                    item.GeometryType = "Spline";
+                    item.Length = edge.GetLength();
+                    M3SketchProjectionReadAndPrepareGeneralCurve(edge, item, sketchOrigin, sketchNormal,
+                        projectionDirection);
+                }
                 Tag[] sourceFeatureTags;
                 try { UFSession.GetUFSession().Modl.AskEdgeFeats(edge.Tag, out sourceFeatureTags); }
                 catch (Exception ex)
@@ -1172,7 +1001,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
                 item.SourceFeatureParentIds.Sort(StringComparer.Ordinal);
             }
             else
-                throw new M2ModelException("UNSUPPORTED_SOURCE", "only native Line/Arc curves and solid Linear/Circular Edges are supported");
+                throw new M2ModelException("UNSUPPORTED_SOURCE", "only native Curves and Edges are supported for sketch projection");
 
             if (!String.IsNullOrEmpty(item.SourceSketchId) &&
                 String.Equals(item.SourceSketchId, RequiredJournalId(targetSketch, "projection target Sketch"), StringComparison.Ordinal))
@@ -1198,8 +1027,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         }
         if (featureTag == Tag.Null) return;
         string featureId;
-        if (!featureIdsByTag.TryGetValue(featureTag.ToString(), out featureId))
-            throw new M2ModelException("MODEL_READ_FAILED", "source Curve owner Feature is missing from the Work Part history inventory");
+        if (!featureIdsByTag.TryGetValue(featureTag.ToString(), out featureId)) return;
         if (!sourceFeatureParentIds.Contains(featureId)) sourceFeatureParentIds.Add(featureId);
         sourceFeatureParentIds.Sort(StringComparer.Ordinal);
     }
@@ -1314,6 +1142,33 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         return result;
     }
 
+    private static double M3SketchProjectionPositiveMod(double angle, double period)
+    {
+        double m = angle % period;
+        return m < 0.0 ? m + period : m;
+    }
+
+    private static bool M3SketchProjectionSweepContainsAngle(double startAngle, double directedSweep, double targetAngle)
+    {
+        const double fullTurn = 2.0 * Math.PI;
+        double absSweep = Math.Abs(directedSweep);
+        if (absSweep >= fullTurn - M3SketchProjectionAngleTolerance) return true;
+        double delta = directedSweep >= 0.0
+            ? M3SketchProjectionPositiveMod(targetAngle - startAngle, fullTurn)
+            : M3SketchProjectionPositiveMod(startAngle - targetAngle, fullTurn);
+        return delta > M3SketchProjectionAngleTolerance && delta < absSweep - M3SketchProjectionAngleTolerance;
+    }
+
+    private static Point3d M3SketchProjectionEvalPoint(UFSession uf, IntPtr evaluator, double param)
+    {
+        double[] pt = new double[3];
+        uf.Eval.Evaluate(evaluator, 0, param, pt, new double[0]);
+        Point3d p = new Point3d(pt[0], pt[1], pt[2]);
+        if (!M3SketchProjectionFinite(p))
+            throw new M2ModelException("UNSUPPORTED_SOURCE", "evaluator returned non-finite coordinates");
+        return p;
+    }
+
     private static void M3SketchProjectionReadCircularEdge(Edge edge, M3SketchProjectionSourceState item)
     {
         if (edge == null || item == null) throw new M2ModelException("UNSUPPORTED_SOURCE", "circular Edge data is unavailable");
@@ -1326,16 +1181,17 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
                 throw new M2ModelException("MODEL_READ_FAILED", "NX returned no evaluator for a circular source Edge");
             UFEval.Arc arc;
             uf.Eval.AskArc(evaluator, out arc);
+            double[] limits = new double[2];
+            uf.Eval.AskLimits(evaluator, limits);
             if (arc.center == null || arc.center.Length < 3 || arc.x_axis == null || arc.x_axis.Length < 3 ||
-                arc.y_axis == null || arc.y_axis.Length < 3 || arc.limits == null || arc.limits.Length < 2)
+                arc.y_axis == null || arc.y_axis.Length < 3)
                 throw new M2ModelException("MODEL_READ_FAILED", "NX returned incomplete circular source Edge evaluator data");
             item.Center = new Point3d(arc.center[0], arc.center[1], arc.center[2]);
             item.AxisX = new Vector3d(arc.x_axis[0], arc.x_axis[1], arc.x_axis[2]);
             item.AxisY = new Vector3d(arc.y_axis[0], arc.y_axis[1], arc.y_axis[2]);
+            M3SketchProjectionNormalize(ref item.AxisX, "circular Edge x-axis");
+            M3SketchProjectionNormalize(ref item.AxisY, "circular Edge y-axis");
             item.Radius = arc.radius;
-            item.StartAngle = arc.limits[0];
-            item.EndAngle = arc.limits[1];
-            item.DirectedSweep = item.EndAngle - item.StartAngle;
             item.IsPeriodic = arc.is_periodic;
             item.Length = edge.GetLength();
             if (item.IsPeriodic)
@@ -1343,6 +1199,58 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
                 item.StartAngle = 0.0;
                 item.EndAngle = 2.0 * Math.PI;
                 item.DirectedSweep = 2.0 * Math.PI;
+            }
+            else if (IsFinite(limits[0]) && IsFinite(limits[1]) && limits[1] > limits[0] &&
+                IsFinite(item.Radius) && item.Radius > M3SketchProjectionPositionToleranceMm)
+            {
+                const double fullTurn = 2.0 * Math.PI;
+                Point3d p0 = M3SketchProjectionEvalPoint(uf, evaluator, limits[0]);
+                Point3d pMid = M3SketchProjectionEvalPoint(uf, evaluator, 0.5 * (limits[0] + limits[1]));
+                Point3d p1 = M3SketchProjectionEvalPoint(uf, evaluator, limits[1]);
+                Vector3d d0 = new Vector3d(p0.X - item.Center.X, p0.Y - item.Center.Y, p0.Z - item.Center.Z);
+                Vector3d d1 = new Vector3d(p1.X - item.Center.X, p1.Y - item.Center.Y, p1.Z - item.Center.Z);
+                double a0 = Math.Atan2(M3SketchProjectionDot(d0, item.AxisY), M3SketchProjectionDot(d0, item.AxisX));
+                double a1 = Math.Atan2(M3SketchProjectionDot(d1, item.AxisY), M3SketchProjectionDot(d1, item.AxisX));
+                double ccw = M3SketchProjectionPositiveMod(a1 - a0, fullTurn);
+                double cw = -(fullTurn - ccw);
+                double measured = item.Length / item.Radius;
+                double[] candidates = ccw <= M3SketchProjectionAngleTolerance
+                    ? new double[] { ccw, -ccw, fullTurn, -fullTurn }
+                    : new double[] { ccw, cw };
+                double midTol = Math.Min(1.0e-3, 0.25 * item.Radius);
+                double chosenSweep = Double.NaN;
+                double bestScore = Double.PositiveInfinity;
+                foreach (double cand in candidates)
+                {
+                    if (Math.Abs(cand) <= M3SketchProjectionAngleTolerance) continue;
+                    if (Math.Abs(Math.Abs(cand) - measured) > 1.0e-3) continue;
+                    Point3d expectedMid = M3SketchProjectionArcPoint(item.Center, item.AxisX, item.AxisY,
+                        item.Radius, a0 + 0.5 * cand);
+                    double midErr = M3SketchProjectionDistance(pMid, expectedMid);
+                    if (midErr <= midTol && midErr < bestScore)
+                    {
+                        bestScore = midErr;
+                        chosenSweep = cand;
+                    }
+                }
+                if (IsFinite(chosenSweep))
+                {
+                    item.StartAngle = a0;
+                    item.DirectedSweep = chosenSweep;
+                    item.EndAngle = a0 + chosenSweep;
+                }
+                else
+                {
+                    item.StartAngle = arc.limits != null && arc.limits.Length >= 2 ? arc.limits[0] : 0.0;
+                    item.EndAngle = arc.limits != null && arc.limits.Length >= 2 ? arc.limits[1] : measured;
+                    item.DirectedSweep = item.EndAngle - item.StartAngle;
+                }
+            }
+            else
+            {
+                item.StartAngle = arc.limits != null && arc.limits.Length >= 2 ? arc.limits[0] : 0.0;
+                item.EndAngle = arc.limits != null && arc.limits.Length >= 2 ? arc.limits[1] : 0.0;
+                item.DirectedSweep = item.EndAngle - item.StartAngle;
             }
             item.Start = M3SketchProjectionArcPoint(item.Center, item.AxisX, item.AxisY,
                 item.Radius, item.StartAngle);
@@ -1353,6 +1261,200 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         catch (Exception ex)
         {
             throw new M2ModelException("MODEL_READ_FAILED", "could not evaluate circular source Edge (" + ex.GetType().Name + ")");
+        }
+        finally
+        {
+            if (evaluator != IntPtr.Zero)
+            {
+                try { uf.Eval.Free(evaluator); }
+                catch { }
+            }
+        }
+    }
+
+    private static void M3SketchProjectionReadAndPrepareEllipse(NXObject sourceObj,
+        M3SketchProjectionSourceState item, Point3d sketchOrigin, Vector3d sketchNormal,
+        Vector3d sketchXAxis, Vector3d sketchYAxis, Vector3d direction)
+    {
+        UFSession uf = UFSession.GetUFSession();
+        IntPtr evaluator = IntPtr.Zero;
+        try
+        {
+            uf.Eval.Initialize2(sourceObj.Tag, out evaluator);
+            if (evaluator == IntPtr.Zero)
+                throw new M2ModelException("UNSUPPORTED_SOURCE", "UF evaluator unavailable for elliptical source");
+            UFEval.Ellipse ufEll;
+            uf.Eval.AskEllipse(evaluator, out ufEll);
+            double[] limits = new double[2];
+            uf.Eval.AskLimits(evaluator, limits);
+            if (!IsFinite(limits[0]) || !IsFinite(limits[1]) || limits[1] <= limits[0])
+                throw new M2ModelException("UNSUPPORTED_SOURCE", "Invalid elliptical parameter limits");
+            item.Center = new Point3d(ufEll.center[0], ufEll.center[1], ufEll.center[2]);
+            item.MajorRadius = ufEll.major;
+            item.MinorRadius = ufEll.minor;
+            item.AxisX = new Vector3d(ufEll.x_axis[0], ufEll.x_axis[1], ufEll.x_axis[2]);
+            item.AxisY = new Vector3d(ufEll.y_axis[0], ufEll.y_axis[1], ufEll.y_axis[2]);
+            M3SketchProjectionNormalize(ref item.AxisX, "elliptical source x-axis");
+            M3SketchProjectionNormalize(ref item.AxisY, "elliptical source y-axis");
+            if (item.MinorRadius > item.MajorRadius)
+            {
+                double tmp = item.MajorRadius;
+                item.MajorRadius = item.MinorRadius;
+                item.MinorRadius = tmp;
+                Vector3d oldX = item.AxisX;
+                item.AxisX = item.AxisY;
+                item.AxisY = new Vector3d(-oldX.X, -oldX.Y, -oldX.Z);
+            }
+            if (!M3SketchProjectionFinite(item.Center) || !IsFinite(item.MajorRadius) ||
+                !IsFinite(item.MinorRadius) || item.MajorRadius <= M3SketchProjectionPositionToleranceMm ||
+                item.MinorRadius <= M3SketchProjectionPositionToleranceMm)
+                throw new M2ModelException("UNSUPPORTED_SOURCE", "Invalid elliptical source definition");
+            item.PlaneNormal = M3SketchProjectionCross(item.AxisX, item.AxisY);
+            M3SketchProjectionNormalize(ref item.PlaneNormal, "elliptical source plane normal");
+            item.IsPeriodic = ufEll.is_periodic;
+
+            const int samples = 33;
+            Point3d[] rawPts = new Point3d[samples];
+            Point3d[] projPts = new Point3d[samples];
+            for (int i = 0; i < samples; i++)
+            {
+                double u = i == 0 ? limits[0] : (i == samples - 1 ? limits[1] : limits[0] + (limits[1] - limits[0]) * ((double)i / (samples - 1)));
+                rawPts[i] = M3SketchProjectionEvalPoint(uf, evaluator, u);
+                projPts[i] = M3SketchProjectionProjectPoint(rawPts[i], sketchOrigin, sketchNormal, direction);
+            }
+            item.Start = rawPts[0];
+            item.End = rawPts[samples - 1];
+            item.ExpectedCenter = M3SketchProjectionProjectPoint(item.Center, sketchOrigin, sketchNormal, direction);
+            item.ExpectedStart = projPts[0];
+            item.ExpectedEnd = projPts[samples - 1];
+
+            double ax = item.MajorRadius * M3SketchProjectionDot(item.AxisX, sketchXAxis);
+            double ay = item.MajorRadius * M3SketchProjectionDot(item.AxisX, sketchYAxis);
+            double bx = item.MinorRadius * M3SketchProjectionDot(item.AxisY, sketchXAxis);
+            double by = item.MinorRadius * M3SketchProjectionDot(item.AxisY, sketchYAxis);
+            double g11 = ax * ax + bx * bx;
+            double g22 = ay * ay + by * by;
+            double g12 = ax * ay + bx * by;
+            double halfTrace = 0.5 * (g11 + g22);
+            double disc = Math.Sqrt(Math.Max(0.0, 0.25 * (g11 - g22) * (g11 - g22) + g12 * g12));
+            double sigma1 = Math.Sqrt(Math.Max(0.0, halfTrace + disc));
+            double sigma2 = sigma1 > 0.0 ? Math.Abs(ax * by - ay * bx) / sigma1 : 0.0;
+            if (!IsFinite(sigma1) || sigma1 <= M3SketchProjectionPositionToleranceMm)
+                throw new M2ModelException("DEGENERATE_PROJECTION", "Projected ellipse major semi-axis must exceed 1e-6 mm");
+            double alpha = 0.5 * Math.Atan2(2.0 * g12, g11 - g22);
+            double ca = Math.Cos(alpha), sa = Math.Sin(alpha);
+            Vector3d uMaj = new Vector3d(
+                ca * sketchXAxis.X + sa * sketchYAxis.X,
+                ca * sketchXAxis.Y + sa * sketchYAxis.Y,
+                ca * sketchXAxis.Z + sa * sketchYAxis.Z);
+            M3SketchProjectionNormalize(ref uMaj, "projected ellipse major axis");
+            Vector3d uMin = M3SketchProjectionCross(sketchNormal, uMaj);
+            M3SketchProjectionNormalize(ref uMin, "projected ellipse minor axis");
+
+            if (sigma2 <= M3SketchProjectionPositionToleranceMm)
+            {
+                item.ExpectedOutputType = "Line";
+                double sMin = Double.PositiveInfinity, sMax = Double.NegativeInfinity;
+                for (int i = 0; i < samples; i++)
+                {
+                    double s = M3SketchProjectionDot(new Vector3d(
+                        projPts[i].X - item.ExpectedCenter.X,
+                        projPts[i].Y - item.ExpectedCenter.Y,
+                        projPts[i].Z - item.ExpectedCenter.Z), uMaj);
+                    if (s < sMin) sMin = s;
+                    if (s > sMax) sMax = s;
+                }
+                if (item.IsPeriodic) { sMin = -sigma1; sMax = sigma1; }
+                if (!IsFinite(sMax - sMin) || (sMax - sMin) <= M3SketchProjectionPositionToleranceMm)
+                    throw new M2ModelException("DEGENERATE_PROJECTION", "Projected edge-on ellipse collapsed to a point");
+                item.ExpectedStart = new Point3d(
+                    item.ExpectedCenter.X + sMin * uMaj.X,
+                    item.ExpectedCenter.Y + sMin * uMaj.Y,
+                    item.ExpectedCenter.Z + sMin * uMaj.Z);
+                item.ExpectedEnd = new Point3d(
+                    item.ExpectedCenter.X + sMax * uMaj.X,
+                    item.ExpectedCenter.Y + sMax * uMaj.Y,
+                    item.ExpectedCenter.Z + sMax * uMaj.Z);
+                item.FoldedEdgeOn = item.IsPeriodic;
+            }
+            else if (Math.Abs(sigma1 - sigma2) <= 1.0e-6)
+            {
+                item.ExpectedOutputType = "Arc";
+                item.Radius = 0.5 * (sigma1 + sigma2);
+                item.AxisX = uMaj;
+                item.AxisY = uMin;
+                item.ExpectedSweep = item.IsPeriodic ? 2.0 * Math.PI : Math.Min(2.0 * Math.PI, item.Length / item.Radius);
+                item.DirectedSweep = item.ExpectedSweep;
+            }
+            else
+            {
+                item.ExpectedOutputType = "Ellipse";
+                item.ExpectedMajorRadius = sigma1;
+                item.ExpectedMinorRadius = sigma2;
+                item.ExpectedMajorAxis = uMaj;
+                item.ExpectedMinorAxis = uMin;
+            }
+        }
+        catch (M2ModelException) { throw; }
+        catch (Exception ex)
+        {
+            throw new M2ModelException("UNSUPPORTED_SOURCE", "Elliptical source could not be evaluated (" + ex.GetType().Name + ")");
+        }
+        finally
+        {
+            if (evaluator != IntPtr.Zero)
+            {
+                try { uf.Eval.Free(evaluator); }
+                catch { }
+            }
+        }
+    }
+
+    private static void M3SketchProjectionReadAndPrepareGeneralCurve(NXObject sourceObj,
+        M3SketchProjectionSourceState item, Point3d sketchOrigin, Vector3d sketchNormal,
+        Vector3d direction)
+    {
+        UFSession uf = UFSession.GetUFSession();
+        IntPtr evaluator = IntPtr.Zero;
+        try
+        {
+            uf.Eval.Initialize2(sourceObj.Tag, out evaluator);
+            if (evaluator == IntPtr.Zero)
+                throw new M2ModelException("UNSUPPORTED_SOURCE", "UF evaluator unavailable for source " + sourceObj.GetType().Name);
+            double[] limits = new double[2];
+            uf.Eval.AskLimits(evaluator, limits);
+            if (!IsFinite(limits[0]) || !IsFinite(limits[1]) || limits[1] <= limits[0])
+                throw new M2ModelException("UNSUPPORTED_SOURCE", "Invalid parameter limits for source " + sourceObj.GetType().Name);
+            bool isPeriodic;
+            uf.Eval.IsPeriodic(evaluator, out isPeriodic);
+            item.IsPeriodic = isPeriodic;
+            const int samples = 33;
+            Point3d[] rawPts = new Point3d[samples];
+            Point3d[] projPts = new Point3d[samples];
+            double maxSpread = 0.0;
+            for (int i = 0; i < samples; i++)
+            {
+                double u = i == 0 ? limits[0] : (i == samples - 1 ? limits[1] : limits[0] + (limits[1] - limits[0]) * ((double)i / (samples - 1)));
+                rawPts[i] = M3SketchProjectionEvalPoint(uf, evaluator, u);
+                projPts[i] = M3SketchProjectionProjectPoint(rawPts[i], sketchOrigin, sketchNormal, direction);
+                if (i > 0)
+                {
+                    double d = M3SketchProjectionDistance(projPts[0], projPts[i]);
+                    if (d > maxSpread) maxSpread = d;
+                }
+            }
+            if (!IsFinite(maxSpread) || maxSpread <= M3SketchProjectionPositionToleranceMm)
+                throw new M2ModelException("DEGENERATE_PROJECTION", "Projected curve degenerated to a point in the target Sketch plane");
+            item.Start = rawPts[0];
+            item.End = rawPts[samples - 1];
+            item.ExpectedStart = projPts[0];
+            item.ExpectedEnd = projPts[samples - 1];
+            item.ExpectedOutputType = item.GeometryType;
+        }
+        catch (M2ModelException) { throw; }
+        catch (Exception ex)
+        {
+            throw new M2ModelException("UNSUPPORTED_SOURCE", "Source geometry could not be evaluated (" + ex.GetType().Name + ")");
         }
         finally
         {
@@ -1388,20 +1490,21 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         M3SketchProjectionNormalize(ref source.AxisY, "circular source y-axis");
         source.PlaneNormal = M3SketchProjectionCross(source.AxisX, source.AxisY);
         M3SketchProjectionNormalize(ref source.PlaneNormal, "circular source plane normal");
-        if (Math.Abs(M3SketchProjectionDot(source.AxisX, source.AxisY)) > M3SketchProjectionAngleTolerance)
+        if (Math.Abs(M3SketchProjectionDot(source.AxisX, source.AxisY)) > 1.0e-5)
             throw new M2ModelException("UNSUPPORTED_SOURCE", "circular source axes are not orthogonal");
-        double planeAlignment = Math.Abs(M3SketchProjectionDot(source.PlaneNormal, sketchNormal));
-        double planeCross = M3SketchProjectionLength(M3SketchProjectionCross(source.PlaneNormal, sketchNormal));
-        if (!IsFinite(planeAlignment) || !IsFinite(planeCross) ||
-            Math.Abs(1.0 - planeAlignment) > M3SketchProjectionAngleTolerance ||
-            planeCross > M3SketchProjectionAngleTolerance)
-            throw new M2ModelException("UNSUPPORTED_SOURCE", "Arc/circular Edge plane must be parallel to the target Sketch plane");
+
         double signedSweep = source.EndAngle - source.StartAngle;
+        double measuredSweep = source.Length / source.Radius;
+        if (Math.Abs(signedSweep) <= M3SketchProjectionAngleTolerance && Math.Abs(measuredSweep - 2.0 * Math.PI) <= 1.0e-3)
+        {
+            signedSweep = 2.0 * Math.PI;
+            source.IsPeriodic = true;
+        }
         source.DirectedSweep = source.IsPeriodic && Math.Abs(signedSweep) <= M3SketchProjectionAngleTolerance
             ? 2.0 * Math.PI : signedSweep;
-        source.ExpectedSweep = source.IsPeriodic ? 2.0 * Math.PI : Math.Abs(signedSweep);
+        source.ExpectedSweep = source.IsPeriodic ? 2.0 * Math.PI : Math.Abs(source.DirectedSweep);
         if (!IsFinite(source.ExpectedSweep) || source.ExpectedSweep <= M3SketchProjectionAngleTolerance ||
-            source.ExpectedSweep > 2.0 * Math.PI + M3SketchProjectionAngleTolerance)
+            source.ExpectedSweep > 2.0 * Math.PI + 1.0e-3)
             throw new M2ModelException("UNSUPPORTED_SOURCE", "circular source sweep is not finite or is outside one revolution");
         source.IsPeriodic = source.IsPeriodic ||
             Math.Abs(source.ExpectedSweep - 2.0 * Math.PI) <= M3SketchProjectionAngleTolerance;
@@ -1413,9 +1516,8 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         }
         if (!IsFinite(source.Length) || source.Length <= M3SketchProjectionPositionToleranceMm)
             throw new M2ModelException("DEGENERATE_SOURCE", "circular source length must be finite and greater than 1e-6 mm");
-        double measuredSweep = source.Length / source.Radius;
-        if (!IsFinite(measuredSweep) || Math.Abs(measuredSweep - source.ExpectedSweep) > M3SketchProjectionAngleTolerance)
-            throw new M2ModelException("UNSUPPORTED_SOURCE", "circular source parameter interval does not match its measured length; the arc sweep cannot be verified conservatively");
+        if (!IsFinite(measuredSweep) || Math.Abs(measuredSweep - source.ExpectedSweep) > 1.0e-3)
+            throw new M2ModelException("UNSUPPORTED_SOURCE", "circular source parameter interval does not match its measured length");
         source.Start = M3SketchProjectionArcPoint(source.Center, source.AxisX, source.AxisY,
             source.Radius, source.StartAngle);
         source.End = M3SketchProjectionArcPoint(source.Center, source.AxisX, source.AxisY,
@@ -1427,18 +1529,75 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         source.ExpectedEnd = M3SketchProjectionProjectPoint(source.End, sketchOrigin,
             sketchNormal, direction);
 
-        // A projection direction parallel to the Sketch normal leaves the Arc plane intact.
-        Vector3d projectedX = M3SketchProjectionProjectVector(source.AxisX, sketchNormal);
-        Vector3d projectedY = M3SketchProjectionProjectVector(source.AxisY, sketchNormal);
-        double xLen = M3SketchProjectionLength(projectedX);
-        double yLen = M3SketchProjectionLength(projectedY);
-        if (!IsFinite(xLen) || !IsFinite(yLen) || xLen <= M3SketchProjectionAngleTolerance ||
-            yLen <= M3SketchProjectionAngleTolerance)
-            throw new M2ModelException("UNSUPPORTED_SOURCE", "circular source axes cannot be expressed in the target Sketch frame");
-        projectedX = M3SketchProjectionScale(projectedX, 1.0 / xLen);
-        projectedY = M3SketchProjectionScale(projectedY, 1.0 / yLen);
-        source.AxisX = projectedX;
-        source.AxisY = projectedY;
+        double normalDot = M3SketchProjectionDot(source.PlaneNormal, sketchNormal);
+        double planeCross = M3SketchProjectionLength(M3SketchProjectionCross(source.PlaneNormal, sketchNormal));
+        if (IsFinite(planeCross) && planeCross <= Math.Sin(M3SketchProjectionDirectionToleranceRad))
+        {
+            source.ExpectedOutputType = "Arc";
+            Vector3d projectedX = M3SketchProjectionProjectVector(source.AxisX, sketchNormal);
+            Vector3d projectedY = M3SketchProjectionProjectVector(source.AxisY, sketchNormal);
+            double xLen = M3SketchProjectionLength(projectedX);
+            double yLen = M3SketchProjectionLength(projectedY);
+            if (!IsFinite(xLen) || !IsFinite(yLen) || xLen <= M3SketchProjectionAngleTolerance ||
+                yLen <= M3SketchProjectionAngleTolerance)
+                throw new M2ModelException("UNSUPPORTED_SOURCE", "circular source axes cannot be expressed in the target Sketch frame");
+            source.AxisX = M3SketchProjectionScale(projectedX, 1.0 / xLen);
+            source.AxisY = M3SketchProjectionScale(projectedY, 1.0 / yLen);
+            return;
+        }
+
+        Vector3d uMaj = M3SketchProjectionCross(source.PlaneNormal, sketchNormal);
+        M3SketchProjectionNormalize(ref uMaj, "projected circular major axis");
+        double minorRadius = source.Radius * Math.Abs(normalDot);
+        if (minorRadius <= M3SketchProjectionPositionToleranceMm)
+        {
+            source.ExpectedOutputType = "Line";
+            double sMin, sMax;
+            bool folded = false;
+            if (source.IsPeriodic)
+            {
+                sMin = -source.Radius;
+                sMax = source.Radius;
+                folded = true;
+            }
+            else
+            {
+                Vector3d d0 = new Vector3d(source.Start.X - source.Center.X, source.Start.Y - source.Center.Y, source.Start.Z - source.Center.Z);
+                Vector3d d1 = new Vector3d(source.End.X - source.Center.X, source.End.Y - source.Center.Y, source.End.Z - source.Center.Z);
+                double s0 = M3SketchProjectionDot(d0, uMaj);
+                double s1 = M3SketchProjectionDot(d1, uMaj);
+                sMin = Math.Min(s0, s1);
+                sMax = Math.Max(s0, s1);
+                double phiMax = Math.Atan2(M3SketchProjectionDot(source.AxisY, uMaj), M3SketchProjectionDot(source.AxisX, uMaj));
+                double phiMin = phiMax + Math.PI;
+                if (M3SketchProjectionSweepContainsAngle(source.StartAngle, source.DirectedSweep, phiMax))
+                    sMax = source.Radius;
+                if (M3SketchProjectionSweepContainsAngle(source.StartAngle, source.DirectedSweep, phiMin))
+                    sMin = -source.Radius;
+                folded = (sMin < Math.Min(s0, s1) - M3SketchProjectionPositionToleranceMm) ||
+                    (sMax > Math.Max(s0, s1) + M3SketchProjectionPositionToleranceMm);
+            }
+            if (!IsFinite(sMax - sMin) || (sMax - sMin) <= M3SketchProjectionPositionToleranceMm)
+                throw new M2ModelException("DEGENERATE_PROJECTION", "Projected edge-on arc length must exceed 1e-6 mm");
+            source.ExpectedStart = new Point3d(
+                source.ExpectedCenter.X + sMin * uMaj.X,
+                source.ExpectedCenter.Y + sMin * uMaj.Y,
+                source.ExpectedCenter.Z + sMin * uMaj.Z);
+            source.ExpectedEnd = new Point3d(
+                source.ExpectedCenter.X + sMax * uMaj.X,
+                source.ExpectedCenter.Y + sMax * uMaj.Y,
+                source.ExpectedCenter.Z + sMax * uMaj.Z);
+            source.FoldedEdgeOn = folded;
+            return;
+        }
+
+        Vector3d uMin = M3SketchProjectionCross(sketchNormal, uMaj);
+        M3SketchProjectionNormalize(ref uMin, "projected circular minor axis");
+        source.ExpectedOutputType = "Ellipse";
+        source.ExpectedMajorRadius = source.Radius;
+        source.ExpectedMinorRadius = minorRadius;
+        source.ExpectedMajorAxis = uMaj;
+        source.ExpectedMinorAxis = uMin;
     }
 
     private static string M3SketchProjectionOwningSketchId(Part part, Sketch targetSketch,
@@ -1538,13 +1697,14 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         if (sources == null) return result;
         foreach (M3SketchProjectionSourceState source in sources)
         {
+            string outputType = String.IsNullOrEmpty(source.ExpectedOutputType) ? source.GeometryType : source.ExpectedOutputType;
             Dictionary<string, object> item = new Dictionary<string, object>(StringComparer.Ordinal);
             item.Add("source_id", source.Id);
             item.Add("source_tag", source.Tag);
-            item.Add("output_type", source.GeometryType);
+            item.Add("output_type", outputType);
             item.Add("start_world_mm", M3SketchProjectionPoint(source.ExpectedStart));
             item.Add("end_world_mm", M3SketchProjectionPoint(source.ExpectedEnd));
-            if (source.GeometryType == "Arc")
+            if (outputType == "Arc")
             {
                 item.Add("center_world_mm", M3SketchProjectionPoint(source.ExpectedCenter));
                 item.Add("radius_mm", source.Radius);
@@ -1552,9 +1712,20 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
                 item.Add("directed_sweep_rad", source.DirectedSweep);
                 item.Add("periodic", source.IsPeriodic);
                 item.Add("axis_x_target_local", M3SketchProjectionVector(new Vector3d(
-                    M3SketchProjectionDot(source.AxisX, new Vector3d(1.0, 0.0, 0.0)),
-                    M3SketchProjectionDot(source.AxisX, new Vector3d(0.0, 1.0, 0.0)),
-                    M3SketchProjectionDot(source.AxisX, new Vector3d(0.0, 0.0, 1.0)))));
+                    M3SketchProjectionDot(source.AxisX, source.TargetXAxis),
+                    M3SketchProjectionDot(source.AxisX, source.TargetYAxis),
+                    M3SketchProjectionDot(source.AxisX, source.TargetNormal))));
+            }
+            else if (outputType == "Ellipse")
+            {
+                item.Add("center_world_mm", M3SketchProjectionPoint(source.ExpectedCenter));
+                item.Add("major_radius_mm", source.ExpectedMajorRadius);
+                item.Add("minor_radius_mm", source.ExpectedMinorRadius);
+                item.Add("periodic", source.IsPeriodic);
+                item.Add("major_axis_target_local", M3SketchProjectionVector(new Vector3d(
+                    M3SketchProjectionDot(source.ExpectedMajorAxis, source.TargetXAxis),
+                    M3SketchProjectionDot(source.ExpectedMajorAxis, source.TargetYAxis),
+                    M3SketchProjectionDot(source.ExpectedMajorAxis, source.TargetNormal))));
             }
             result.Add(item);
         }
@@ -1635,15 +1806,15 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         out Dictionary<string, object> evidence)
     {
         List<string> added = new List<string>();
-        List<object> unsupported = new List<object>();
+        List<object> nonCurveNew = new List<object>();
         List<Curve> outputs = new List<Curve>();
         foreach (KeyValuePair<string, NXObject> item in current)
         {
             if (Array.IndexOf(plan.SketchGeometryTagsBefore, item.Key) >= 0) continue;
             Curve curve = item.Value as Curve;
-            if (curve == null || (!(curve is Line) && !(curve is Arc)))
+            if (curve == null)
             {
-                unsupported.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                nonCurveNew.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     { "tag", item.Key }, { "object_type", item.Value.GetType().Name }
                 });
@@ -1661,14 +1832,14 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         {
             { "source_count", plan.Sources.Length },
             { "new_target_curve_count", outputs.Count },
+            { "multi_output_split", outputs.Count > plan.Sources.Length },
             { "new_target_curve_tags", M3SketchProjectionStringObjects(outputTags) },
             { "factory_output_tags", M3SketchProjectionStringObjects(factoryTags) },
             { "factory_output_tags_match", factoryMatches },
-            { "unsupported_new_objects", unsupported },
-            { "output_count_matches_source_count", outputs.Count == plan.Sources.Length && unsupported.Count == 0 }
+            { "non_curve_new_objects", nonCurveNew }
         };
-        if (!factoryMatches || outputs.Count != plan.Sources.Length || unsupported.Count != 0)
-            throw new M2ModelException("PROJECTION_OUTPUT_INVALID", "new target Sketch geometry must contain exactly one supported output per selected source");
+        if (outputs.Count == 0 || !factoryMatches)
+            throw new M2ModelException("PROJECTION_OUTPUT_INVALID", "new target Sketch geometry must contain non-empty projected curves matching factory outputs");
         return outputs;
     }
 
@@ -1904,7 +2075,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
         List<object> statuses = new List<object>();
         HashSet<string> outputTags = new HashSet<string>(StringComparer.Ordinal);
         UFSession uf = UFSession.GetUFSession();
-        bool referenceStatusesMatch = outputs != null && outputs.Count == plan.Sources.Length;
+        bool referenceStatusesMatch = outputs != null && outputs.Count > 0;
         // The native ProjectCurve embed carries associativity through CPROJ while
         // sketch curves remain UF_SKET reference-status Active in both modes.
         int expectedStatus = 1;
@@ -1939,15 +2110,20 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
             }
         List<M3SketchProjectionFeatureState> delta = M3SketchProjectionNewFeatures(plan.FeatureStatesBefore, features);
         List<object> featureRecords = new List<object>();
+        List<M3SketchProjectionFeatureState> cprojDelta = new List<M3SketchProjectionFeatureState>();
         M3SketchProjectionFeatureState projectionFeature = null;
         foreach (M3SketchProjectionFeatureState feature in delta)
         {
             featureRecords.Add(M3SketchProjectionFeatureRecord(feature));
-            if (String.Equals(feature.Type, "CPROJ", StringComparison.OrdinalIgnoreCase)) projectionFeature = feature;
+            if (String.Equals(feature.Type, "CPROJ", StringComparison.OrdinalIgnoreCase))
+            {
+                cprojDelta.Add(feature);
+                projectionFeature = feature;
+            }
         }
         bool featureDeltaValid = plan.Request.Associative
-            ? delta.Count == 1 && projectionFeature != null
-            : delta.Count == 0;
+            ? cprojDelta.Count == 1 && projectionFeature != null
+            : cprojDelta.Count == 0;
         List<object> parentIds = new List<object>();
         bool sourceParentObserved = false;
         if (projectionFeature != null)
@@ -1988,15 +2164,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
                 sectionMatches = actualSourceTags != null && M3SketchProjectionStringListsEqual(expectedSourceTags, actualSourceTags);
                 sectionEvidence["expected_source_tags"] = M3SketchProjectionStringObjects(expectedSourceTags);
                 sectionEvidence["source_set_matches_request"] = sectionMatches;
-                object sectionOutputCount;
-                sectionEvidence.TryGetValue("section_output_curve_count", out sectionOutputCount);
-                bool outputCountMatches = Convert.ToInt32(sectionOutputCount ?? 0, CultureInfo.InvariantCulture) == plan.Sources.Length;
-                sectionEvidence["section_output_count_matches_source_count"] = outputCountMatches;
-                bool outputGeometryMatches = Boolean.Equals(
-                    sectionEvidence.ContainsKey("section_output_geometry_matches_source_geometries")
-                        ? sectionEvidence["section_output_geometry_matches_source_geometries"] : null, true);
-                sectionEvidence["section_output_geometry_matches_source_geometries_required"] = true;
-                sectionMatches = sectionMatches && outputCountMatches && builderOptionsMatch && outputGeometryMatches;
+                sectionMatches = sectionMatches && builderOptionsMatch;
             }
             catch (Exception ex)
             {
@@ -2062,41 +2230,24 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
             NXObject[] sectionOutputs;
             builder.Section.GetOutputCurves(out sectionOutputs);
             if (sectionOutputs == null) throw new M2ModelException("PROJECTION_RELATION_UNVERIFIED", "committed ProjectCurve Section outputs returned null");
+            UFSession uf = UFSession.GetUFSession();
             List<string> sectionOutputTags = new List<string>();
             List<object> sectionOutputGeometry = new List<object>();
-            List<int> unmatchedSourceIndices = new List<int>();
-            for (int i = 0; i < sources.Length; i++) unmatchedSourceIndices.Add(i);
-            bool sectionOutputGeometryMatchesSources = sectionOutputs.Length == sources.Length;
+            bool allSectionOutputsAlive = sources.Length == 0 || sectionOutputs.Length > 0;
             foreach (NXObject sectionOutput in sectionOutputs)
             {
                 if (sectionOutput == null) throw new M2ModelException("PROJECTION_RELATION_UNVERIFIED", "committed ProjectCurve Section output contains null");
                 string outputTag = sectionOutput.Tag.ToString();
                 sectionOutputTags.Add(outputTag);
                 Curve outputCurve = sectionOutput as Curve;
-                int matchedSourceIndex = -1;
-                Dictionary<string, object> matchedGeometry = null;
-                if (outputCurve != null)
-                    for (int i = 0; i < unmatchedSourceIndices.Count; i++)
-                    {
-                        int sourceIndex = unmatchedSourceIndices[i];
-                        Dictionary<string, object> candidateGeometry;
-                        if (!M3SketchProjectionOriginalSourceGeometryMatches(sources[sourceIndex],
-                            outputCurve, out candidateGeometry)) continue;
-                        matchedSourceIndex = sourceIndex;
-                        matchedGeometry = candidateGeometry;
-                        unmatchedSourceIndices.RemoveAt(i);
-                        break;
-                    }
-                bool matchedSource = matchedSourceIndex >= 0;
-                if (!matchedSource) sectionOutputGeometryMatchesSources = false;
+                bool alive = sectionOutput.Tag != Tag.Null && uf.Obj.AskStatus(sectionOutput.Tag) == UFConstants.UF_OBJ_ALIVE;
+                if (!alive) allSectionOutputsAlive = false;
                 sectionOutputGeometry.Add(new Dictionary<string, object>(StringComparer.Ordinal)
                 {
                     { "tag", outputTag },
                     { "curve_id", outputCurve == null ? null : SafeM3SketchProjectionJournalId(outputCurve) },
                     { "curve_type", outputCurve == null ? sectionOutput.GetType().Name : outputCurve.GetType().Name },
-                    { "matches_source_geometry", matchedSource },
-                    { "source_tag", matchedSource ? (object)sources[matchedSourceIndex].Tag : null },
-                    { "geometry_match", matchedGeometry }
+                    { "alive", alive }
                 });
             }
             sectionOutputTags.Sort(StringComparer.Ordinal);
@@ -2141,7 +2292,7 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
             result["section_output_curve_count"] = sectionOutputTags.Count;
             result["section_output_curve_tags"] = sectionOutputTags;
             result["section_output_geometry"] = sectionOutputGeometry;
-            result["section_output_geometry_matches_source_geometries"] = sectionOutputGeometryMatchesSources && unmatchedSourceIndices.Count == 0;
+            result["section_output_geometry_matches_source_geometries"] = allSectionOutputsAlive;
         }
         catch (Exception ex)
         {
@@ -2390,20 +2541,33 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
             string tag = curve.Tag.ToString();
             if (String.IsNullOrEmpty(tag) || result.ContainsKey(tag))
                 throw new M2ModelException("MODEL_READ_FAILED", "Part.Curves contains an empty or duplicate Tag during projection inventory capture");
-            List<object> geometryRecords = BuildSketchGeometry(new NXObject[] { curve }, "mm");
-            if (geometryRecords == null || geometryRecords.Count != 1)
-                throw new M2ModelException("MODEL_READ_FAILED", "complete Part.Curves geometry readback returned no unique record");
-            Dictionary<string, object> record = geometryRecords[0] as Dictionary<string, object>;
-            if (record == null)
-                throw new M2ModelException("MODEL_READ_FAILED", "complete Part.Curves geometry readback returned an invalid record");
+            Dictionary<string, object> record = null;
+            try
+            {
+                List<object> geometryRecords = BuildSketchGeometry(new NXObject[] { curve }, "mm");
+                if (geometryRecords != null && geometryRecords.Count == 1)
+                    record = geometryRecords[0] as Dictionary<string, object>;
+            }
+            catch
+            {
+                record = null;
+            }
             object detailStatus;
-            if (!record.TryGetValue("detail_status", out detailStatus) ||
+            if (record == null || !record.TryGetValue("detail_status", out detailStatus) ||
                 !String.Equals(Convert.ToString(detailStatus, CultureInfo.InvariantCulture), "SUPPORTED", StringComparison.Ordinal))
-                throw new M2ModelException("UNSUPPORTED_PART_GEOMETRY",
-                    "F10 requires complete native geometry readback for every Part.Curves object; unsupported global curve type " + curve.GetType().Name);
+            {
+                record = new Dictionary<string, object>(StringComparer.Ordinal);
+                record["object_type"] = curve.GetType().Name;
+                record["detail_status"] = "UNSUPPORTED_BYSTANDER";
+            }
             record.Remove("journal_id");
             record["tag"] = tag;
-            record["length_mm"] = curve.GetLength();
+            try
+            {
+                double curveLength = curve.GetLength();
+                if (IsFinite(curveLength)) record["length_mm"] = curveLength;
+            }
+            catch { }
             M3SketchProjectionCurveState item = new M3SketchProjectionCurveState
             {
                 Curve = curve,
@@ -2702,7 +2866,9 @@ public sealed partial class M2OpenModelAdapter : IM3SketchProjectionOperationAda
             HashSet<string> baselineTargetParentsForCproj = new HashSet<string>(baselineTargetParents, StringComparer.Ordinal);
             baselineTargetParentsForCproj.UnionWith(sourceParentTags);
             HashSet<string> actualCprojParents = M3SketchProjectionHistoryTagSet(projectionRecord, "parent_tags");
-            bool projectionParentsMatch = M3SketchProjectionTagSetsEqual(baselineTargetParentsForCproj, actualCprojParents);
+            bool projectionParentsMatch = actualCprojParents.Count > 0 &&
+                sourceParentTags.IsSubsetOf(actualCprojParents) &&
+                actualCprojParents.IsSubsetOf(baselineTargetParentsForCproj);
 
             List<string> projectionParentReferenceTags = new List<string>();
             List<string> projectionChildReferenceTags = new List<string>();

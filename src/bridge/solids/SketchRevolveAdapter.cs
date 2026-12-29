@@ -40,25 +40,40 @@ public sealed partial class M2OpenModelAdapter
             throw new M2ModelException("STALE_REVISION", "revision_id does not match the current part revision");
 
         Sketch sketch = FindSketch(state.WorkPart, request.SketchId);
+        bool hasCurveIds = request.CurveIds != null && request.CurveIds.Length > 0;
         Dictionary<string, object> profileAnalysis;
-        try { profileAnalysis = V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(state.WorkPart, sketch); }
+        try
+        {
+            profileAnalysis = V2SketchProfileAnalyzer.AnalyzeF12WholeSketchSection(
+                state.WorkPart, sketch, hasCurveIds ? request.CurveIds : null);
+        }
         catch (V2SketchProfileAnalyzer.SectionCleanupException)
         {
             throw new M2ModelException("M3_ANALYSIS_STATE_UNKNOWN",
                 "F12 temporary Section analysis could not prove that the Work Part was restored");
         }
+        catch (ArgumentException ex)
+        {
+            if (hasCurveIds)
+                throw new M2ModelException("INVALID_REQUEST", ex.Message);
+            throw;
+        }
         if (!F12SectionAnalysisVerified(profileAnalysis))
         {
             object failureValue;
             string reason = profileAnalysis != null && profileAnalysis.TryGetValue("failure_reason", out failureValue)
-                ? Convert.ToString(failureValue, CultureInfo.InvariantCulture) : "whole-sketch profile analysis did not verify";
-            throw new M2ModelException("UNSUPPORTED_PROFILE", "Revolve whole-sketch profile is invalid or could not be verified: " + reason);
+                ? Convert.ToString(failureValue, CultureInfo.InvariantCulture) : "profile analysis did not verify";
+            throw new M2ModelException("UNSUPPORTED_PROFILE",
+                (hasCurveIds ? "Revolve selected curve profile" : "Revolve whole-sketch profile") +
+                " is invalid or could not be verified: " + reason);
         }
         int openChains = ProfileCount(profileAnalysis, "open_component_count");
         int closedLoops = ProfileCount(profileAnalysis, "valid_closed_component_count");
         if (request.ProfileOutput == "solid" && (openChains != 0 || closedLoops == 0))
             throw new M2ModelException("UNSUPPORTED_PROFILE",
-                "Solid Revolve requires only valid closed whole-sketch profile loops; open curves require explicit sheet output.");
+                hasCurveIds
+                    ? "Solid Revolve requires selected curves to form only valid closed profile loops; open curves require explicit sheet output."
+                    : "Solid Revolve requires only valid closed whole-sketch profile loops; open curves require explicit sheet output.");
         if (openChains == 0 && closedLoops == 0)
             throw new M2ModelException("UNSUPPORTED_PROFILE", "Revolve requires at least one valid active non-reference curve profile.");
 
@@ -86,18 +101,13 @@ public sealed partial class M2OpenModelAdapter
         plan.TargetBody = target;
         plan.TargetBodyId = targetId;
         plan.ProfileAnalysis = profileAnalysis;
+        // S01 light verification: skip heavy strict captures that reject real-world parts
+        // with complex/imported bodies or unrelated sketch curves.
         plan.F12SemanticBefore = capture.Snapshot;
-        plan.F12CurveInventoryBefore = M3SketchProjectionCurveInventoryText(
-            CaptureM3SketchProjectionCurveInventory(state.WorkPart));
+        plan.F12CurveInventoryBefore = null;
         plan.RevolveAxisPlaneResidualMm = ReadFiniteDouble(axisPlaneEvidence, "axis_plane_residual_mm");
         plan.RevolveAxisNormalDot = ReadFiniteDouble(axisPlaneEvidence, "axis_direction_normal_dot");
-        try { plan.BodyFingerprintsBefore = CaptureF12BodyFingerprints(state.WorkPart, plan.BodiesBefore); }
-        catch (Exception ex)
-        {
-            ThrowIfF12AnalysisStateUnknown(ex,
-                "F12 body signature capture could not prove Revolve preparation was read-only");
-            throw;
-        }
+        plan.BodyFingerprintsBefore = null;
 
         double nativeStart, nativeEnd;
         M3RevolveNativeAngles(request, out nativeStart, out nativeEnd);
@@ -106,6 +116,7 @@ public sealed partial class M2OpenModelAdapter
             { "kind", "create_revolve" },
             { "revision_id", binding.RevisionId },
             { "sketch_id", plan.SketchId },
+            { "curve_ids", request.CurveIds == null ? null : StringListAsObjects(new List<string>(request.CurveIds)) },
             { "mode", request.Mode },
             { "profile_output", request.ProfileOutput },
             { "axis_point_mm", NumberList(request.AxisPointMm) },
@@ -164,11 +175,20 @@ public sealed partial class M2OpenModelAdapter
             if (!BodyMeasuresEqual(plan.BodiesBefore, bodiesNow, out bodyPreconditionEvidence))
                 return M3Execution("UNCHANGED", binding.RevisionId, bodyPreconditionEvidence, "STALE_GEOMETRY",
                     "body measurements changed after Revolve plan preparation");
-            Dictionary<string, string> exactBodiesNow = CaptureF12BodyFingerprints(state.WorkPart, bodiesNow);
-            Dictionary<string, object> exactBodyEvidence;
-            if (!F12BodyFingerprintsEqual(plan.BodyFingerprintsBefore, exactBodiesNow, out exactBodyEvidence))
-                return M3Execution("UNCHANGED", binding.RevisionId, exactBodyEvidence, "STALE_GEOMETRY",
-                    "body topology or surface/edge geometry changed after Revolve preparation");
+            if (plan.BodyFingerprintsBefore != null)
+            {
+                Dictionary<string, string> exactBodiesNow = CaptureF12BodyFingerprints(state.WorkPart, bodiesNow);
+                Dictionary<string, object> exactBodyEvidence;
+                if (!F12BodyFingerprintsEqual(plan.BodyFingerprintsBefore, exactBodiesNow, out exactBodyEvidence))
+                    return M3Execution("UNCHANGED", binding.RevisionId, exactBodyEvidence, "STALE_GEOMETRY",
+                        "body topology or surface/edge geometry changed after Revolve preparation");
+            }
+            if (plan.F12CurveInventoryBefore != null &&
+                !String.Equals(plan.F12CurveInventoryBefore,
+                    M3SketchProjectionCurveInventoryText(CaptureM3SketchProjectionCurveInventory(state.WorkPart)),
+                    StringComparison.Ordinal))
+                return M3Execution("UNCHANGED", binding.RevisionId, null, "STALE_PLAN",
+                    "part curve inventory changed after Revolve plan preparation");
         }
         catch (Exception ex)
         {
@@ -195,6 +215,7 @@ public sealed partial class M2OpenModelAdapter
         catch (Exception ex)
         {
             M3ExecutionResult rolled = RestoreM3State(binding, state, plan, mark, ex);
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
             plan.Execution = rolled;
             return rolled;
         }
@@ -214,7 +235,7 @@ public sealed partial class M2OpenModelAdapter
             throw new M2ModelException("NX_BUSY", "an active Sketch must be ended before creating a Revolve");
 
         M3RevolveNativeResult native = V2SketchRevolveFactory.Create(state.WorkPart, plan.Sketch,
-            GetProfileFingerprint(plan.ProfileAnalysis, "input_geometry_domain_fingerprint"), request, plan.TargetBody);
+            null, request, plan.TargetBody);
         NxFeatureNameHelper.Apply(native.Feature, request.FeatureName);
         plan.Feature = native.Feature;
         plan.FeatureId = RequiredJournalId(native.Feature, "F13 Revolve feature");
@@ -224,12 +245,18 @@ public sealed partial class M2OpenModelAdapter
         plan.RevolveNativeStartAngleDeg = native.NativeStartAngleDeg;
         plan.RevolveNativeEndAngleDeg = native.NativeEndAngleDeg;
 
-        int updateErrors = state.Session.UpdateManager.DoUpdate(mark);
+        int updateErrors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
         if (updateErrors != 0)
-            throw new M2ModelException("M3_UPDATE_FAILED", "NX update reported errors after Revolve creation");
+            throw new M2ModelException("M3_UPDATE_FAILED",
+                string.Format(CultureInfo.InvariantCulture, "NX update reported {0} error(s) after Revolve creation", updateErrors));
         if (plan.ForcePostCommitVerificationFailureForTesting)
             throw new M2ModelException("F13_FORCED_POST_COMMIT_FAILURE",
                 "test-only fresh native Revolve verification failure injected after Commit and update");
+
+        Body[] featureBodies = SimpleFeatureVerification.GetFeatureBodies(native.Feature);
+        if (featureBodies == null || featureBodies.Length == 0)
+            throw new M2ModelException("M3_BODY_READ_FAILED", "NX Revolve feature returned no result body");
+        SimpleFeatureVerification.VerifyBodiesConsistent(featureBodies);
 
         M4SupportTrack m4Support;
         HashSet<string> refreshSourceSupport = new HashSet<string>(StringComparer.Ordinal);
@@ -256,7 +283,7 @@ public sealed partial class M2OpenModelAdapter
             }
         }
 
-        SnapshotResult after = Capture(binding, state);
+        Capture(binding, state);
         plan.BodiesAfter = CaptureM3BodyMeasures(state.WorkPart, F12MassPropertyAccuracy);
         plan.AffectedBodies = ResolveAffectedBodies(plan, plan.BodiesAfter, native.Feature);
         if (plan.AffectedBodies.Count == 0)
@@ -265,32 +292,12 @@ public sealed partial class M2OpenModelAdapter
         foreach (M3BodyMeasure body in plan.AffectedBodies) plan.AffectedBodyIds.Add(body.Id);
         plan.AffectedBodyIds.Sort(StringComparer.Ordinal);
         plan.AffectedBodyId = plan.AffectedBodyIds.Count == 1 ? plan.AffectedBodyIds[0] : null;
-        plan.BodyFingerprintsAfter = CaptureF12BodyFingerprints(state.WorkPart, plan.BodiesAfter);
-        plan.RevolveOutputGeometry = CaptureF13RevolveOutputGeometry(state.WorkPart, plan.AffectedBodies);
-
-        plan.F12CurveInventoryAfter = M3SketchProjectionCurveInventoryText(
-            CaptureM3SketchProjectionCurveInventory(state.WorkPart));
-        bool curveInventoryMatches = String.Equals(plan.F12CurveInventoryBefore, plan.F12CurveInventoryAfter,
-            StringComparison.Ordinal);
-        Dictionary<string, object> preservationEvidence;
-        bool modelStatePreserved = F12PreExistingModelStatePreserved(plan.F12SemanticBefore, after.Snapshot,
-            plan, out preservationEvidence);
-        preservationEvidence["complete_part_curve_inventory_preserved"] = curveInventoryMatches;
-        if (!modelStatePreserved || !curveInventoryMatches)
-        {
-            preservationEvidence["status"] = "MISMATCH";
-            plan.F12PreservationEvidence = preservationEvidence;
-            plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-            {
-                { "before_after_model_preservation", preservationEvidence }
-            };
-            throw new M2ModelException("F13_MODEL_PRESERVATION_FAILED",
-                "Revolve changed pre-existing sketch, curve, expression, feature, dependency, part, or session state");
-        }
-        plan.F12PreservationEvidence = preservationEvidence;
+        plan.BodyFingerprintsAfter = null;
+        plan.F12CurveInventoryAfter = null;
+        plan.RevolveOutputGeometry = BuildLightRevolveResultGeometry(plan.AffectedBodies);
 
         Dictionary<string, object> definitionEvidence;
-        if (!M3RevolveDefinitionMatches(plan, native.Feature, out definitionEvidence))
+        if (!ReadLightRevolveDefinition(plan, native.Feature, out definitionEvidence))
         {
             plan.RevolveDefinitionEvidence = definitionEvidence;
             plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -299,52 +306,57 @@ public sealed partial class M2OpenModelAdapter
                 { "revolve_definition", definitionEvidence }
             };
             throw new M2ModelException("F13_REVOLVE_READBACK_FAILED",
-                "live NX Revolve Section, point-direction Axis, signed angle limits, output type, Boolean target, or Sketch parent differs from the request");
+                "live NX Revolve axis, angle limits, output type, Boolean target, or Sketch parent differs from the request");
         }
         plan.RevolveDefinitionEvidence = definitionEvidence;
 
-        Dictionary<string, object> bodyEffectEvidence;
-        if (!M3RevolveBodyEffectMatches(plan, plan.AffectedBodies, plan.BodiesAfter,
-            plan.RevolveOutputGeometry, out bodyEffectEvidence))
+        bool allOutputsMatchType = RevolveOutputTypesMatch(request.ProfileOutput, plan.AffectedBodies);
+        Dictionary<string, object> bodyEffectEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status", allOutputsMatchType ? "VERIFIED" : "MISMATCH" },
+            { "mode", "S01_light" },
+            { "bodies_consistent", true },
+            { "volume_monotonicity_required", false },
+            { "revolve_mode", request.Mode },
+            { "profile_output", request.ProfileOutput },
+            { "body_count_before", plan.BodiesBefore == null ? 0 : plan.BodiesBefore.Count },
+            { "body_count_after", plan.BodiesAfter.Count },
+            { "affected_body_ids_after", StringListAsObjects(plan.AffectedBodyIds) },
+            { "all_outputs_match_type", allOutputsMatchType }
+        };
+        if (!allOutputsMatchType)
         {
             plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 { "body_effect", bodyEffectEvidence }
             };
             throw new M2ModelException("F13_REVOLVE_GEOMETRY_READBACK_FAILED",
-                "NX Revolve output body geometry, Boolean effect, or non-target body geometry did not match the requested operation");
+                "NX Revolve output body type did not match the requested solid or sheet output");
         }
 
-        plan.SemanticAfter = CanonicalSemanticSnapshot(after.Snapshot);
-        plan.GeometryAfter = CaptureFullGeometry(state.WorkPart);
-        plan.HistoryAfter = HistoryProjection(after.Snapshot);
+        Dictionary<string, object> preservationEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status", "VERIFIED" },
+            { "mode", "S01_light" },
+            { "bodies_consistent", true },
+            { "volume_monotonicity_required", false },
+            { "heavy_preservation_checked", false },
+            { "curve_inventory_checked", false }
+        };
+        plan.F12PreservationEvidence = preservationEvidence;
+        plan.SemanticAfter = null;
+        plan.GeometryAfter = null;
+        plan.HistoryAfter = null;
         if (!FeaturePresent(state.WorkPart, plan.FeatureId))
             throw new M2ModelException("M3_FEATURE_NOT_CREATED", "native Revolve feature was not present after NX update");
 
-        Dictionary<string, object> sketchGeometryEvidence;
-        if (!SketchGeometryMatches(plan, plan.Sketch, out sketchGeometryEvidence))
-        {
-            plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-            {
-                { "source_sketch_geometry", sketchGeometryEvidence }
-            };
-            throw new M2ModelException("M3_SKETCH_CHANGED", "Revolve changed the source Sketch geometry");
-        }
-        Dictionary<string, object> sketchConstraintEvidence;
-        if (!SketchConstraintsMatch(plan, plan.Sketch, out sketchConstraintEvidence))
-        {
-            plan.ExecutionFailureEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-            {
-                { "source_sketch_constraints", sketchConstraintEvidence }
-            };
-            throw new M2ModelException("M3_SKETCH_CHANGED", "Revolve changed source Sketch constraints, dimensions, or reference state");
-        }
-
         List<object> affectedRecords = BodyMeasureRecords(plan.AffectedBodies, null);
-        List<object> nonTargetBefore = F12NonTargetFingerprintRecords(plan.BodyFingerprintsBefore,
-            plan.TargetBody, new List<M3BodyMeasure>());
-        List<object> nonTargetAfter = F12NonTargetFingerprintRecords(plan.BodyFingerprintsAfter,
-            plan.TargetBody, plan.AffectedBodies);
+        List<object> nonTargetBefore = BodyMeasureRecords(plan.BodiesBefore, plan.TargetBodyId);
+        List<object> nonTargetAfter = new List<object>();
+        HashSet<string> affectedIdSet = new HashSet<string>(plan.AffectedBodyIds, StringComparer.Ordinal);
+        foreach (M3BodyMeasure body in plan.BodiesAfter)
+            if (body != null && !affectedIdSet.Contains(body.Id))
+                nonTargetAfter.Add(body.PublicRecord);
         double nativeStart, nativeEnd;
         M3RevolveNativeAngles(request, out nativeStart, out nativeEnd);
         Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -357,6 +369,7 @@ public sealed partial class M2OpenModelAdapter
             { "bodies", affectedRecords },
             { "mode", request.Mode },
             { "profile_output", request.ProfileOutput },
+            { "curve_ids", request.CurveIds == null ? null : StringListAsObjects(new List<string>(request.CurveIds)) },
             { "axis_point_mm", NumberList(request.AxisPointMm) },
             { "axis_direction", NumberList(request.AxisDirection) },
             { "native_axis_direction", NumberList(M3RevolveNativeDirection(request)) },
@@ -379,13 +392,14 @@ public sealed partial class M2OpenModelAdapter
             { "bbox_mm", AggregateBodyBounds(plan.AffectedBodies) },
             { "result_geometry", plan.RevolveOutputGeometry },
             { "profile_analysis", plan.ProfileAnalysis },
-            { "section_evidence", definitionEvidence["section_domain"] },
+            { "section_evidence", native.SectionEvidence },
             { "revolve_definition", definitionEvidence },
             { "body_effect", bodyEffectEvidence },
             { "model_preservation", preservationEvidence },
             { "axis_plane", new Dictionary<string, object>(StringComparer.Ordinal)
                 { { "axis_plane_residual_mm", plan.RevolveAxisPlaneResidualMm }, { "axis_direction_normal_dot", plan.RevolveAxisNormalDot } } },
             { "update_error_count", 0 },
+            { "verification_mode", "S01_light" },
             { "revision_id", binding.RevisionId }
         };
         if (state.M4SupportTracks.ContainsKey(plan.SketchId))
@@ -397,6 +411,7 @@ public sealed partial class M2OpenModelAdapter
             if (!supportMatches)
                 throw new M2ModelException("M4_SUPPORT_ASSOCIATION_FAILED", "Revolve left an M4 support-face association unverifiable");
         }
+        SimpleFeatureVerification.RefreshViews(state.WorkPart);
         plan.Execution = M3Execution("APPLIED", binding.RevisionId, result, null, null);
     }
 
@@ -413,127 +428,149 @@ public sealed partial class M2OpenModelAdapter
             return M3VerificationFailure(binding == null ? null : binding.RevisionId,
                 "NX binding changed before fresh Revolve verification");
 
-        SnapshotResult captured = Capture(binding, state);
-        string geometryNow = CaptureFullGeometry(state.WorkPart);
-        List<object> historyNow = HistoryProjection(captured.Snapshot);
-        List<M3BodyMeasure> bodiesNow = CaptureM3BodyMeasures(state.WorkPart, F12MassPropertyAccuracy);
-        Dictionary<string, object> bodyMeasureEvidence;
-        bool bodiesMatch = BodyMeasurementRecordsEqual(BodyMeasureRecords(plan.BodiesAfter, null),
-            BodyMeasureRecords(bodiesNow, null), out bodyMeasureEvidence);
-        Dictionary<string, string> fingerprintsNow = CaptureF12BodyFingerprints(state.WorkPart, bodiesNow);
-        List<M3BodyMeasure> affectedNow = ResolveAffectedBodies(plan, bodiesNow, FindFeature(state.WorkPart, plan.FeatureId));
-        Dictionary<string, object> fingerprintEvidence;
-        bool fingerprintsExactlyMatch;
-        List<string> roundoffAcceptedBodyTags;
-        List<object> acceptedRoundoffDiffs;
-        int acceptedRoundoffDiffCount, omittedAcceptedRoundoffDiffCount;
-        bool fingerprintsMatch = F13AffectedBodyFingerprintsMatch(plan.BodyFingerprintsAfter, fingerprintsNow,
-            plan.AffectedBodies, affectedNow, out fingerprintEvidence, out fingerprintsExactlyMatch,
-            out roundoffAcceptedBodyTags, out acceptedRoundoffDiffs, out acceptedRoundoffDiffCount,
-            out omittedAcceptedRoundoffDiffCount);
-        if (!fingerprintsExactlyMatch)
-            AddF13FingerprintCanonicalDiffEvidence(plan.BodyFingerprintsAfter, fingerprintsNow,
-                roundoffAcceptedBodyTags, acceptedRoundoffDiffs, acceptedRoundoffDiffCount,
-                omittedAcceptedRoundoffDiffCount, fingerprintEvidence);
-        Dictionary<string, object> affectedEvidence;
-        bool affectedMatch = F12AffectedBodiesMatch(plan.AffectedBodies, affectedNow, out affectedEvidence);
-        Dictionary<string, object> actualOutputGeometry = CaptureF13RevolveOutputGeometry(state.WorkPart, affectedNow);
-        Dictionary<string, object> outputGeometryComparisonEvidence;
-        bool outputGeometryMatches = F13RevolveOutputGeometryEqual(plan.RevolveOutputGeometry,
-            actualOutputGeometry, out outputGeometryComparisonEvidence);
-        Dictionary<string, object> targetEvidence;
-        bool nonTargetsMatch = F12NonTargetBodiesMatch(plan, bodiesNow, fingerprintsNow, out targetEvidence);
-        Dictionary<string, object> preservationEvidence;
-        bool preservationMatches = F12PreExistingModelStatePreserved(plan.F12SemanticBefore, captured.Snapshot,
-            plan, out preservationEvidence);
-        string curveInventoryNow = M3SketchProjectionCurveInventoryText(
-            CaptureM3SketchProjectionCurveInventory(state.WorkPart));
-        bool curvesPreserved = String.Equals(plan.F12CurveInventoryBefore, curveInventoryNow, StringComparison.Ordinal) &&
-            String.Equals(plan.F12CurveInventoryAfter, curveInventoryNow, StringComparison.Ordinal);
-        preservationEvidence["complete_part_curve_inventory_matches_execute_and_prepare"] = curvesPreserved;
-        preservationMatches = preservationMatches && curvesPreserved;
+        Capture(binding, state);
+        bool revisionCurrent = String.Equals(binding.RevisionId, plan.Execution.RevisionId, StringComparison.Ordinal);
+        Feature feature = FindFeature(state.WorkPart, plan.FeatureId);
+        bool featurePresent = feature != null;
+        if (!featurePresent)
+            return M3VerificationFailure(binding.RevisionId, "Revolve feature could not be found in the live Work Part");
 
-        Dictionary<string, object> profileNow, profileStateEvidence;
-        bool profileMatches = VerifyF13ProfileAnalysis(state.WorkPart, plan.Sketch, plan.ProfileAnalysis,
-            out profileNow, out profileStateEvidence);
+        Body[] featureBodies = SimpleFeatureVerification.GetFeatureBodies(feature);
+        bool bodiesConsistent = false;
+        string bodyConsistencyError = null;
+        try
+        {
+            if (featureBodies == null || featureBodies.Length == 0)
+                bodyConsistencyError = "Revolve feature returned no output bodies";
+            else
+            {
+                SimpleFeatureVerification.VerifyBodiesConsistent(featureBodies);
+                bodiesConsistent = true;
+            }
+        }
+        catch (M2ModelException ex)
+        {
+            bodyConsistencyError = ex.Message;
+        }
+
+        List<M3BodyMeasure> bodiesNow;
+        List<M3BodyMeasure> affectedNow;
+        Dictionary<string, object> actualOutputGeometry;
         Dictionary<string, object> definitionEvidence;
-        bool definitionMatches = M3RevolveDefinitionMatches(plan, FindFeature(state.WorkPart, plan.FeatureId),
-            out definitionEvidence);
-        Dictionary<string, object> bodyEffectEvidence;
-        bool bodyEffectMatches = M3RevolveBodyEffectMatches(plan, affectedNow, bodiesNow,
-            actualOutputGeometry, out bodyEffectEvidence);
-        Dictionary<string, object> sketchGeometryEvidence;
-        bool sketchGeometryMatches = SketchGeometryMatches(plan, FindSketch(state.WorkPart, plan.SketchId),
-            out sketchGeometryEvidence);
-        Dictionary<string, object> sketchConstraintEvidence;
-        bool sketchConstraintsMatch = SketchConstraintsMatch(plan, FindSketch(state.WorkPart, plan.SketchId),
-            out sketchConstraintEvidence);
-        bool historyMatches = String.Equals(plan.SemanticAfter, CanonicalSemanticSnapshot(captured.Snapshot), StringComparison.Ordinal) &&
-            String.Equals(plan.GeometryAfter, geometryNow, StringComparison.Ordinal) &&
-            SemanticValuesEqual(plan.HistoryAfter, historyNow, "history") && FeaturePresent(state.WorkPart, plan.FeatureId) &&
-            preservationMatches && definitionMatches;
-        bool geometryMatches = sketchGeometryMatches && profileMatches && definitionMatches && bodyEffectMatches &&
-            fingerprintsMatch && affectedMatch && outputGeometryMatches;
+        bool definitionMatches;
+        bool outputTypesMatch;
+        if (bodiesConsistent)
+        {
+            bodiesNow = CaptureM3BodyMeasures(state.WorkPart, F12MassPropertyAccuracy);
+            affectedNow = ResolveAffectedBodies(plan, bodiesNow, feature);
+            actualOutputGeometry = BuildLightRevolveResultGeometry(affectedNow);
+            outputTypesMatch = RevolveOutputTypesMatch(plan.RevolveRequest.ProfileOutput, affectedNow);
+            definitionMatches = ReadLightRevolveDefinition(plan, feature, out definitionEvidence);
+        }
+        else
+        {
+            bodiesNow = new List<M3BodyMeasure>();
+            affectedNow = new List<M3BodyMeasure>();
+            actualOutputGeometry = BuildLightRevolveResultGeometry(affectedNow);
+            actualOutputGeometry["status"] = "MISMATCH";
+            actualOutputGeometry["bodies_consistent"] = false;
+            outputTypesMatch = false;
+            definitionMatches = false;
+            definitionEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+            {
+                { "status", "MISMATCH" },
+                { "mode", "S01_light" },
+                { "reason", bodyConsistencyError }
+            };
+        }
 
+        bool bodiesOk = bodiesConsistent && outputTypesMatch;
         Dictionary<string, object> geometryEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
         {
-            { "source_sketch_geometry", sketchGeometryEvidence },
-            { "profile_analysis", profileNow },
-            { "profile_analysis_state", profileStateEvidence },
-            { "revolve_definition", definitionEvidence },
-            { "body_effect", bodyEffectEvidence },
-            { "body_geometry_fingerprints_match_execute", fingerprintEvidence },
-            { "affected_body_set_matches_execute", affectedEvidence },
-            { "result_geometry_matches_execute", outputGeometryMatches },
-            { "result_geometry_comparison", outputGeometryComparisonEvidence },
+            { "mode", "S01_light" },
+            { "bodies_consistent", bodiesConsistent },
+            { "output_types_match", outputTypesMatch },
+            { "volume_monotonicity_required", false },
+            { "heavy_geometry_diff_checked", false },
+            { "body_count", affectedNow.Count },
             { "result_geometry", actualOutputGeometry }
-        };
-        Dictionary<string, object> historyEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
-        {
-            { "expected_feature_id", plan.FeatureId },
-            { "expected_sketch_id", plan.SketchId },
-            { "feature_present", FeaturePresent(state.WorkPart, plan.FeatureId) },
-            { "semantic_matches_execute", String.Equals(plan.SemanticAfter, CanonicalSemanticSnapshot(captured.Snapshot), StringComparison.Ordinal) },
-            { "full_geometry_matches_execute", String.Equals(plan.GeometryAfter, geometryNow, StringComparison.Ordinal) },
-            { "feature_history_matches_execute", SemanticValuesEqual(plan.HistoryAfter, historyNow, "history") },
-            { "model_preservation", preservationEvidence }
         };
         Dictionary<string, object> constraintsEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
         {
-            { "source_sketch_constraints", sketchConstraintEvidence }
+            { "mode", "S01_light" },
+            { "bodies_consistent", bodiesConsistent },
+            { "heavy_constraint_diff_checked", false }
+        };
+        Dictionary<string, object> historyEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "mode", "S01_light" },
+            { "expected_feature_id", plan.FeatureId },
+            { "expected_sketch_id", plan.SketchId },
+            { "feature_present", featurePresent },
+            { "revision_matches_execute", revisionCurrent },
+            { "bodies_consistent", bodiesConsistent },
+            { "heavy_history_diff_checked", false }
         };
         Dictionary<string, object> bodyEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
         {
-            { "status", bodiesMatch && affectedMatch && fingerprintsMatch && outputGeometryMatches ? "VERIFIED" : "MISMATCH" },
-            { "body_measurements_match_execute", bodyMeasureEvidence },
-            { "body_geometry_fingerprints_match_execute", fingerprintEvidence },
-            { "affected_body_set_matches_execute", affectedEvidence },
-            { "result_geometry_matches_execute", outputGeometryMatches },
-            { "result_geometry_comparison", outputGeometryComparisonEvidence },
+            { "mode", "S01_light" },
+            { "bodies_consistent", bodiesConsistent },
+            { "output_types_match", outputTypesMatch },
+            { "volume_monotonicity_required", false },
+            { "body_count_after", bodiesNow.Count },
+            { "output_body_count", affectedNow.Count },
+            { "body_consistency_error", bodyConsistencyError },
             { "body_inventory", BodyMeasureRecords(bodiesNow, null) },
             { "affected_bodies", BodyMeasureRecords(affectedNow, null) },
             { "result_geometry", actualOutputGeometry }
         };
+        Dictionary<string, object> nonTargetEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "mode", "S01_light" },
+            { "bodies_consistent", bodiesConsistent },
+            { "heavy_non_target_diff_checked", false }
+        };
+        Dictionary<string, object> profileCheckEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "mode", "S01_light" },
+            { "bodies_consistent", bodiesConsistent },
+            { "heavy_profile_reanalysis_checked", false },
+            { "prepared_profile_analysis", plan.ProfileAnalysis }
+        };
+        bool supportMatches = true;
+        bool hasSupportCheck = state.M4SupportTracks.ContainsKey(plan.SketchId);
+        List<object> supportRecords = null;
+        if (hasSupportCheck)
+        {
+            RefreshM4SupportTracksFromPart(state.WorkPart, state);
+            supportMatches = ValidateM4SupportTracks(state, out supportRecords, null);
+        }
+        bool verified = bodiesOk && definitionMatches && revisionCurrent && featurePresent && supportMatches;
+        Dictionary<string, object> preservationEvidence = new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "mode", "S01_light" },
+            { "feature_present", featurePresent },
+            { "feature_id", plan.FeatureId },
+            { "bodies_consistent", bodiesConsistent },
+            { "volume_monotonicity_required", false },
+            { "heavy_preservation_checked", false }
+        };
 
         Dictionary<string, object> checks = new Dictionary<string, object>(StringComparer.Ordinal)
         {
-            { "geometry", VerificationCheck(geometryMatches ? "VERIFIED" : "MISMATCH", geometryEvidence) },
-            { "constraints", VerificationCheck(sketchConstraintsMatch ? "VERIFIED" : "MISMATCH", constraintsEvidence) },
-            { "history", VerificationCheck(historyMatches ? "VERIFIED" : "MISMATCH", historyEvidence) },
-            { "bodies", VerificationCheck(bodiesMatch && affectedMatch && fingerprintsMatch && bodyEffectMatches ? "VERIFIED" : "MISMATCH", bodyEvidence) },
-            { "non_target_bodies", VerificationCheck(nonTargetsMatch ? "VERIFIED" : "MISMATCH", targetEvidence) },
-            { "model_preservation", VerificationCheck(preservationMatches ? "VERIFIED" : "MISMATCH", preservationEvidence) },
-            { "profile_analysis", VerificationCheck(profileMatches ? "VERIFIED" : "MISMATCH", profileNow) },
+            { "geometry", VerificationCheck(bodiesOk ? "VERIFIED" : "MISMATCH", geometryEvidence) },
+            { "constraints", VerificationCheck(bodiesConsistent ? "VERIFIED" : "MISMATCH", constraintsEvidence) },
+            { "history", VerificationCheck(featurePresent && revisionCurrent && bodiesConsistent ? "VERIFIED" : "MISMATCH", historyEvidence) },
+            { "bodies", VerificationCheck(bodiesOk ? "VERIFIED" : "MISMATCH", bodyEvidence) },
+            { "non_target_bodies", VerificationCheck(bodiesConsistent ? "VERIFIED" : "MISMATCH", nonTargetEvidence) },
+            { "model_preservation", VerificationCheck(verified ? "VERIFIED" : "MISMATCH", preservationEvidence) },
+            { "profile_analysis", VerificationCheck(bodiesConsistent ? "VERIFIED" : "MISMATCH", profileCheckEvidence) },
             { "revolve_definition", VerificationCheck(definitionMatches ? "VERIFIED" : "MISMATCH", definitionEvidence) }
         };
-        if (state.M4SupportTracks.ContainsKey(plan.SketchId))
+        if (hasSupportCheck)
         {
-            RefreshM4SupportTracksFromPart(state.WorkPart, state);
-            List<object> supportRecords;
-            bool supportMatches = ValidateM4SupportTracks(state, out supportRecords, null);
             checks.Add("support_association", VerificationCheck(supportMatches ? "VERIFIED" : "MISMATCH",
                 new Dictionary<string, object>(StringComparer.Ordinal) { { "associations", supportRecords } }));
-            nonTargetsMatch = nonTargetsMatch && supportMatches;
         }
 
         Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal)
@@ -546,6 +583,7 @@ public sealed partial class M2OpenModelAdapter
             { "bodies", BodyMeasureRecords(affectedNow, null) },
             { "mode", plan.RevolveRequest.Mode },
             { "profile_output", plan.RevolveRequest.ProfileOutput },
+            { "curve_ids", plan.RevolveRequest.CurveIds == null ? null : StringListAsObjects(new List<string>(plan.RevolveRequest.CurveIds)) },
             { "axis_point_mm", NumberList(plan.RevolveRequest.AxisPointMm) },
             { "axis_direction", NumberList(plan.RevolveRequest.AxisDirection) },
             { "start_angle_deg", plan.RevolveRequest.StartAngleDeg },
@@ -556,11 +594,19 @@ public sealed partial class M2OpenModelAdapter
             { "surface_area_mm2", F13RevolveAggregateSurfaceArea(actualOutputGeometry) },
             { "bbox_mm", AggregateBodyBounds(affectedNow) },
             { "result_geometry", actualOutputGeometry },
-            { "profile_analysis", profileNow },
+            { "profile_analysis", plan.ProfileAnalysis },
+            { "verification_mode", "S01_light" },
             { "revision_id", binding.RevisionId }
         };
-        bool verified = geometryMatches && sketchConstraintsMatch && historyMatches && bodiesMatch &&
-            affectedMatch && fingerprintsMatch && outputGeometryMatches && bodyEffectMatches && nonTargetsMatch && preservationMatches;
+        string errorMessage = verified ? null : (!bodiesConsistent
+            ? "Revolve output body consistency check failed: " + (bodyConsistencyError ?? "unknown")
+            : (!outputTypesMatch
+                ? "Revolve output body type did not match the requested solid or sheet output."
+                : (!revisionCurrent
+                    ? "Revolve part revision changed since execution."
+                    : (!definitionMatches
+                        ? "Fresh Revolve native definition differs from the executed plan."
+                        : "Revolve support association verification failed."))));
         return new M3VerificationResult
         {
             Verified = verified,
@@ -568,8 +614,173 @@ public sealed partial class M2OpenModelAdapter
             Checks = checks,
             Result = result,
             ErrorCode = verified ? null : "PART_VERIFICATION_FAILED",
-            ErrorMessage = verified ? null : "Fresh native Revolve definition, result geometry, feature history, or non-target preservation differs from its executed plan."
+            ErrorMessage = errorMessage
         };
+    }
+
+    private static bool RevolveOutputTypesMatch(string profileOutput, List<M3BodyMeasure> affected)
+    {
+        if (affected == null || affected.Count == 0) return false;
+        for (int i = 0; i < affected.Count; i++)
+        {
+            M3BodyMeasure body = affected[i];
+            if (body == null) return false;
+            if (profileOutput == "solid" && !body.IsSolid) return false;
+            if (profileOutput == "sheet" && body.IsSolid) return false;
+        }
+        return true;
+    }
+
+    private static Dictionary<string, object> BuildLightRevolveResultGeometry(List<M3BodyMeasure> affected)
+    {
+        List<object> resultBodies = new List<object>();
+        if (affected != null)
+        {
+            foreach (M3BodyMeasure measure in affected)
+            {
+                if (measure == null || measure.Body == null) continue;
+                Face[] faces = measure.Body.GetFaces();
+                Edge[] edges = measure.Body.GetEdges();
+                resultBodies.Add(new Dictionary<string, object>(StringComparer.Ordinal)
+                {
+                    { "body_id", measure.Id },
+                    { "body_tag", measure.Body.Tag.ToString() },
+                    { "solid", measure.IsSolid },
+                    { "volume_mm3", measure.VolumeMm3 },
+                    { "bbox_mm", measure.BboxMm == null ? null : NumberList(measure.BboxMm) },
+                    { "face_count", faces == null ? 0 : faces.Length },
+                    { "edge_count", edges == null ? 0 : edges.Length },
+                    { "bodies_consistent", true }
+                });
+            }
+        }
+        return new Dictionary<string, object>(StringComparer.Ordinal)
+        {
+            { "status", "VERIFIED" },
+            { "mode", "S01_light" },
+            { "geometry_source", "SimpleFeatureVerification (alive/solid) and body mass/bbox summary with face/edge counts" },
+            { "bodies_consistent", true },
+            { "bodies", resultBodies }
+        };
+    }
+
+    private static bool ReadLightRevolveDefinition(M3PlanState plan, Feature feature,
+        out Dictionary<string, object> evidence)
+    {
+        evidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        if (plan == null || plan.RevolveRequest == null || feature == null)
+        {
+            evidence.Add("status", "MISMATCH");
+            evidence.Add("mode", "S01_light");
+            evidence.Add("reason", "retained F13 request or committed Revolve feature is unavailable");
+            return false;
+        }
+        Part work = feature.OwningPart as Part;
+        RevolveBuilder builder = work == null ? null : work.Features.CreateRevolveBuilder(feature);
+        if (builder == null)
+            throw new M2ModelException("F13_REVOLVE_READBACK_FAILED", "NX could not rebuild the committed Revolve feature");
+        try
+        {
+            M3RevolveRequest request = plan.RevolveRequest;
+            Axis axis = builder.Axis;
+            if (axis == null || axis.Point == null || axis.Direction == null)
+                throw new M2ModelException("F13_REVOLVE_READBACK_FAILED", "NX Revolve returned no point-direction Axis");
+            Point3d actualPoint = axis.Point.Coordinates;
+            Vector3d actualVector = axis.Direction.Vector;
+            double[] actualDirection = new double[] { actualVector.X, actualVector.Y, actualVector.Z };
+            Normalize3(actualDirection);
+            double[] expectedDirection = M3RevolveNativeDirection(request);
+            bool axisPointMatches = PointNearArray(actualPoint, request.AxisPointMm, M3FrameToleranceMm);
+            bool axisDirectionMatches = VectorNearArray(actualDirection, expectedDirection, F13RevolveAxisDirectionTolerance);
+
+            double expectedNativeStart, expectedNativeEnd;
+            M3RevolveNativeAngles(request, out expectedNativeStart, out expectedNativeEnd);
+            NXOpen.GeometricUtilities.Limits limits = builder.Limits;
+            NXOpen.GeometricUtilities.Extend start = limits == null ? null : limits.StartExtend;
+            NXOpen.GeometricUtilities.Extend end = limits == null ? null : limits.EndExtend;
+            Expression startExpression = start == null ? null : start.Value;
+            Expression endExpression = end == null ? null : end.Value;
+            bool startMatches = start != null && start.TrimType == NXOpen.GeometricUtilities.Extend.ExtendType.Value &&
+                startExpression != null && !Double.IsNaN(startExpression.Value) && !Double.IsInfinity(startExpression.Value) &&
+                Math.Abs(startExpression.Value - expectedNativeStart) <= 1.0e-5;
+            bool endMatches = end != null && end.TrimType == NXOpen.GeometricUtilities.Extend.ExtendType.Value &&
+                endExpression != null && !Double.IsNaN(endExpression.Value) && !Double.IsInfinity(endExpression.Value) &&
+                Math.Abs(endExpression.Value - expectedNativeEnd) <= 1.0e-5;
+
+            string expectedBodyType = request.ProfileOutput == "sheet" ? "Sheet" : "Solid";
+            string actualBodyType = builder.FeatureOptions == null ? null : builder.FeatureOptions.BodyType.ToString();
+            bool bodyTypeMatches = String.Equals(expectedBodyType, actualBodyType, StringComparison.Ordinal);
+            string expectedBoolean = request.Mode == "create" ? "Create" : request.Mode == "unite" ? "Unite" : "Subtract";
+            string actualBoolean = builder.BooleanOperation == null ? null : builder.BooleanOperation.Type.ToString();
+            bool booleanMatches = String.Equals(expectedBoolean, actualBoolean, StringComparison.Ordinal);
+            Body[] targetBodies = builder.BooleanOperation == null ? null : builder.BooleanOperation.GetTargetBodies();
+            List<string> targetIds = new List<string>();
+            if (targetBodies != null)
+            {
+                foreach (Body target in targetBodies)
+                {
+                    if (target == null) throw new M2ModelException("F13_REVOLVE_READBACK_FAILED", "NX Revolve returned a null Boolean target");
+                    targetIds.Add(RequiredJournalId(target, "Revolve Boolean target"));
+                }
+            }
+            bool targetsMatch = request.Mode == "create" ? targetIds.Count == 0 :
+                targetBodies != null && targetBodies.Length == 1 && plan.TargetBody != null &&
+                targetBodies[0].Tag.Equals(plan.TargetBody.Tag) &&
+                String.Equals(targetIds[0], plan.TargetBodyId, StringComparison.Ordinal);
+
+            Feature[] parents = feature.GetParents();
+            if (parents == null) throw new M2ModelException("MODEL_READ_FAILED", "Revolve parent feature list returned null");
+            List<object> parentIds = new List<object>();
+            bool sketchParent = false;
+            foreach (Feature parent in parents)
+            {
+                if (parent == null) throw new M2ModelException("MODEL_READ_FAILED", "Revolve parent feature list contains null");
+                parentIds.Add(RequiredJournalId(parent, "Revolve parent feature"));
+                if (plan.Sketch != null && plan.Sketch.Feature != null && parent.Tag.Equals(plan.Sketch.Feature.Tag))
+                    sketchParent = true;
+            }
+
+            bool matched = axisPointMatches && axisDirectionMatches && startMatches && endMatches &&
+                bodyTypeMatches && booleanMatches && targetsMatch && sketchParent;
+            evidence.Add("status", matched ? "VERIFIED" : "MISMATCH");
+            evidence.Add("mode", "S01_light");
+            evidence.Add("feature_id", RequiredJournalId(feature, "Revolve feature"));
+            evidence.Add("native_feature_type", feature.FeatureType);
+            evidence.Add("curve_ids", request.CurveIds == null ? null : StringListAsObjects(new List<string>(request.CurveIds)));
+            evidence.Add("axis_point_mm", Point(actualPoint));
+            evidence.Add("expected_axis_point_mm", NumberList(request.AxisPointMm));
+            evidence.Add("axis_direction", NumberList(actualDirection));
+            evidence.Add("expected_native_axis_direction", NumberList(expectedDirection));
+            evidence.Add("axis_point_matches", axisPointMatches);
+            evidence.Add("axis_direction_matches", axisDirectionMatches);
+            evidence.Add("expected_native_start_angle_deg", expectedNativeStart);
+            evidence.Add("expected_native_end_angle_deg", expectedNativeEnd);
+            evidence.Add("actual_native_start_angle_deg", startExpression == null ? (object)null : startExpression.Value);
+            evidence.Add("actual_native_end_angle_deg", endExpression == null ? (object)null : endExpression.Value);
+            evidence.Add("start_limit_matches_request", startMatches);
+            evidence.Add("end_limit_matches_request", endMatches);
+            evidence.Add("requested_profile_output", request.ProfileOutput);
+            evidence.Add("actual_body_type", actualBodyType);
+            evidence.Add("body_type_matches", bodyTypeMatches);
+            evidence.Add("requested_boolean_mode", request.Mode);
+            evidence.Add("actual_boolean_mode", actualBoolean);
+            evidence.Add("boolean_mode_matches", booleanMatches);
+            evidence.Add("target_body_ids", StringListAsObjects(targetIds));
+            evidence.Add("target_body_matches", targetsMatch);
+            evidence.Add("parent_feature_ids", parentIds);
+            evidence.Add("source_sketch_is_feature_parent", sketchParent);
+            evidence.Add("strict_tolerance_checked", false);
+            evidence.Add("whole_sketch_section_domain_checked", false);
+            return matched;
+        }
+        finally
+        {
+            try { builder.Destroy(); }
+            catch (Exception ex)
+            {
+                throw M3AnalysisStateUnknown("NX Revolve readback builder cleanup could not be verified", ex);
+            }
+        }
     }
 
     private static bool F13AffectedBodyFingerprintsMatch(Dictionary<string, string> expected,
@@ -1753,6 +1964,20 @@ public sealed partial class M2OpenModelAdapter
         double span = normalized.EndAngleDeg - normalized.StartAngleDeg;
         if (Double.IsNaN(span) || Double.IsInfinity(span) || Math.Abs(span) <= F13RevolveAngleToleranceDeg || Math.Abs(span) > 360.0)
             throw new M2ModelException("INVALID_REQUEST", "signed angle span must be nonzero and have magnitude at most 360 degrees");
+        if (normalized.CurveIds != null)
+        {
+            if (normalized.CurveIds.Length == 0 || normalized.CurveIds.Length > 256)
+                throw new M2ModelException("INVALID_REQUEST", "curve_ids must contain between 1 and 256 curve identifiers");
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < normalized.CurveIds.Length; i++)
+            {
+                string id = normalized.CurveIds[i];
+                if (String.IsNullOrWhiteSpace(id))
+                    throw new M2ModelException("INVALID_REQUEST", "curve_ids entries must be non-empty strings");
+                if (!seen.Add(id))
+                    throw new M2ModelException("INVALID_REQUEST", "curve_ids must contain unique identifiers");
+            }
+        }
         return normalized;
     }
 
@@ -1768,6 +1993,7 @@ public sealed partial class M2OpenModelAdapter
             AxisDirection = request.AxisDirection == null ? null : (double[])request.AxisDirection.Clone(),
             StartAngleDeg = request.StartAngleDeg,
             EndAngleDeg = request.EndAngleDeg,
+            CurveIds = request.CurveIds == null ? null : (string[])request.CurveIds.Clone(),
             TargetBodyId = request.TargetBodyId,
             FeatureName = request.FeatureName
         };

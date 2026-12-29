@@ -71,20 +71,33 @@ public static class V2SketchProfileAnalyzer
     /// <summary>Builds and rolls back a whole-sketch Section, returning domain evidence.</summary>
     public static Dictionary<string, object> AnalyzeF12WholeSketchSection(Part part, Sketch sketch)
     {
-        Dictionary<string, object> input = BuildF12InputDomain(part, sketch);
+        return AnalyzeF12WholeSketchSection(part, sketch, null);
+    }
+
+    /// <summary>Builds and rolls back a whole-sketch or partial-curve Section, returning domain evidence.</summary>
+    public static Dictionary<string, object> AnalyzeF12WholeSketchSection(Part part, Sketch sketch, string[] curveIds)
+    {
+        Dictionary<string, object> input = BuildF12InputDomain(part, sketch, curveIds);
         string inputStatus = Convert.ToString(input["status"], CultureInfo.InvariantCulture);
         if (!String.Equals(inputStatus, "SECTION_ANALYSIS_PENDING", StringComparison.Ordinal)) return input;
-        return AnalyzeF12TemporaryWholeSketchSection(part, sketch, input);
+        return AnalyzeF12TemporaryWholeSketchSection(part, sketch, input, curveIds);
     }
 
     /// <summary>Reads an existing Section without changing or destroying it.</summary>
     public static Dictionary<string, object> AnalyzeF12SectionDomain(Part part, Sketch sketch, Section section)
     {
+        return AnalyzeF12SectionDomain(part, sketch, section, null);
+    }
+
+    /// <summary>Reads an existing whole-sketch or partial-curve Section without changing or destroying it.</summary>
+    public static Dictionary<string, object> AnalyzeF12SectionDomain(Part part, Sketch sketch, Section section, string[] curveIds)
+    {
         if (part == null) throw new ArgumentNullException("part");
         if (sketch == null) throw new ArgumentNullException("sketch");
         if (section == null) throw new ArgumentNullException("section");
 
-        Dictionary<string, object> report = BuildF12InputDomain(part, sketch);
+        bool partialSelection = curveIds != null && curveIds.Length > 0;
+        Dictionary<string, object> report = BuildF12InputDomain(part, sketch, curveIds);
         if (!String.Equals(Convert.ToString(report["status"], CultureInfo.InvariantCulture),
             "SECTION_ANALYSIS_PENDING", StringComparison.Ordinal)) return report;
         try
@@ -99,7 +112,7 @@ public static class V2SketchProfileAnalyzer
             bool branch;
             string topologyFailure;
             if (!F12ReadInputTopology(sketch, uf, mmPerPartUnit,
-                F12InputJournalIdSet(F12InputRecordDictionaries(report)), out inputCurves,
+                F12InputJournalIdSet(F12InputRecordDictionaries(report)), partialSelection, out inputCurves,
                 out openComponents, out closedComponents, out branch, out topologyFailure))
             {
                 report["status"] = "INPUT_DOMAIN_UNAVAILABLE";
@@ -116,7 +129,7 @@ public static class V2SketchProfileAnalyzer
             report["closed_curve_source_jids"] = F12ComponentJournalIds(new List<CurveInfo>(inputCurves), true);
 
             Dictionary<string, object> sectionInputRelation = F12ReadSectionInputEvidence(section, sketch,
-                uf, mmPerPartUnit, F12InputRecordDictionaries(report));
+                uf, mmPerPartUnit, F12InputRecordDictionaries(report), partialSelection);
             report["section_input_relation"] = sectionInputRelation;
             report["section_input_records"] = sectionInputRelation["section_input_records"];
             report["section_input_domain_fingerprint"] = sectionInputRelation["section_input_domain_fingerprint"];
@@ -244,6 +257,7 @@ public static class V2SketchProfileAnalyzer
 
             Dictionary<string, object> sectionInput = (Dictionary<string, object>)report["section_input"];
             sectionInput["status"] = "CALLER_SECTION_READBACK";
+            sectionInput["rule_kind"] = partialSelection ? "CurveDumbRule" : "CurveFeatureRule";
             sectionInput["allow_ref_crvs"] = false;
             sectionInput["allow_ref_crvs_setting_status"] = "CALLER_MUST_SET_FALSE";
             sectionInput["allow_ref_crvs_readback"] = "NOT_READABLE_WITH_CURRENT_CONTRACT";
@@ -261,7 +275,8 @@ public static class V2SketchProfileAnalyzer
                 sectionFailures.Add(referenceStatus);
             string relationStatus = Convert.ToString(sectionInputRelation["status"], CultureInfo.InvariantCulture);
             bool relationSupported = String.Equals(relationStatus, "MATCHED_SOURCE_CURVES", StringComparison.Ordinal) ||
-                String.Equals(relationStatus, "WHOLE_SKETCH_FEATURE_RULE_SOURCE", StringComparison.Ordinal);
+                String.Equals(relationStatus, "WHOLE_SKETCH_FEATURE_RULE_SOURCE", StringComparison.Ordinal) ||
+                (partialSelection && String.Equals(relationStatus, "CURVE_DUMB_RULE_SOURCE", StringComparison.Ordinal));
             if (!relationSupported)
                 sectionFailures.Add("SECTION_INPUT_RELATION_NOT_VERIFIED_" + (String.IsNullOrEmpty(relationStatus) ? "MISSING" : relationStatus));
             string featureRuleStatus = Convert.ToString(sectionInputRelation["whole_sketch_feature_rule_status"],
@@ -294,11 +309,12 @@ public static class V2SketchProfileAnalyzer
         return report;
     }
 
-    private static Dictionary<string, object> BuildF12InputDomain(Part part, Sketch sketch)
+    private static Dictionary<string, object> BuildF12InputDomain(Part part, Sketch sketch, string[] curveIds)
     {
         if (part == null) throw new ArgumentNullException("part");
         if (sketch == null) throw new ArgumentNullException("sketch");
 
+        bool partialSelection = curveIds != null && curveIds.Length > 0;
         Dictionary<string, object> report = NewF12Report();
         List<object> inputRecords = (List<object>)report["input_geometry_records"];
         List<object> excludedReferences = (List<object>)report["excluded_reference_records"];
@@ -306,6 +322,26 @@ public static class V2SketchProfileAnalyzer
         List<CurveInfo> inputCurves = new List<CurveInfo>();
         List<Dictionary<string, object>> sortedInputRecords = new List<Dictionary<string, object>>();
         List<string> failureReasons = new List<string>();
+        HashSet<string> requestedCurveIds = null;
+        HashSet<string> matchedRequestedIds = null;
+        HashSet<string> referencedRequestedIds = null;
+        if (partialSelection)
+        {
+            requestedCurveIds = new HashSet<string>(StringComparer.Ordinal);
+            matchedRequestedIds = new HashSet<string>(StringComparer.Ordinal);
+            referencedRequestedIds = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < curveIds.Length; i++)
+            {
+                string requestedId = curveIds[i];
+                if (String.IsNullOrWhiteSpace(requestedId))
+                {
+                    failureReasons.Add("REQUESTED_CURVE_ID_EMPTY");
+                    continue;
+                }
+                if (!requestedCurveIds.Add(requestedId))
+                    failureReasons.Add("REQUESTED_CURVE_ID_DUPLICATE");
+            }
+        }
         double mmPerPartUnit;
 
         if (!TryF12UnitScale(part, out mmPerPartUnit))
@@ -330,9 +366,12 @@ public static class V2SketchProfileAnalyzer
                 if (curve == null) continue;
                 sketchCurveCount++;
                 string journalId = curve.JournalIdentifier;
+                bool isRequested = !partialSelection ||
+                    (!String.IsNullOrEmpty(journalId) && requestedCurveIds.Contains(journalId));
                 if (String.IsNullOrEmpty(journalId) || !seenJournalIds.Add(journalId))
                 {
-                    failureReasons.Add("SOURCE_JOURNAL_ID_MISSING_OR_DUPLICATE");
+                    if (!partialSelection || isRequested)
+                        failureReasons.Add("SOURCE_JOURNAL_ID_MISSING_OR_DUPLICATE");
                     continue;
                 }
 
@@ -343,6 +382,7 @@ public static class V2SketchProfileAnalyzer
                 }
                 catch (Exception ex)
                 {
+                    if (partialSelection && !isRequested) continue;
                     Dictionary<string, object> failedStatus = new Dictionary<string, object>(StringComparer.Ordinal);
                     failedStatus["source_jid"] = journalId;
                     failedStatus["curve_type"] = curve.GetType().Name;
@@ -356,6 +396,8 @@ public static class V2SketchProfileAnalyzer
                 int referenceStatusValue = Convert.ToInt32(referenceStatus, CultureInfo.InvariantCulture);
                 bool isActive = referenceStatus == UFSket.ReferenceStatus.Active;
                 bool isReference = referenceStatus == UFSket.ReferenceStatus.Reference;
+                if (partialSelection && !isRequested && !isReference)
+                    continue;
                 Dictionary<string, object> evidence = new Dictionary<string, object>(StringComparer.Ordinal);
                 evidence["source_jid"] = journalId;
                 evidence["curve_type"] = curve.GetType().Name;
@@ -367,6 +409,11 @@ public static class V2SketchProfileAnalyzer
 
                 if (isReference)
                 {
+                    if (partialSelection && isRequested)
+                    {
+                        referencedRequestedIds.Add(journalId);
+                        failureReasons.Add("REQUESTED_CURVE_IS_REFERENCE");
+                    }
                     if (curve is Line || curve is Arc || curve is Ellipse || curve is Spline)
                     {
                         try
@@ -392,6 +439,7 @@ public static class V2SketchProfileAnalyzer
                     failureReasons.Add("REFERENCE_STATUS_UNCLASSIFIED");
                     continue;
                 }
+                if (partialSelection) matchedRequestedIds.Add(journalId);
 
                 if (!(curve is Line) && !(curve is Arc) && !(curve is Ellipse) && !(curve is Spline))
                 {
@@ -449,6 +497,18 @@ public static class V2SketchProfileAnalyzer
                 }
             }
 
+            if (partialSelection)
+            {
+                foreach (string requestedId in requestedCurveIds)
+                {
+                    if (!matchedRequestedIds.Contains(requestedId) && !referencedRequestedIds.Contains(requestedId))
+                    {
+                        failureReasons.Add("REQUESTED_CURVE_ID_NOT_FOUND_IN_SKETCH");
+                        break;
+                    }
+                }
+            }
+
             report["source_curve_count"] = sketchCurveCount;
             report["excluded_reference_curve_count"] = excludedReferences.Count;
             sortedInputRecords.Sort(delegate(Dictionary<string, object> left, Dictionary<string, object> right)
@@ -461,7 +521,7 @@ public static class V2SketchProfileAnalyzer
             report["section_input"] = new Dictionary<string, object>(StringComparer.Ordinal)
             {
                 { "status", "NOT_BUILT" },
-                { "rule_kind", "CurveFeatureRule" },
+                { "rule_kind", partialSelection ? "CurveDumbRule" : "CurveFeatureRule" },
                 { "source_feature_jid", sketch.Feature == null ? null : sketch.Feature.JournalIdentifier },
                 { "allow_ref_crvs", false },
                 { "input_geometry_domain_fingerprint", report["input_geometry_domain_fingerprint"] },
@@ -535,8 +595,9 @@ public static class V2SketchProfileAnalyzer
     }
 
     private static Dictionary<string, object> AnalyzeF12TemporaryWholeSketchSection(Part part,
-        Sketch sketch, Dictionary<string, object> inputReport)
+        Sketch sketch, Dictionary<string, object> inputReport, string[] curveIds)
     {
+        bool partialSelection = curveIds != null && curveIds.Length > 0;
         double mmPerPartUnit;
         if (!TryF12UnitScale(part, out mmPerPartUnit)) return inputReport;
         List<Dictionary<string, object>> inputRecords = F12InputRecordDictionaries(inputReport);
@@ -550,7 +611,7 @@ public static class V2SketchProfileAnalyzer
             inputReport["topology_status"] = "EMPTY_INPUT_DOMAIN";
             return inputReport;
         }
-        if (sketch.Feature == null)
+        if (!partialSelection && sketch.Feature == null)
         {
             inputReport["status"] = "ANALYSIS_UNAVAILABLE";
             inputReport["failure_reason"] = "SKETCH_FEATURE_UNAVAILABLE_FOR_WHOLE_SKETCH_RULE";
@@ -596,7 +657,7 @@ public static class V2SketchProfileAnalyzer
             bool branch;
             string topologyFailure;
             if (!F12ReadInputTopology(sketch, uf, mmPerPartUnit,
-                F12InputJournalIdSet(inputRecords), out inputCurves, out openComponents,
+                F12InputJournalIdSet(inputRecords), partialSelection, out inputCurves, out openComponents,
                 out closedComponents, out branch, out topologyFailure))
                 throw new InvalidOperationException(topologyFailure);
             if (inputCurves.Length == 0) throw new InvalidOperationException("F12 input geometry disappeared before Section construction.");
@@ -604,15 +665,26 @@ public static class V2SketchProfileAnalyzer
             CurveInfo seedInfo = inputCurves[0];
             for (int i = 1; i < inputCurves.Length; i++)
                 if (StringComparer.Ordinal.Compare(inputCurves[i].Id, seedInfo.Id) < 0) seedInfo = inputCurves[i];
-            CurveFeatureRule rule = part.ScRuleFactory.CreateRuleCurveFeature(new Feature[] { sketch.Feature });
-            section.AddToSection(new SelectionIntentRule[] { rule }, seedInfo.Curve, null, null,
-                seedInfo.Start, Section.Mode.Create, false);
+            if (partialSelection)
+            {
+                Curve[] selectedCurves = new Curve[inputCurves.Length];
+                for (int i = 0; i < inputCurves.Length; i++) selectedCurves[i] = inputCurves[i].Curve;
+                CurveDumbRule dumbRule = part.ScRuleFactory.CreateRuleCurveDumb(selectedCurves);
+                section.AddToSection(new SelectionIntentRule[] { dumbRule }, seedInfo.Curve, null, null,
+                    seedInfo.Start, Section.Mode.Create, false);
+            }
+            else
+            {
+                CurveFeatureRule rule = part.ScRuleFactory.CreateRuleCurveFeature(new Feature[] { sketch.Feature });
+                section.AddToSection(new SelectionIntentRule[] { rule }, seedInfo.Curve, null, null,
+                    seedInfo.Start, Section.Mode.Create, false);
+            }
 
-            result = AnalyzeF12SectionDomain(part, sketch, section);
+            result = AnalyzeF12SectionDomain(part, sketch, section, curveIds);
             Dictionary<string, object> sectionInput = (Dictionary<string, object>)result["section_input"];
-            sectionInput["status"] = "WHOLE_SKETCH_FEATURE_RULE_ADDED";
-            sectionInput["rule_kind"] = "CurveFeatureRule";
-            sectionInput["source_feature_jid"] = sketch.Feature.JournalIdentifier;
+            sectionInput["status"] = partialSelection ? "CURVE_DUMB_RULE_ADDED" : "WHOLE_SKETCH_FEATURE_RULE_ADDED";
+            sectionInput["rule_kind"] = partialSelection ? "CurveDumbRule" : "CurveFeatureRule";
+            sectionInput["source_feature_jid"] = sketch.Feature == null ? null : sketch.Feature.JournalIdentifier;
             sectionInput["allow_ref_crvs"] = false;
             sectionInput["allow_ref_crvs_setting_status"] = "SET_FALSE";
             sectionInput["seed_source_jid"] = seedInfo.Id;
@@ -692,7 +764,7 @@ public static class V2SketchProfileAnalyzer
     }
 
     private static bool F12ReadInputTopology(Sketch sketch, UFSession uf, double mmPerPartUnit,
-        HashSet<string> expectedJids, out CurveInfo[] curves, out int openComponents,
+        HashSet<string> expectedJids, bool partialSelection, out CurveInfo[] curves, out int openComponents,
         out int closedComponents, out bool branch, out string failureReason)
     {
         List<CurveInfo> result = new List<CurveInfo>();
@@ -709,12 +781,19 @@ public static class V2SketchProfileAnalyzer
             {
                 Curve curve = allGeometry[i] as Curve;
                 if (curve == null) continue;
+                string jid = curve.JournalIdentifier;
+                if (partialSelection && (String.IsNullOrEmpty(jid) || !expectedJids.Contains(jid)))
+                    continue;
                 UFSket.ReferenceStatus referenceStatus;
                 uf.Sket.AskReferenceStatus(sketch.Tag, curve.Tag, out referenceStatus);
-                if (referenceStatus == UFSket.ReferenceStatus.Reference) continue;
+                if (referenceStatus == UFSket.ReferenceStatus.Reference)
+                {
+                    if (partialSelection)
+                        throw new InvalidOperationException("Requested input curve is a reference curve.");
+                    continue;
+                }
                 if (referenceStatus != UFSket.ReferenceStatus.Active)
                     throw new InvalidOperationException("UF sketch reference status was not Active or Reference.");
-                string jid = curve.JournalIdentifier;
                 if (String.IsNullOrEmpty(jid) || !expectedJids.Contains(jid) || !found.Add(jid))
                     throw new InvalidOperationException("Active input curve JIDs changed or were not unique during Section analysis.");
                 if (!(curve is Line) && !(curve is Arc) && !(curve is Ellipse) && !(curve is Spline))
@@ -753,7 +832,7 @@ public static class V2SketchProfileAnalyzer
 
     private static Dictionary<string, object> F12ReadSectionInputEvidence(Section section,
         Sketch sketch, UFSession uf, double mmPerPartUnit,
-        List<Dictionary<string, object>> expectedInputRecords)
+        List<Dictionary<string, object>> expectedInputRecords, bool partialSelection)
     {
         Dictionary<string, object> evidence = new Dictionary<string, object>(StringComparer.Ordinal);
         List<object> recordObjects = new List<object>();
@@ -768,6 +847,9 @@ public static class V2SketchProfileAnalyzer
         evidence["section_element_count"] = 0;
         evidence["whole_sketch_feature_source_observed"] = false;
         evidence["whole_sketch_feature_rule_observed"] = false;
+        evidence["curve_dumb_rule_observed"] = false;
+        evidence["curve_dumb_rule_matches_expected"] = false;
+        evidence["rule_kind"] = partialSelection ? "CurveDumbRule" : "CurveFeatureRule";
         try
         {
             SectionData[] sections;
@@ -777,6 +859,10 @@ public static class V2SketchProfileAnalyzer
             bool featureSourceObserved = false;
             bool featureRuleObserved = false;
             bool featureRuleMatchesSketch = false;
+            bool dumbRuleObserved = false;
+            bool nonDumbRuleObserved = false;
+            bool dumbRuleHasInvalidCurve = false;
+            HashSet<string> dumbRuleCurveJids = new HashSet<string>(StringComparer.Ordinal);
             for (int sectionIndex = 0; sectionIndex < sections.Length; sectionIndex++)
             {
                 if (sections[sectionIndex] == null) throw new InvalidOperationException("Section.GetSectionData contains null SectionData.");
@@ -791,9 +877,11 @@ public static class V2SketchProfileAnalyzer
                     ruleRecord["section_index"] = sectionIndex;
                     ruleRecord["rule_type"] = rule.Type.ToString();
                     CurveFeatureRule featureRule = rule as CurveFeatureRule;
+                    CurveDumbRule dumbRule = rule as CurveDumbRule;
                     if (featureRule != null)
                     {
                         featureRuleObserved = true;
+                        nonDumbRuleObserved = true;
                         Feature[] features;
                         featureRule.GetData(out features);
                         if (features == null) throw new InvalidOperationException("CurveFeatureRule.GetData returned null.");
@@ -817,6 +905,33 @@ public static class V2SketchProfileAnalyzer
                         ruleRecord["contains_sketch_feature"] = containsSketchFeature;
                         featureRuleMatchesSketch = featureRuleMatchesSketch ||
                             (containsSketchFeature && features.Length == 1);
+                    }
+                    else if (dumbRule != null)
+                    {
+                        dumbRuleObserved = true;
+                        Curve[] dumbCurves;
+                        dumbRule.GetData(out dumbCurves);
+                        if (dumbCurves == null) throw new InvalidOperationException("CurveDumbRule.GetData returned null.");
+                        List<object> dumbCurveJids = new List<object>();
+                        for (int curveIndex = 0; curveIndex < dumbCurves.Length; curveIndex++)
+                        {
+                            if (dumbCurves[curveIndex] == null) throw new InvalidOperationException("CurveDumbRule contains null Curve.");
+                            string curveJid = dumbCurves[curveIndex].JournalIdentifier;
+                            dumbCurveJids.Add(curveJid);
+                            if (String.IsNullOrEmpty(curveJid)) dumbRuleHasInvalidCurve = true;
+                            else dumbRuleCurveJids.Add(curveJid);
+                        }
+                        dumbCurveJids.Sort(delegate(object left, object right)
+                        {
+                            return StringComparer.Ordinal.Compare(
+                                Convert.ToString(left, CultureInfo.InvariantCulture),
+                                Convert.ToString(right, CultureInfo.InvariantCulture));
+                        });
+                        ruleRecord["source_curve_jids"] = dumbCurveJids;
+                    }
+                    else
+                    {
+                        nonDumbRuleObserved = true;
                     }
                     sectionRuleRecords.Add(ruleRecord);
                 }
@@ -877,13 +992,26 @@ public static class V2SketchProfileAnalyzer
                     actualCurveRecords.Add(record);
                 }
             }
+            HashSet<string> expectedJids = F12InputJournalIdSet(expectedInputRecords);
+            bool dumbRuleMatchesExpected = partialSelection && dumbRuleObserved && !nonDumbRuleObserved &&
+                !dumbRuleHasInvalidCurve && dumbRuleCurveJids.SetEquals(expectedJids);
             evidence["section_data_count"] = sections.Length;
             evidence["section_element_count"] = elementCount;
             evidence["whole_sketch_feature_source_observed"] = featureSourceObserved;
             evidence["whole_sketch_feature_rule_observed"] = featureRuleObserved;
             evidence["whole_sketch_feature_rule_matches_sketch"] = featureRuleMatchesSketch;
-            evidence["whole_sketch_feature_rule_status"] = featureRuleMatchesSketch ? "VERIFIED" :
-                featureRuleObserved || sectionRuleRecords.Count > 0 ? "MISMATCH" : "UNAVAILABLE";
+            evidence["curve_dumb_rule_observed"] = dumbRuleObserved;
+            evidence["curve_dumb_rule_matches_expected"] = dumbRuleMatchesExpected;
+            if (partialSelection)
+            {
+                evidence["whole_sketch_feature_rule_status"] = dumbRuleMatchesExpected ? "VERIFIED" :
+                    dumbRuleObserved || sectionRuleRecords.Count > 0 ? "MISMATCH" : "UNAVAILABLE";
+            }
+            else
+            {
+                evidence["whole_sketch_feature_rule_status"] = featureRuleMatchesSketch ? "VERIFIED" :
+                    featureRuleObserved || sectionRuleRecords.Count > 0 ? "MISMATCH" : "UNAVAILABLE";
+            }
             actualCurveRecords.Sort(delegate(Dictionary<string, object> left, Dictionary<string, object> right)
             {
                 return StringComparer.Ordinal.Compare(F12String(left, "source_jid"), F12String(right, "source_jid"));
@@ -891,7 +1019,6 @@ public static class V2SketchProfileAnalyzer
             for (int i = 0; i < actualCurveRecords.Count; i++) recordObjects.Add(actualCurveRecords[i]);
             evidence["section_input_domain_fingerprint"] = F12DomainFingerprint(actualCurveRecords);
 
-            HashSet<string> expectedJids = F12InputJournalIdSet(expectedInputRecords);
             HashSet<string> actualJids = F12InputJournalIdSet(actualCurveRecords);
             bool sameJids = expectedJids.SetEquals(actualJids) && expectedJids.Count == actualCurveRecords.Count;
             Dictionary<string, object> match = MatchF12GeometryDomains(expectedInputRecords,
@@ -904,7 +1031,14 @@ public static class V2SketchProfileAnalyzer
                 evidence["status"] = "MATCHED_SOURCE_CURVES";
                 evidence["domain_basis"] = "SECTION_DATA_EXPANDED_TO_NATIVE_SOURCE_CURVES";
             }
-            else if (actualCurveRecords.Count == 0 && (featureSourceObserved || featureRuleMatchesSketch))
+            else if (actualCurveRecords.Count == 0 && partialSelection && dumbRuleMatchesExpected)
+            {
+                evidence["status"] = "CURVE_DUMB_RULE_SOURCE";
+                evidence["domain_basis"] = "CURVE_DUMB_RULE_PLUS_UF_FILTERED_SOURCE_DOMAIN";
+                evidence["section_input_domain_fingerprint"] = F12DomainFingerprint(expectedInputRecords);
+                evidence["resolved_source_geometry_jids"] = F12SourceJournalIds(expectedInputRecords);
+            }
+            else if (actualCurveRecords.Count == 0 && !partialSelection && (featureSourceObserved || featureRuleMatchesSketch))
             {
                 evidence["status"] = "WHOLE_SKETCH_FEATURE_RULE_SOURCE";
                 evidence["domain_basis"] = "SKETCH_FEATURE_RULE_PLUS_UF_FILTERED_SOURCE_DOMAIN";
