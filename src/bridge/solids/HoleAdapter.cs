@@ -375,28 +375,204 @@ public sealed partial class M2OpenModelAdapter
 
     private static bool F14PositiveMm(double value) { return IsFinite(value) && value > 0 && value <= 1000000; }
 
+    private static HashSet<Tag> F14CollectPatternContainedFeatureTags(NXOpen.Features.Feature[] features)
+    {
+        HashSet<Tag> containedTags = new HashSet<Tag>();
+        if (features == null) return containedTags;
+        foreach (NXOpen.Features.Feature feature in features)
+        {
+            if (feature == null) continue;
+            try
+            {
+                NXOpen.Features.Feature[] contained = null;
+                NXOpen.Features.PatternFeature pattern = feature as NXOpen.Features.PatternFeature;
+                if (pattern != null)
+                {
+                    contained = pattern.GetAllContainedFeatures();
+                }
+                else
+                {
+                    NXOpen.Features.InstanceFeature instance = feature as NXOpen.Features.InstanceFeature;
+                    if (instance != null)
+                        contained = instance.GetAllContainedFeatures();
+                }
+                if (contained == null) continue;
+                foreach (NXOpen.Features.Feature item in contained)
+                {
+                    if (item != null && item.Tag != Tag.Null)
+                        containedTags.Add(item.Tag);
+                }
+            }
+            catch
+            {
+            }
+        }
+        return containedTags;
+    }
+
+    private static Dictionary<string, object> F14BuildLightHoleDefinition(NXOpen.Features.HolePackage hole, string category)
+    {
+        string featureId = null;
+        string featureType = null;
+        object isInternal = null;
+        object suppressed = null;
+        string containerFeatureId = null;
+        List<string> parentIds = new List<string>();
+        List<string> bodyIds = new List<string>();
+        object originCount = null;
+        object directionCount = null;
+        try { featureId = hole.JournalIdentifier; } catch { }
+        try { featureType = hole.FeatureType; } catch { }
+        try { isInternal = hole.IsInternal; } catch { }
+        try { suppressed = hole.Suppressed; } catch { }
+        try
+        {
+            NXObject container = hole.ContainerFeature as NXObject;
+            if (container != null && !String.IsNullOrEmpty(container.JournalIdentifier))
+                containerFeatureId = container.JournalIdentifier;
+        }
+        catch { }
+        try
+        {
+            NXOpen.Features.Feature[] parents = hole.GetParents();
+            if (parents != null)
+            {
+                foreach (NXOpen.Features.Feature parent in parents)
+                {
+                    if (parent != null && !String.IsNullOrEmpty(parent.JournalIdentifier))
+                        parentIds.Add(parent.JournalIdentifier);
+                }
+            }
+            parentIds.Sort(StringComparer.Ordinal);
+        }
+        catch
+        {
+            parentIds.Clear();
+        }
+        try
+        {
+            Body[] bodies = hole.GetBodies();
+            if (bodies != null)
+            {
+                foreach (Body body in bodies)
+                {
+                    if (body != null && !String.IsNullOrEmpty(body.JournalIdentifier))
+                        bodyIds.Add(body.JournalIdentifier);
+                }
+            }
+            bodyIds.Sort(StringComparer.Ordinal);
+        }
+        catch
+        {
+            bodyIds.Clear();
+        }
+        try
+        {
+            Point3d[] origins;
+            hole.GetOrigins(out origins);
+            originCount = origins == null ? 0 : origins.Length;
+        }
+        catch { }
+        try
+        {
+            Vector3d[] directions;
+            hole.GetDirections(out directions);
+            directionCount = directions == null ? 0 : directions.Length;
+        }
+        catch { }
+        Dictionary<string, object> light = new Dictionary<string, object>(StringComparer.Ordinal);
+        light.Add("snapshot_mode", "light");
+        light.Add("category", category);
+        light.Add("feature_id", featureId);
+        light.Add("feature_type", featureType);
+        light.Add("is_internal", isInternal);
+        light.Add("suppressed", suppressed);
+        light.Add("container_feature_id", containerFeatureId);
+        light.Add("parent_ids", parentIds.ToArray());
+        light.Add("body_ids", bodyIds.ToArray());
+        light.Add("origin_count", originCount);
+        light.Add("direction_count", directionCount);
+        return light;
+    }
+
     private static Dictionary<string, object> F14CapturePersistentHoleDefinitions(Part part, string excludedFeatureId)
     {
         Dictionary<string, object> records = new Dictionary<string, object>(StringComparer.Ordinal);
-        foreach (NXOpen.Features.Feature feature in part.Features)
+        NXOpen.Features.Feature[] features = part.Features.GetFeatures();
+        if (features == null)
+            throw new M2ModelException("MODEL_READ_FAILED", "feature history returned null while capturing holes");
+        HashSet<Tag> containedPatternTags = F14CollectPatternContainedFeatureTags(features);
+        foreach (NXOpen.Features.Feature feature in features)
         {
             NXOpen.Features.HolePackage hole = feature as NXOpen.Features.HolePackage;
-            if (hole == null || String.Equals(hole.JournalIdentifier, excludedFeatureId, StringComparison.Ordinal)) continue;
-            Dictionary<string, object> actual;
+            if (hole == null) continue;
+            string holeId = hole.JournalIdentifier;
+            if (String.IsNullOrEmpty(holeId) || String.Equals(holeId, excludedFeatureId, StringComparison.Ordinal)) continue;
+            if (records.ContainsKey(holeId))
+                throw new M2ModelException("UNSUPPORTED_HOLE_PRESERVATION", "existing hole identities are not unique");
+
+            bool isNonStandalone = false;
+            try
+            {
+                if (hole.IsInternal || hole.ContainerFeature != null || containedPatternTags.Contains(hole.Tag))
+                {
+                    isNonStandalone = true;
+                }
+                else
+                {
+                    NXOpen.Features.Feature[] parents = hole.GetParents();
+                    if (parents == null || parents.Length == 0)
+                        isNonStandalone = true;
+                }
+            }
+            catch
+            {
+                isNonStandalone = true;
+            }
+            if (isNonStandalone)
+            {
+                records.Add(holeId, F14BuildLightHoleDefinition(hole, "non_standalone_or_derived"));
+                continue;
+            }
+
+            Dictionary<string, object> actual = null;
+            bool useLightFallback = false;
             try { actual = V2HoleFactory.Read(part, hole); }
             catch (V2HoleBuilderCleanupException ex) { throw M3AnalysisStateUnknown("existing hole readback cleanup could not be verified", ex); }
-            catch (Exception ex) { throw new M2ModelException("UNSUPPORTED_HOLE_PRESERVATION", "existing HolePackage cannot be uniquely read (" + ex.GetType().Name + ")"); }
-            if (!actual.ContainsKey("section_association_verified") || !Object.Equals(actual["section_association_verified"], true))
-                throw new M2ModelException("UNSUPPORTED_HOLE_PRESERVATION", "existing hole Section point association is not uniquely verified");
-            List<object> relationFailures = new List<object>();
-            double[] origin = actual.ContainsKey("position_mm") ? actual["position_mm"] as double[] : null;
-            double[] axis = actual.ContainsKey("direction") ? actual["direction"] as double[] : null;
-            if (origin == null || axis == null) relationFailures.Add("native_frame");
-            else { F14Vector(actual, "point_coordinates_mm", origin, 1e-6, relationFailures); F14Vector(actual, "section_source_point_coordinates_mm", origin, 1e-6, relationFailures); F14Vector(actual, "projection_direction_origin_mm", origin, 1e-6, relationFailures); F14Vector(actual, "projection_direction", axis, 1e-8, relationFailures); }
-            F14Require(actual, "boolean_type", "Subtract", relationFailures);
-            F14Require(actual, "project_point_onto_target", false, relationFailures);
-            F14Require(actual, "direction_method", "Vector", relationFailures);
-            if (relationFailures.Count != 0) throw new M2ModelException("UNSUPPORTED_HOLE_PRESERVATION", "existing hole native frame or point association is inconsistent");
+            catch (M2ModelException ex)
+            {
+                if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal)) throw;
+                useLightFallback = true;
+            }
+            catch
+            {
+                useLightFallback = true;
+            }
+            if (!useLightFallback)
+            {
+                if (actual == null || !actual.ContainsKey("section_association_verified") || !Object.Equals(actual["section_association_verified"], true))
+                {
+                    useLightFallback = true;
+                }
+                else
+                {
+                    List<object> relationFailures = new List<object>();
+                    double[] origin = actual.ContainsKey("position_mm") ? actual["position_mm"] as double[] : null;
+                    double[] axis = actual.ContainsKey("direction") ? actual["direction"] as double[] : null;
+                    if (origin == null || axis == null) relationFailures.Add("native_frame");
+                    else { F14Vector(actual, "point_coordinates_mm", origin, 1e-6, relationFailures); F14Vector(actual, "section_source_point_coordinates_mm", origin, 1e-6, relationFailures); F14Vector(actual, "projection_direction_origin_mm", origin, 1e-6, relationFailures); F14Vector(actual, "projection_direction", axis, 1e-8, relationFailures); }
+                    F14Require(actual, "boolean_type", "Subtract", relationFailures);
+                    F14Require(actual, "project_point_onto_target", false, relationFailures);
+                    F14Require(actual, "direction_method", "Vector", relationFailures);
+                    if (relationFailures.Count != 0)
+                        useLightFallback = true;
+                }
+            }
+            if (useLightFallback)
+            {
+                records.Add(holeId, F14BuildLightHoleDefinition(hole, "manual_or_non_strict_hole"));
+                continue;
+            }
             string id = actual.ContainsKey("feature_id") ? actual["feature_id"] as string : null;
             if (String.IsNullOrEmpty(id) || records.ContainsKey(id)) throw new M2ModelException("UNSUPPORTED_HOLE_PRESERVATION", "existing hole identities are not unique");
             Dictionary<string, object> stable = new Dictionary<string, object>(StringComparer.Ordinal);

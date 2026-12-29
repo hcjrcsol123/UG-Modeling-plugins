@@ -1412,7 +1412,7 @@ internal static class Ug11ExtrudeSupport
         {
             "journal_id", "feature_journal_id", "status", "degrees_of_freedom",
             "units", "origin", "normal", "x_axis", "y_axis",
-            "parent_feature_ids", "geometry", "constraints", "support_frame"
+            "parent_feature_ids", "support_frame"
         };
         foreach (string key in coreKeys)
         {
@@ -1423,6 +1423,9 @@ internal static class Ug11ExtrudeSupport
             if (hasA && !String.Equals(M2Json.CanonicalText(a), M2Json.CanonicalText(b), StringComparison.Ordinal))
                 return false;
         }
+
+        if (!SketchGeometryAndConstraintsPreserved(before, after))
+            return false;
 
         object supAObj, supBObj;
         bool hasSupA = before.TryGetValue("support_association", out supAObj);
@@ -1482,6 +1485,367 @@ internal static class Ug11ExtrudeSupport
         }
 
         return String.Equals(M2Json.CanonicalText(supAObj), M2Json.CanonicalText(supBObj), StringComparison.Ordinal);
+    }
+
+    private static bool SketchGeometryAndConstraintsPreserved(
+        Dictionary<string, object> before, Dictionary<string, object> after)
+    {
+        object geomAObj, geomBObj, consAObj, consBObj;
+        bool hasGeomA = before.TryGetValue("geometry", out geomAObj);
+        bool hasGeomB = after.TryGetValue("geometry", out geomBObj);
+        bool hasConsA = before.TryGetValue("constraints", out consAObj);
+        bool hasConsB = after.TryGetValue("constraints", out consBObj);
+        if (hasGeomA != hasGeomB || hasConsA != hasConsB) return false;
+
+        bool geomExact = !hasGeomA ||
+            String.Equals(M2Json.CanonicalText(geomAObj), M2Json.CanonicalText(geomBObj), StringComparison.Ordinal);
+        bool consExact = !hasConsA ||
+            String.Equals(M2Json.CanonicalText(consAObj), M2Json.CanonicalText(consBObj), StringComparison.Ordinal);
+        if (geomExact && consExact) return true;
+
+        // UG11 can renumber bare transient "ENTITY <type> <idx> <rev>" journal IDs on
+        // unsaved sketch curves/constraints when unrelated features (such as thread or
+        // helical groove sweep sections) add new entities of the same type.
+        // Match curves strictly 1-to-1 by exact stripped geometry and same bare ENTITY
+        // <type>:<rev>, then verify all constraints & dimensions under that bijection.
+        Dictionary<string, string> curveMapA = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, string> curveMapB = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (hasGeomA)
+        {
+            if (geomAObj == null || geomBObj == null)
+            {
+                if (geomAObj != null || geomBObj != null) return false;
+            }
+            else
+            {
+                List<object> geomA = geomAObj as List<object>;
+                List<object> geomB = geomBObj as List<object>;
+                if (geomA == null || geomB == null ||
+                    !TryBuildBareEntityCurveBijection(geomA, geomB, out curveMapA, out curveMapB))
+                    return false;
+            }
+        }
+
+        if (!hasConsA) return true;
+        if (consAObj == null || consBObj == null) return consAObj == null && consBObj == null;
+
+        List<object> consA = consAObj as List<object>;
+        List<object> consB = consBObj as List<object>;
+        if (consA == null || consB == null) return false;
+        return ConstraintsPreservedUnderCurveBijection(consA, consB, curveMapA, curveMapB);
+    }
+
+    private static bool TryParseBareEntityJournalId(string jid, out string entityKey, out int entityIndex)
+    {
+        entityKey = null;
+        entityIndex = 0;
+        if (String.IsNullOrEmpty(jid) || !jid.StartsWith("ENTITY ", StringComparison.Ordinal))
+            return false;
+        string[] parts = jid.Split(' ');
+        if (parts.Length != 4 || !String.Equals(parts[0], "ENTITY", StringComparison.Ordinal))
+            return false;
+        int typeId, idx, revId;
+        if (!TryParsePositiveAsciiInt(parts[1], out typeId) ||
+            !TryParsePositiveAsciiInt(parts[2], out idx) ||
+            !TryParsePositiveAsciiInt(parts[3], out revId))
+            return false;
+        entityKey = typeId.ToString(CultureInfo.InvariantCulture) + ":" +
+            revId.ToString(CultureInfo.InvariantCulture);
+        entityIndex = idx;
+        return true;
+    }
+
+    private static bool TryParsePositiveAsciiInt(string text, out int value)
+    {
+        value = 0;
+        if (String.IsNullOrEmpty(text) || text[0] == '0') return false;
+        for (int i = 0; i < text.Length; i++)
+        {
+            char c = text[i];
+            if (c < '0' || c > '9') return false;
+        }
+        return Int32.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out value) && value > 0;
+    }
+
+    private static bool TryBuildBareEntityCurveBijection(
+        List<object> geomA, List<object> geomB,
+        out Dictionary<string, string> mapA, out Dictionary<string, string> mapB)
+    {
+        mapA = new Dictionary<string, string>(StringComparer.Ordinal);
+        mapB = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (geomA.Count != geomB.Count) return false;
+
+        int count = geomA.Count;
+        string[] jidA = new string[count];
+        string[] jidB = new string[count];
+        string[] canonA = new string[count];
+        string[] canonB = new string[count];
+        string[] bareKeyA = new string[count];
+        string[] bareKeyB = new string[count];
+        Dictionary<string, int> indexByJidB = new Dictionary<string, int>(StringComparer.Ordinal);
+        HashSet<string> seenJidA = new HashSet<string>(StringComparer.Ordinal);
+        string[] stripJid = new string[] { "journal_id" };
+
+        for (int i = 0; i < count; i++)
+        {
+            Dictionary<string, object> rowA = geomA[i] as Dictionary<string, object>;
+            Dictionary<string, object> rowB = geomB[i] as Dictionary<string, object>;
+            if (rowA == null || rowB == null) return false;
+            object rawIdA, rawIdB;
+            if (!rowA.TryGetValue("journal_id", out rawIdA) || !(rawIdA is string) ||
+                !rowB.TryGetValue("journal_id", out rawIdB) || !(rawIdB is string))
+                return false;
+            string idA = (string)rawIdA;
+            string idB = (string)rawIdB;
+            if (String.IsNullOrEmpty(idA) || String.IsNullOrEmpty(idB)) return false;
+            if (!seenJidA.Add(idA) || indexByJidB.ContainsKey(idB)) return false;
+
+            jidA[i] = idA;
+            jidB[i] = idB;
+            canonA[i] = M2Json.CanonicalText(OmitFields(rowA, stripJid));
+            canonB[i] = M2Json.CanonicalText(OmitFields(rowB, stripJid));
+
+            string keyA, keyB;
+            int idxA, idxB;
+            if (TryParseBareEntityJournalId(idA, out keyA, out idxA)) bareKeyA[i] = keyA;
+            if (TryParseBareEntityJournalId(idB, out keyB, out idxB)) bareKeyB[i] = keyB;
+            indexByJidB.Add(idB, i);
+        }
+
+        bool[] matchedA = new bool[count];
+        bool[] usedB = new bool[count];
+        // Pass 1: preserve exact journal_id identity whenever stripped geometry matches verbatim.
+        for (int i = 0; i < count; i++)
+        {
+            int j;
+            if (indexByJidB.TryGetValue(jidA[i], out j) && !usedB[j] &&
+                String.Equals(canonA[i], canonB[j], StringComparison.Ordinal))
+            {
+                matchedA[i] = true;
+                usedB[j] = true;
+                string token = "\u001fCURVE_BIO_" + i.ToString(CultureInfo.InvariantCulture);
+                mapA.Add(jidA[i], token);
+                mapB.Add(jidB[j], token);
+            }
+        }
+
+        // Pass 2: unique stripped-geometry bijection ONLY for bare transient
+        // "ENTITY <type> <idx> <rev>" curves with identical <type>:<rev>.
+        for (int i = 0; i < count; i++)
+        {
+            if (matchedA[i]) continue;
+            if (bareKeyA[i] == null) return false;
+            int found = -1;
+            for (int j = 0; j < count; j++)
+            {
+                if (usedB[j]) continue;
+                if (bareKeyB[j] == null || !String.Equals(bareKeyA[i], bareKeyB[j], StringComparison.Ordinal))
+                    continue;
+                if (String.Equals(canonA[i], canonB[j], StringComparison.Ordinal))
+                {
+                    if (found >= 0) return false;
+                    found = j;
+                }
+            }
+            if (found < 0) return false;
+            matchedA[i] = true;
+            usedB[found] = true;
+            string token = "\u001fCURVE_BIO_" + i.ToString(CultureInfo.InvariantCulture);
+            mapA.Add(jidA[i], token);
+            mapB.Add(jidB[found], token);
+        }
+
+        return true;
+    }
+
+    private static bool ConstraintsPreservedUnderCurveBijection(
+        List<object> consA, List<object> consB,
+        Dictionary<string, string> curveMapA, Dictionary<string, string> curveMapB)
+    {
+        if (consA.Count != consB.Count) return false;
+
+        List<string> normA;
+        List<string> normB;
+        if (!TryNormalizeConstraintsForBijection(consA, curveMapA, null, out normA) ||
+            !TryNormalizeConstraintsForBijection(consB, curveMapB, null, out normB))
+            return false;
+        if (Ug11P2ReadSupport.StringListsEqual(normA, normB))
+            return true;
+
+        Dictionary<string, string> extMapA;
+        Dictionary<string, string> extMapB;
+        if (!TryBuildExternalBareEntityRefBijection(consA, consB, curveMapA, curveMapB, out extMapA, out extMapB))
+            return false;
+        if (!TryNormalizeConstraintsForBijection(consA, curveMapA, extMapA, out normA) ||
+            !TryNormalizeConstraintsForBijection(consB, curveMapB, extMapB, out normB))
+            return false;
+        return Ug11P2ReadSupport.StringListsEqual(normA, normB);
+    }
+
+    private static bool TryNormalizeConstraintsForBijection(
+        List<object> constraints,
+        Dictionary<string, string> curveMap,
+        Dictionary<string, string> extMap,
+        out List<string> normalized)
+    {
+        normalized = new List<string>(constraints.Count);
+        HashSet<string> seenConstraintIds = new HashSet<string>(StringComparer.Ordinal);
+        for (int i = 0; i < constraints.Count; i++)
+        {
+            Dictionary<string, object> row = constraints[i] as Dictionary<string, object>;
+            if (row == null) return false;
+            object rawJid;
+            if (!row.TryGetValue("journal_id", out rawJid) || !(rawJid is string) ||
+                String.IsNullOrEmpty((string)rawJid) || !seenConstraintIds.Add((string)rawJid))
+                return false;
+
+            Dictionary<string, object> copy = new Dictionary<string, object>(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, object> kv in row)
+            {
+                if (String.Equals(kv.Key, "journal_id", StringComparison.Ordinal))
+                {
+                    string jid = (string)kv.Value;
+                    string bareKey;
+                    int bareIdx;
+                    copy.Add("journal_id", TryParseBareEntityJournalId(jid, out bareKey, out bareIdx)
+                        ? ("\u001fBARE_ENTITY:" + bareKey)
+                        : jid);
+                }
+                else if (String.Equals(kv.Key, "semantic_key", StringComparison.Ordinal))
+                {
+                    copy.Add("semantic_key", kv.Value is string ? "\u001fDERIVED_STRING" : kv.Value);
+                }
+                else if (String.Equals(kv.Key, "geometry_refs", StringComparison.Ordinal))
+                {
+                    List<object> rawRefs = kv.Value as List<object>;
+                    if (rawRefs == null)
+                    {
+                        copy.Add("geometry_refs", kv.Value);
+                    }
+                    else
+                    {
+                        List<string> mappedRefs = new List<string>(rawRefs.Count);
+                        for (int r = 0; r < rawRefs.Count; r++)
+                        {
+                            string refText = rawRefs[r] as string;
+                            if (refText == null) return false;
+                            mappedRefs.Add(MapConstraintGeometryRef(refText, curveMap, extMap));
+                        }
+                        mappedRefs.Sort(StringComparer.Ordinal);
+                        copy.Add("geometry_refs", Ug11P2ReadSupport.ObjectStrings(mappedRefs));
+                    }
+                }
+                else
+                {
+                    copy.Add(kv.Key, kv.Value);
+                }
+            }
+            normalized.Add(M2Json.CanonicalText(copy));
+        }
+        normalized.Sort(StringComparer.Ordinal);
+        return true;
+    }
+
+    private static string ExtractGeometryRefTargetJid(string refText)
+    {
+        if (String.IsNullOrEmpty(refText)) return refText;
+        int colon = refText.LastIndexOf(':');
+        return colon > 0 ? refText.Substring(0, colon) : refText;
+    }
+
+    private static string MapConstraintGeometryRef(
+        string refText, Dictionary<string, string> curveMap, Dictionary<string, string> extMap)
+    {
+        if (String.IsNullOrEmpty(refText)) return refText;
+        int colon = refText.LastIndexOf(':');
+        string targetJid = colon > 0 ? refText.Substring(0, colon) : refText;
+        string suffix = colon > 0 ? refText.Substring(colon) : String.Empty;
+        string mapped;
+        if (curveMap != null && curveMap.TryGetValue(targetJid, out mapped))
+            return mapped + suffix;
+        if (extMap != null && extMap.TryGetValue(targetJid, out mapped))
+            return mapped + suffix;
+        return refText;
+    }
+
+    private static bool TryCollectExternalBareEntityRefs(
+        List<object> constraints, Dictionary<string, string> curveMap,
+        out Dictionary<string, Dictionary<int, string>> bareByKey)
+    {
+        bareByKey = new Dictionary<string, Dictionary<int, string>>(StringComparer.Ordinal);
+        for (int i = 0; i < constraints.Count; i++)
+        {
+            Dictionary<string, object> row = constraints[i] as Dictionary<string, object>;
+            if (row == null) return false;
+            object rawRefsObj;
+            if (!row.TryGetValue("geometry_refs", out rawRefsObj) || rawRefsObj == null) continue;
+            List<object> rawRefs = rawRefsObj as List<object>;
+            if (rawRefs == null) return false;
+            for (int r = 0; r < rawRefs.Count; r++)
+            {
+                string refText = rawRefs[r] as string;
+                if (refText == null) return false;
+                string targetJid = ExtractGeometryRefTargetJid(refText);
+                if (String.IsNullOrEmpty(targetJid) || (curveMap != null && curveMap.ContainsKey(targetJid)))
+                    continue;
+                string entityKey;
+                int entityIndex;
+                if (TryParseBareEntityJournalId(targetJid, out entityKey, out entityIndex))
+                {
+                    Dictionary<int, string> byIndex;
+                    if (!bareByKey.TryGetValue(entityKey, out byIndex))
+                    {
+                        byIndex = new Dictionary<int, string>();
+                        bareByKey.Add(entityKey, byIndex);
+                    }
+                    if (!byIndex.ContainsKey(entityIndex))
+                        byIndex.Add(entityIndex, targetJid);
+                }
+            }
+        }
+        return true;
+    }
+
+    private static bool TryBuildExternalBareEntityRefBijection(
+        List<object> consA, List<object> consB,
+        Dictionary<string, string> curveMapA, Dictionary<string, string> curveMapB,
+        out Dictionary<string, string> extMapA, out Dictionary<string, string> extMapB)
+    {
+        extMapA = new Dictionary<string, string>(StringComparer.Ordinal);
+        extMapB = new Dictionary<string, string>(StringComparer.Ordinal);
+        Dictionary<string, Dictionary<int, string>> byKeyA;
+        Dictionary<string, Dictionary<int, string>> byKeyB;
+        if (!TryCollectExternalBareEntityRefs(consA, curveMapA, out byKeyA) ||
+            !TryCollectExternalBareEntityRefs(consB, curveMapB, out byKeyB))
+            return false;
+        if (byKeyA.Count == 0 || byKeyA.Count != byKeyB.Count)
+            return false;
+
+        bool anyChanged = false;
+        foreach (KeyValuePair<string, Dictionary<int, string>> kv in byKeyA)
+        {
+            Dictionary<int, string> mapB;
+            if (!byKeyB.TryGetValue(kv.Key, out mapB) || mapB.Count != kv.Value.Count)
+                return false;
+            List<int> idxA = new List<int>(kv.Value.Keys);
+            List<int> idxB = new List<int>(mapB.Keys);
+            idxA.Sort();
+            idxB.Sort();
+            int delta = idxB[0] - idxA[0];
+            for (int i = 0; i < idxA.Count; i++)
+            {
+                if (idxB[i] - idxA[i] != delta)
+                    return false;
+                string jidA = kv.Value[idxA[i]];
+                string jidB = mapB[idxB[i]];
+                if (!String.Equals(jidA, jidB, StringComparison.Ordinal))
+                    anyChanged = true;
+                string token = "\u001fEXT_BIO_" + kv.Key + "_" + i.ToString(CultureInfo.InvariantCulture);
+                extMapA.Add(jidA, token);
+                extMapB.Add(jidB, token);
+            }
+        }
+        return anyChanged;
     }
 
     internal static Dictionary<string, object> PreserveSketchRecords(

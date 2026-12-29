@@ -3960,15 +3960,19 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
         return true;
     }
 
-    private static Dictionary<string, object> StripSessionTags(Dictionary<string, object> src)
+    private static Dictionary<string, object> StripSessionTags(IDictionary<string, object> src)
     {
-        bool nonFixedDatumPlane = src != null && src.ContainsKey("mode") && src.ContainsKey("corner_points") &&
+        if (src == null) return null;
+        bool nonFixedDatumPlane = src.ContainsKey("mode") && src.ContainsKey("corner_points") &&
             !String.Equals(Convert.ToString(src["mode"], CultureInfo.InvariantCulture), "fixed", StringComparison.Ordinal);
         Dictionary<string, object> clean = new Dictionary<string, object>(StringComparer.Ordinal);
         foreach (KeyValuePair<string, object> kv in src)
         {
-            if (kv.Key == "support_face_tag" || kv.Key == "plane_journal_id" || kv.Key == "corner_points" ||
-                kv.Key == "axis_line_id" || kv.Key == "line1_id" || kv.Key == "line2_id" ||
+            if (kv.Key == "tag" || kv.Key == "parent_csys_tag" ||
+                kv.Key == "support_face_tag" || kv.Key == "plane_journal_id" || kv.Key == "corner_points" ||
+                kv.Key == "axis_line_id" || kv.Key == "axis_line_tag" || kv.Key == "axis_object_tag" ||
+                kv.Key == "line1_id" || kv.Key == "line2_id" ||
+                kv.Key == "line1_tag" || kv.Key == "line2_tag" ||
                 kv.Key == "native_geometry_line_ids" || kv.Key == "native_geometry_ids")
                 continue;
             if (nonFixedDatumPlane && (kv.Key == "x_axis" || kv.Key == "y_axis" || kv.Key == "x_axis_source"))
@@ -3980,7 +3984,7 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
 
     private static object StripSessionTagsValue(object value)
     {
-        Dictionary<string, object> subDict = value as Dictionary<string, object>;
+        IDictionary<string, object> subDict = value as IDictionary<string, object>;
         if (subDict != null)
             return StripSessionTags(subDict);
         List<object> subList = value as List<object>;
@@ -3990,6 +3994,24 @@ public sealed partial class M2OpenModelAdapter : IM2OperationAdapter, IM2M27Mode
             foreach (object item in subList)
                 cleanList.Add(StripSessionTagsValue(item));
             return cleanList;
+        }
+        object[] subArray = value as object[];
+        if (subArray != null)
+        {
+            List<object> cleanArray = new List<object>(subArray.Length);
+            for (int i = 0; i < subArray.Length; i++)
+                cleanArray.Add(StripSessionTagsValue(subArray[i]));
+            return cleanArray;
+        }
+        if (value is string || value is System.Collections.IDictionary)
+            return value;
+        System.Collections.IEnumerable subEnumerable = value as System.Collections.IEnumerable;
+        if (subEnumerable != null)
+        {
+            List<object> cleanEnumerable = new List<object>();
+            foreach (object item in subEnumerable)
+                cleanEnumerable.Add(StripSessionTagsValue(item));
+            return cleanEnumerable;
         }
         return value;
     }

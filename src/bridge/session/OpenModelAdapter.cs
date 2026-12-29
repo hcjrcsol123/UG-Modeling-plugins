@@ -6127,7 +6127,44 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             object datumValue;
             Dictionary<string, object> datum = feature.TryGetValue("datum_plane", out datumValue)
                 ? datumValue as Dictionary<string, object> : null;
-            if (datum != null) datum.Remove("support_face_tag");
+            if (datum != null)
+            {
+                datum.Remove("support_face_tag");
+                datum.Remove("line1_tag");
+                datum.Remove("line2_tag");
+                datum.Remove("axis_line_tag");
+            }
+            object csysPlanesValue;
+            if (feature.TryGetValue("datum_csys_planes", out csysPlanesValue) &&
+                csysPlanesValue != null &&
+                !(csysPlanesValue is string) &&
+                !(csysPlanesValue is System.Collections.IDictionary))
+            {
+                System.Collections.IEnumerable csysPlanes = csysPlanesValue as System.Collections.IEnumerable;
+                if (csysPlanes != null)
+                {
+                    bool alreadyClonedList = csysPlanes is List<object>;
+                    List<object> cleanedPlanes = alreadyClonedList ? null : new List<object>();
+                    foreach (object planeValue in csysPlanes)
+                    {
+                        Dictionary<string, object> plane = planeValue as Dictionary<string, object>;
+                        if (plane != null)
+                        {
+                            Dictionary<string, object> target = alreadyClonedList
+                                ? plane
+                                : DeepCloneValue(plane) as Dictionary<string, object>;
+                            target.Remove("tag");
+                            target.Remove("parent_csys_tag");
+                            if (cleanedPlanes != null) cleanedPlanes.Add(target);
+                        }
+                        else if (cleanedPlanes != null)
+                        {
+                            cleanedPlanes.Add(planeValue);
+                        }
+                    }
+                    if (cleanedPlanes != null) feature["datum_csys_planes"] = cleanedPlanes;
+                }
+            }
         }
         return projection;
     }
@@ -6536,9 +6573,14 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             String.Equals(key, "center", StringComparison.Ordinal) ||
             String.Equals(key, "coordinates", StringComparison.Ordinal) ||
             String.Equals(key, "origin", StringComparison.Ordinal) ||
+            String.Equals(key, "origin_mm", StringComparison.Ordinal) ||
             String.Equals(key, "normal", StringComparison.Ordinal) ||
+            String.Equals(key, "direction", StringComparison.Ordinal) ||
             String.Equals(key, "x_axis", StringComparison.Ordinal) ||
             String.Equals(key, "y_axis", StringComparison.Ordinal) ||
+            String.Equals(key, "z_axis", StringComparison.Ordinal) ||
+            String.Equals(key, "start_mm", StringComparison.Ordinal) ||
+            String.Equals(key, "end_mm", StringComparison.Ordinal) ||
             String.Equals(key, "orientation_x", StringComparison.Ordinal) ||
             String.Equals(key, "orientation_y", StringComparison.Ordinal) ||
             String.Equals(key, "major_axis_direction", StringComparison.Ordinal) ||
@@ -7538,7 +7580,8 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             NXObject[] geometry = sketch.GetAllGeometry();
             if (geometry == null) throw new M2ModelException("MODEL_READ_FAILED", "Sketch.GetAllGeometry returned null during geometry verification");
             Dictionary<string, NXObject> allGeometry = new Dictionary<string, NXObject>(StringComparer.Ordinal);
-            foreach (NXObject item in geometry) AddFullGeometryObject(allGeometry, item, part.Tag);
+            HashSet<string> ownedTags = new HashSet<string>(StringComparer.Ordinal);
+            foreach (NXObject item in geometry) AddFullGeometryObject(allGeometry, ownedTags, item, part.Tag, true);
             foreach (Sketch.ConstraintType type in Enum.GetValues(typeof(Sketch.ConstraintType)))
             {
                 if (type == Sketch.ConstraintType.NoCon || type == Sketch.ConstraintType.LastConType) continue;
@@ -7553,7 +7596,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                     {
                         Sketch.DimensionGeometry[] operands = dimensional.GetDimensionGeometry();
                         if (operands == null) throw new M2ModelException("MODEL_READ_FAILED", "dimension geometry returned null during geometry verification");
-                        foreach (Sketch.DimensionGeometry operand in operands) AddFullGeometryObject(allGeometry, operand.Geometry, part.Tag);
+                        foreach (Sketch.DimensionGeometry operand in operands) AddFullGeometryObject(allGeometry, ownedTags, operand.Geometry, part.Tag, false);
                     }
                     else
                     {
@@ -7561,17 +7604,20 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                         if (geometric == null) throw new M2ModelException("UNSUPPORTED_MODEL", "constraint class cannot be included in complete geometry verification");
                         Sketch.ConstraintGeometry[] operands = geometric.GetGeometry();
                         if (operands == null) throw new M2ModelException("MODEL_READ_FAILED", "geometric constraint operands returned null during geometry verification");
-                        foreach (Sketch.ConstraintGeometry operand in operands) AddFullGeometryObject(allGeometry, operand.Geometry, part.Tag);
+                        foreach (Sketch.ConstraintGeometry operand in operands) AddFullGeometryObject(allGeometry, ownedTags, operand.Geometry, part.Tag, false);
                     }
                 }
             }
             List<Dictionary<string, object>> geometryRecords = new List<Dictionary<string, object>>();
+            HashSet<Dictionary<string, object>> ownedRecords = new HashSet<Dictionary<string, object>>();
             foreach (NXObject item in allGeometry.Values)
             {
-                string id = RequiredJournalId(item, "sketch geometry");
+                string itemTag = item.Tag.ToString();
+                bool isOwned = ownedTags.Contains(itemTag);
+                string id = isOwned ? RequiredJournalId(item, "sketch geometry") : OperandJournalIdOrPlaceholder(item);
                 Dictionary<string, object> record = new Dictionary<string, object>(StringComparer.Ordinal);
                 record.Add("journal_id", id);
-                if (includeTag) record.Add("tag", item.Tag.ToString());
+                if (includeTag) record.Add("tag", itemTag);
                 record.Add("object_type", item.GetType().Name);
                 Line line = item as Line;
                 Arc arc = item as Arc;
@@ -7666,13 +7712,145 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                     record.Add("point_kind", "POINT");
                     record.Add("coordinates", Point(point.Coordinates));
                 }
+                else if (item is DatumAxis)
+                {
+                    DatumAxis datumAxis = (DatumAxis)item;
+                    record.Add("type", "DatumAxis");
+                    record.Add("is_reference", true);
+                    try
+                    {
+                        List<object> axisOrigin = Point(datumAxis.Origin);
+                        Vector3d axisDirection = datumAxis.Direction;
+                        List<object> axisDir = Vector(axisDirection.X, axisDirection.Y, axisDirection.Z);
+                        record.Add("origin_mm", axisOrigin);
+                        record.Add("direction", axisDir);
+                    }
+                    catch (Exception) { }
+                }
+                else if (item is DatumPlane)
+                {
+                    DatumPlane datumPlane = (DatumPlane)item;
+                    record.Add("type", "DatumPlane");
+                    record.Add("is_reference", true);
+                    try
+                    {
+                        List<object> planeOrigin = Point(datumPlane.Origin);
+                        Vector3d planeNormal = datumPlane.Normal;
+                        List<object> planeNorm = Vector(planeNormal.X, planeNormal.Y, planeNormal.Z);
+                        record.Add("origin_mm", planeOrigin);
+                        record.Add("normal", planeNorm);
+                    }
+                    catch (Exception) { }
+                }
+                else if (item is Edge)
+                {
+                    Edge edge = (Edge)item;
+                    record.Add("type", "Edge");
+                    record.Add("is_reference", true);
+                    try { record.Add("solid_edge_type", edge.SolidEdgeType.ToString()); }
+                    catch (Exception) { }
+                    try
+                    {
+                        Point3d startVertex, endVertex;
+                        edge.GetVertices(out startVertex, out endVertex);
+                        List<object> startMm = Point(startVertex);
+                        List<object> endMm = Point(endVertex);
+                        record.Add("start_mm", startMm);
+                        record.Add("end_mm", endMm);
+                    }
+                    catch (Exception) { }
+                }
+                else if (item is Face)
+                {
+                    Face face = (Face)item;
+                    record.Add("type", "Face");
+                    record.Add("is_reference", true);
+                    try { record.Add("solid_face_type", face.SolidFaceType.ToString()); }
+                    catch (Exception) { }
+                }
+                else if (item is CoordinateSystem)
+                {
+                    CoordinateSystem csys = (CoordinateSystem)item;
+                    record.Add("type", item.GetType().Name);
+                    record.Add("is_reference", true);
+                    try
+                    {
+                        List<object> csysOrigin = Point(csys.Origin);
+                        record.Add("origin_mm", csysOrigin);
+                    }
+                    catch (Exception) { }
+                    try
+                    {
+                        if (csys.Orientation != null)
+                        {
+                            Matrix3x3 csysMatrix = csys.Orientation.Element;
+                            List<object> csysX = Vector(csysMatrix.Xx, csysMatrix.Xy, csysMatrix.Xz);
+                            List<object> csysY = Vector(csysMatrix.Yx, csysMatrix.Yy, csysMatrix.Yz);
+                            List<object> csysZ = Vector(csysMatrix.Zx, csysMatrix.Zy, csysMatrix.Zz);
+                            record.Add("x_axis", csysX);
+                            record.Add("y_axis", csysY);
+                            record.Add("z_axis", csysZ);
+                        }
+                    }
+                    catch (Exception) { }
+                }
+                else if (item is NXMatrix)
+                {
+                    NXMatrix nxMatrix = (NXMatrix)item;
+                    record.Add("type", item.GetType().Name);
+                    record.Add("is_reference", true);
+                    try
+                    {
+                        Matrix3x3 matrixElement = nxMatrix.Element;
+                        List<object> matrixX = Vector(matrixElement.Xx, matrixElement.Xy, matrixElement.Xz);
+                        List<object> matrixY = Vector(matrixElement.Yx, matrixElement.Yy, matrixElement.Yz);
+                        List<object> matrixZ = Vector(matrixElement.Zx, matrixElement.Zy, matrixElement.Zz);
+                        record.Add("x_axis", matrixX);
+                        record.Add("y_axis", matrixY);
+                        record.Add("z_axis", matrixZ);
+                    }
+                    catch (Exception) { }
+                }
                 else
                 {
-                    throw new M2ModelException("UNSUPPORTED_PARAMETER", "complete rollback geometry readback is unavailable for " + item.GetType().Name);
+                    record.Add("type", item.GetType().Name);
+                    record.Add("is_reference", true);
                 }
+                object isRefValue;
+                bool isReference = record.TryGetValue("is_reference", out isRefValue) && (isRefValue is bool) && (bool)isRefValue;
+                if (isOwned && !isReference) ownedRecords.Add(record);
                 geometryRecords.Add(record);
             }
-            SortRecords(geometryRecords, "journal_id", "sketch geometry");
+            Dictionary<Dictionary<string, object>, string> sortContent = new Dictionary<Dictionary<string, object>, string>();
+            foreach (Dictionary<string, object> rec in geometryRecords)
+                sortContent.Add(rec, GeometrySortCanonicalContent(rec, includeTag));
+            geometryRecords.Sort(delegate(Dictionary<string, object> left, Dictionary<string, object> right)
+            {
+                int cmp = String.CompareOrdinal(
+                    Convert.ToString(left["journal_id"], CultureInfo.InvariantCulture),
+                    Convert.ToString(right["journal_id"], CultureInfo.InvariantCulture));
+                if (cmp != 0) return cmp;
+                cmp = String.CompareOrdinal(sortContent[left], sortContent[right]);
+                if (cmp != 0) return cmp;
+                if (includeTag)
+                {
+                    object leftTag, rightTag;
+                    left.TryGetValue("tag", out leftTag);
+                    right.TryGetValue("tag", out rightTag);
+                    return String.CompareOrdinal(
+                        leftTag == null ? String.Empty : Convert.ToString(leftTag, CultureInfo.InvariantCulture),
+                        rightTag == null ? String.Empty : Convert.ToString(rightTag, CultureInfo.InvariantCulture));
+                }
+                return 0;
+            });
+            HashSet<string> seenOwnedJournalIds = new HashSet<string>(StringComparer.Ordinal);
+            foreach (Dictionary<string, object> rec in geometryRecords)
+            {
+                if (!ownedRecords.Contains(rec)) continue;
+                string recId = Convert.ToString(rec["journal_id"], CultureInfo.InvariantCulture);
+                if (!seenOwnedJournalIds.Add(recId))
+                    throw new M2ModelException("UNSUPPORTED_MODEL", "duplicate sketch geometry identity " + recId);
+            }
             Dictionary<string, object> sketchRecord = new Dictionary<string, object>(StringComparer.Ordinal);
             sketchRecord.Add("journal_id", sketchId);
             Point3d sketchOrigin = sketch.Origin;
@@ -7696,18 +7874,44 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         return completeRecords;
     }
 
-    private static void AddFullGeometryObject(Dictionary<string, NXObject> allGeometry, NXObject item, Tag partTag)
+    private static string OperandJournalIdOrPlaceholder(NXObject item)
+    {
+        if (item == null) throw new M2ModelException("UNSUPPORTED_MODEL", "geometry operand is null");
+        string id = null;
+        try { id = item.JournalIdentifier; }
+        catch (Exception) { }
+        if (String.IsNullOrEmpty(id)) return "<no_journal_id>:" + item.GetType().Name;
+        return id;
+    }
+
+    private static string GeometrySortCanonicalContent(Dictionary<string, object> record, bool includeTag)
+    {
+        if (!includeTag || !record.ContainsKey("tag")) return M2Json.CanonicalText(record);
+        Dictionary<string, object> tagFree = new Dictionary<string, object>(StringComparer.Ordinal);
+        foreach (KeyValuePair<string, object> entry in record)
+        {
+            if (String.Equals(entry.Key, "tag", StringComparison.Ordinal)) continue;
+            tagFree.Add(entry.Key, entry.Value);
+        }
+        return M2Json.CanonicalText(tagFree);
+    }
+
+    private static void AddFullGeometryObject(Dictionary<string, NXObject> allGeometry, HashSet<string> ownedTags,
+        NXObject item, Tag partTag, bool isOwned)
     {
         if (item == null) throw new M2ModelException("UNSUPPORTED_MODEL", "constraint geometry contains null during geometry verification");
         if (item.OwningPart == null || item.OwningPart.Tag != partTag)
             throw new M2ModelException("UNSUPPORTED_PARAMETER", "complete geometry verification does not support external geometry references");
         string key = item.Tag.ToString();
         if (String.IsNullOrEmpty(key)) throw new M2ModelException("UNSUPPORTED_MODEL", "geometry has no stable NX Tag during geometry verification");
+        if (isOwned) ownedTags.Add(key);
         NXObject existing;
         if (allGeometry.TryGetValue(key, out existing))
         {
-            if (!String.Equals(RequiredJournalId(existing, "sketch geometry"),
-                RequiredJournalId(item, "sketch geometry"), StringComparison.Ordinal))
+            bool tagOwned = ownedTags.Contains(key);
+            string existingId = tagOwned ? RequiredJournalId(existing, "sketch geometry") : OperandJournalIdOrPlaceholder(existing);
+            string itemId = tagOwned ? RequiredJournalId(item, "sketch geometry") : OperandJournalIdOrPlaceholder(item);
+            if (!String.Equals(existingId, itemId, StringComparison.Ordinal))
                 throw new M2ModelException("UNSUPPORTED_MODEL", "geometry Tag resolves to inconsistent JournalIdentifiers");
             return;
         }
@@ -12140,13 +12344,13 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
     private static string GeometryReference(Sketch.ConstraintGeometry geometry)
     {
         if (geometry.Geometry == null) throw new M2ModelException("UNSUPPORTED_MODEL", "constraint geometry operand is null");
-        return RequiredJournalId(geometry.Geometry, "constraint geometry") + ":" + geometry.PointType.ToString();
+        return OperandJournalIdOrPlaceholder(geometry.Geometry) + ":" + geometry.PointType.ToString();
     }
 
     private static string DimensionReference(Sketch.DimensionGeometry geometry)
     {
         if (geometry.Geometry == null) throw new M2ModelException("UNSUPPORTED_MODEL", "dimension geometry operand is null");
-        return RequiredJournalId(geometry.Geometry, "dimension geometry") + ":" + geometry.AssocType.ToString();
+        return OperandJournalIdOrPlaceholder(geometry.Geometry) + ":" + geometry.AssocType.ToString();
     }
 
     private static List<object> Point(Point3d point)

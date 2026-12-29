@@ -450,6 +450,7 @@ public sealed partial class M2OpenModelAdapter
         Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
         foreach (Feature f in part.Features) {
             if (!(f is BooleanFeature) || String.Equals(f.JournalIdentifier, excluded, StringComparison.Ordinal)) continue;
+            if (f.HasUserAttribute(M7BooleanAttribute, NXObject.AttributeType.String, -1)) continue;
             Dictionary<string, object> raw;
             try { raw = V2BooleanFactory.Read(part, f); }
             catch (V2BooleanBuilderCleanupException ex) { throw M3AnalysisStateUnknown("existing Boolean builder cleanup failed", ex); }

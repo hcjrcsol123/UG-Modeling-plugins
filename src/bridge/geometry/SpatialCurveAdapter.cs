@@ -25,6 +25,8 @@ public sealed partial class M2OpenModelAdapter
         {
             if(curve==null)throw new M2ModelException("MODEL_READ_FAILED","null part curve");
             if(sketchTags.Contains(curve.Tag.ToString()))continue;
+            // M7 helical groove owns its blanked guide splines and section lines.
+            if(curve.HasUserAttribute(M7HelperAttribute, NXObject.AttributeType.String, -1))continue;
             string id=RequiredJournalId(curve,"spatial curve");
             if(!ids.Add(id))throw new M2ModelException("MODEL_READ_FAILED","spatial curve JournalIdentifier is ambiguous");
             List<object> records=BuildSketchGeometry(new NXObject[]{curve},"mm");

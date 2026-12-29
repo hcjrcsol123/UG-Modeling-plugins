@@ -244,10 +244,60 @@ namespace M2NxBridge
             double[] negW = new double[] { -w[0], -w[1], -w[2] };
             uf.Modl.AskExtreme(tag, w, u, v, out maxEntity, maxPt);
             uf.Modl.AskExtreme(tag, negW, v, u, out minEntity, minPt);
+            for (int i = 0; i < 3; i++)
+            {
+                if (!Read.IsFinite(minPt[i]) || !Read.IsFinite(maxPt[i]))
+                    throw new M2ModelException("MODEL_READ_FAILED", "Non-finite extreme coordinates along thread axis.");
+            }
             minW = Dot(Sub(minPt, origin), w);
             maxW = Dot(Sub(maxPt, origin), w);
-            if (!Read.IsFinite(minW) || !Read.IsFinite(maxW))
-                throw new M2ModelException("MODEL_READ_FAILED", "Non-finite axial bounds along thread axis.");
+            if (!Read.IsFinite(minW) || !Read.IsFinite(maxW) || minW > maxW + Tol)
+                throw new M2ModelException("MODEL_READ_FAILED", "Non-finite or invalid axial bounds along thread axis.");
+            if (minW > maxW)
+            {
+                double tmp = minW;
+                minW = maxW;
+                maxW = tmp;
+            }
+        }
+
+        private static void BodyAxialBounds(UFSession uf, Body target, double[] origin,
+            double[] u, double[] v, double[] w, out double minW, out double maxW)
+        {
+            if (target == null)
+                throw new M2ModelException("MODEL_READ_FAILED", "Target body is required for axial bounds.");
+            Face[] faces = target.GetFaces();
+            if (faces == null || faces.Length == 0)
+                throw new M2ModelException("MODEL_READ_FAILED", "Target body has no faces for axial bounds.");
+            bool found = false;
+            minW = 0.0;
+            maxW = 0.0;
+            for (int i = 0; i < faces.Length; i++)
+            {
+                Face face = faces[i];
+                if (face == null) continue;
+                double fMin, fMax;
+                AxialBounds(uf, face.Tag, origin, u, v, w, out fMin, out fMax);
+                if (!found)
+                {
+                    minW = fMin;
+                    maxW = fMax;
+                    found = true;
+                }
+                else
+                {
+                    if (fMin < minW) minW = fMin;
+                    if (fMax > maxW) maxW = fMax;
+                }
+            }
+            if (!found || !Read.IsFinite(minW) || !Read.IsFinite(maxW) || minW > maxW + Tol)
+                throw new M2ModelException("MODEL_READ_FAILED", "Non-finite or empty axial bounds along thread axis.");
+            if (minW > maxW)
+            {
+                double tmp = minW;
+                minW = maxW;
+                maxW = tmp;
+            }
         }
 
         internal static void CheckValue(double v, string field, bool positive)
@@ -337,7 +387,7 @@ namespace M2NxBridge
             if (cylinders.Count != 1 || caps.Count != 1)
                 throw new M2ModelException("AMBIGUOUS_THREAD_FACES", "Expected one coaxial cylinder and one planar start face.");
             double bodyMin, bodyMax;
-            AxialBounds(uf, target.Tag, origin, u, v, w, out bodyMin, out bodyMax);
+            BodyAxialBounds(uf, target, origin, u, v, w, out bodyMin, out bodyMax);
             if (low < bodyMin - Tol || high > bodyMax + Tol)
                 throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "Thread extends outside the target.");
             double min, max;

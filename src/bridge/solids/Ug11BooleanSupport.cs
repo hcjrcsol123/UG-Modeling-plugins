@@ -11,6 +11,7 @@ internal static class Ug11BooleanSupport
     internal const double MachineEpsilon = 2.2204460492503131e-16;
     internal const double BoundedRoundoffMultiplier = 64.0;
     private const int MaxDetailedRoundoffDifferences = 512;
+    private const string HelicalBooleanAttribute = "M7_NATIVE_HELICAL_BOOLEAN";
 
     internal static bool BooleanMeasureValueEqual(double expected, double actual, bool allowBoundedRoundoff)
     {
@@ -623,6 +624,8 @@ internal static class Ug11BooleanSupport
         foreach (Feature feature in features)
         {
             if (feature == null || !(feature is BooleanFeature)) continue;
+            if (feature.HasUserAttribute(HelicalBooleanAttribute, NXObject.AttributeType.String, -1))
+                continue;
             string currentId = feature.JournalIdentifier;
             if (!String.IsNullOrEmpty(excludedFeatureId) &&
                 String.Equals(currentId, excludedFeatureId, StringComparison.Ordinal))

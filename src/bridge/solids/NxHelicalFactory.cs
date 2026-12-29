@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using NXOpen;
 using NXOpen.Features;
+using NXOpen.GeometricUtilities;
 using NXOpen.UF;
 using NxSketchMcp.M2;
 
@@ -29,6 +30,29 @@ public sealed partial class M2OpenModelAdapter
         internal Curve[] Guides;
         internal Line[] Section;
         internal Dictionary<string, object> DefinitionAfter;
+    }
+
+    private sealed class M7SweptSectionReadback
+    {
+        internal List<Tag> CurveTags;
+        internal List<Dictionary<string, object>> CurveDefinitions;
+    }
+
+    private sealed class M7SweptReadback
+    {
+        internal AlignmentMethodBuilder.Type AlignmentEnum;
+        internal OrientationMethodBuilder.OrientationOptions OrientationEnum;
+        internal ScalingMethodBuilder.ScalingOptions ScalingEnum;
+        internal double ScaleFactor;
+#pragma warning disable 0618
+        internal SweptBuilder.InterpolationOptions InterpolationEnum;
+#pragma warning restore 0618
+        internal FeatureOptions.BodyStyle BodyTypeEnum;
+        internal double G0Tolerance;
+        internal double G1Tolerance;
+        internal int SpineSectionCount;
+        internal List<M7SweptSectionReadback> Guides;
+        internal List<M7SweptSectionReadback> Sections;
     }
 
     public M3PlanSnapshot PrepareThread(M2ModelBinding binding, M7ThreadRequest request)
@@ -101,7 +125,7 @@ public sealed partial class M2OpenModelAdapter
         double[] u, v, w;
         M7BuildAxisFrame(clone.Axis, clone.AxisDirection, out u, out v, out w);
         double bodyMinW, bodyMaxW;
-        M7AxialBounds(UFSession.GetUFSession(), plan.Common.TargetBody.Tag, clone.AxisOriginMm, u, v, w, out bodyMinW, out bodyMaxW);
+        M7BodyAxialBounds(UFSession.GetUFSession(), plan.Common.TargetBody, clone.AxisOriginMm, u, v, w, out bodyMinW, out bodyMaxW);
         double width = M7HalfWidth(clone, clone.OuterDiameterMm / 2);
         if (clone.StartMm + width < bodyMinW ||
             clone.StartMm + clone.LengthMm - width > bodyMaxW)
@@ -270,10 +294,63 @@ public sealed partial class M2OpenModelAdapter
         double[] negW = new double[] { -w[0], -w[1], -w[2] };
         uf.Modl.AskExtreme(objTag, w, u, v, out maxSubent, maxPt);
         uf.Modl.AskExtreme(objTag, negW, v, u, out minSubent, minPt);
+        for (int i = 0; i < 3; i++)
+        {
+            if (Double.IsNaN(minPt[i]) || Double.IsInfinity(minPt[i]) ||
+                Double.IsNaN(maxPt[i]) || Double.IsInfinity(maxPt[i]))
+                throw new M2ModelException("MODEL_READ_FAILED", "non-finite axial bounds along helical axis");
+        }
         minW = (minPt[0] - origin[0]) * w[0] + (minPt[1] - origin[1]) * w[1] + (minPt[2] - origin[2]) * w[2];
         maxW = (maxPt[0] - origin[0]) * w[0] + (maxPt[1] - origin[1]) * w[1] + (maxPt[2] - origin[2]) * w[2];
-        if (Double.IsNaN(minW) || Double.IsInfinity(minW) || Double.IsNaN(maxW) || Double.IsInfinity(maxW))
-            throw new M2ModelException("MODEL_READ_FAILED", "non-finite axial bounds along helical axis");
+        if (Double.IsNaN(minW) || Double.IsInfinity(minW) ||
+            Double.IsNaN(maxW) || Double.IsInfinity(maxW) || minW > maxW + M7ToleranceMm)
+            throw new M2ModelException("MODEL_READ_FAILED", "non-finite or inverted axial bounds along helical axis");
+        if (minW > maxW)
+        {
+            double tmp = minW;
+            minW = maxW;
+            maxW = tmp;
+        }
+    }
+
+    private static void M7BodyAxialBounds(UFSession uf, Body target, double[] origin,
+        double[] u, double[] v, double[] w, out double minW, out double maxW)
+    {
+        if (target == null)
+            throw new M2ModelException("MODEL_READ_FAILED", "target body is required for axial bounds");
+        Face[] faces = target.GetFaces();
+        if (faces == null || faces.Length == 0)
+            throw new M2ModelException("MODEL_READ_FAILED", "target body has no faces for axial bounds");
+        bool found = false;
+        minW = 0.0;
+        maxW = 0.0;
+        for (int i = 0; i < faces.Length; i++)
+        {
+            Face face = faces[i];
+            if (face == null) continue;
+            double fMin, fMax;
+            M7AxialBounds(uf, face.Tag, origin, u, v, w, out fMin, out fMax);
+            if (!found)
+            {
+                minW = fMin;
+                maxW = fMax;
+                found = true;
+            }
+            else
+            {
+                if (fMin < minW) minW = fMin;
+                if (fMax > maxW) maxW = fMax;
+            }
+        }
+        if (!found || Double.IsNaN(minW) || Double.IsInfinity(minW) ||
+            Double.IsNaN(maxW) || Double.IsInfinity(maxW) || minW > maxW + M7ToleranceMm)
+            throw new M2ModelException("MODEL_READ_FAILED", "non-finite or empty axial bounds along helical axis");
+        if (minW > maxW)
+        {
+            double tmp = minW;
+            minW = maxW;
+            maxW = tmp;
+        }
     }
 
     private static bool M7IsPointOnAxis(double[] point, double[] origin, double[] w)
@@ -325,7 +402,7 @@ public sealed partial class M2OpenModelAdapter
         double maxRel = Math.Max(startRel, endRel);
         double originOffset = Dot3(r.AxisOriginMm, w);
         List<Face> cylinders = new List<Face>(); List<Face> starts = new List<Face>();
-        double startNormal = 0;
+        double cylinderAxisAligned = 0;
         foreach (Face face in plan.Common.TargetBody.GetFaces())
         {
             int type, normal; double radius, radData;
@@ -342,7 +419,10 @@ public sealed partial class M2OpenModelAdapter
                     double faceMinW, faceMaxW;
                     M7AxialBounds(uf, face.Tag, r.AxisOriginMm, u, v, w, out faceMinW, out faceMaxW);
                     if (minRel < faceMaxW + M7ToleranceMm && maxRel > faceMinW - M7ToleranceMm)
+                    {
                         cylinders.Add(face);
+                        cylinderAxisAligned = aligned;
+                    }
                 }
             }
             else if (type == UFConstants.UF_MODL_PLANAR_FACE)
@@ -351,14 +431,14 @@ public sealed partial class M2OpenModelAdapter
                     (p[1] - r.AxisOriginMm[1]) * w[1] + (p[2] - r.AxisOriginMm[2]) * w[2];
                 if (Math.Abs(planeRel - startRel) <= M7ToleranceMm)
                 {
-                    starts.Add(face); startNormal = aligned;
+                    starts.Add(face);
                 }
             }
         }
         if (cylinders.Count != 1 || starts.Count != 1)
             throw new M2ModelException("AMBIGUOUS_THREAD_FACES", "thread requires exactly one matching coaxial cylinder and one planar start face");
         double bodyMinW, bodyMaxW;
-        M7AxialBounds(uf, plan.Common.TargetBody.Tag, r.AxisOriginMm, u, v, w, out bodyMinW, out bodyMaxW);
+        M7BodyAxialBounds(uf, plan.Common.TargetBody, r.AxisOriginMm, u, v, w, out bodyMinW, out bodyMaxW);
         if (minRel < bodyMinW - M7ToleranceMm || maxRel > bodyMaxW + M7ToleranceMm)
             throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "thread extent lies outside the explicit target body");
         double cylMinW, cylMaxW;
@@ -404,8 +484,11 @@ public sealed partial class M2OpenModelAdapter
             { "cylinder_covers_full_interval", cylinderCovers }, { "conical_start_lead_id", leadCone == null ? null : RequiredJournalId(leadCone, "thread lead cone") },
             { "conical_start_lead_native_geometry", leadCone == null ? null : M7FaceDefinition(leadCone) } };
         plan.Cylinder = cylinders[0]; plan.StartFace = starts[0];
-        // Native default proceeds into the solid, opposite the planar face normal.
-        plan.Reverse = (r.Direction == "positive" ? 1 : -1) * startNormal > 0;
+        // On NX2506, ThreadBuilder's unreversed default thread axis follows the
+        // cylindrical face axis returned by UF_MODL_ask_face_data (cyl.dir),
+        // regardless of the planar start-face normal/norm_dir. Reverse iff the
+        // requested thread direction opposes cyl.dir.
+        plan.Reverse = (r.Direction == "positive" ? 1 : -1) * cylinderAxisAligned < 0;
     }
     private static bool M7FacesShareEdge(Face first, Face second)
     {
@@ -499,7 +582,6 @@ public sealed partial class M2OpenModelAdapter
                 M7Point(r.AxisOriginMm, u, v, w, r.StartMm + (r.Direction == "positive" ? 1 : -1) * r.LengthMm / 2, r.MajorDiameterMm / 2, 0));
             builder.StartObject.SetValue(plan.StartFace, work.ModelingViews.WorkView,
                 M7Point(r.AxisOriginMm, u, v, w, r.StartMm, (r.MajorDiameterMm + r.MinorDiameterMm) / 4, 0));
-            if (builder.IsInternalThread) throw new M2ModelException("THREAD_MODE_MISMATCH", "native cylinder selection resulted in an internal thread");
             builder.ShaftPreference = ThreadBuilder.ShaftSizePreference.MajorDiameter;
             builder.ShaftDiameterExp.RightHandSide = NumberText(r.MajorDiameterMm);
             builder.MajorDiameterExp.RightHandSide = NumberText(r.MajorDiameterMm); builder.MinorDiameterExp.RightHandSide = NumberText(r.MinorDiameterMm);
@@ -510,6 +592,21 @@ public sealed partial class M2OpenModelAdapter
             plan.Common.Feature.SetName(String.IsNullOrEmpty(r.FeatureName) ? "M7_external_single_start_thread" : r.FeatureName);
         }
         finally { builder.Destroy(); }
+        // On NX2506, reading builder.IsInternalThread before CommitFeature() throws
+        // NXException ("Invalid pointer in internal object"). Verify post-commit via
+        // a dedicated readback builder so internal-thread selections still reject
+        // with THREAD_MODE_MISMATCH and roll back cleanly.
+        NXOpen.Features.Thread createdThread = plan.Common.Feature as NXOpen.Features.Thread;
+        if (createdThread == null)
+            throw new M2ModelException("THREAD_MODE_MISMATCH", "native thread commit did not return a Thread feature");
+        bool isInternal = ReadWithUndoMark(work, delegate
+        {
+            ThreadBuilder readback = work.Features.CreateThreadBuilder(createdThread);
+            try { return readback.IsInternalThread; }
+            finally { readback.Destroy(); }
+        });
+        if (isInternal)
+            throw new M2ModelException("THREAD_MODE_MISMATCH", "native cylinder selection resulted in an internal thread");
     }
 
     private static Point3d M7Point(double[] origin, double[] u, double[] v, double[] w, double axial, double radius, double theta)
@@ -663,36 +760,69 @@ public sealed partial class M2OpenModelAdapter
         {
             M7ThreadRequest r = plan.Thread; NXOpen.Features.Thread thread = plan.Common.Feature as NXOpen.Features.Thread;
             if (thread == null) return false;
-            ThreadBuilder builder = work.Features.CreateThreadBuilder(thread);
-            try
+            Dictionary<string, object> threadEvidence = new Dictionary<string, object>(StringComparer.Ordinal);
+            bool matches = ReadWithUndoMark(work, delegate
             {
-                Face cylinder = builder.CylindricalFace.Value as Face, start = builder.StartObject.Value as Face;
-                bool faces = cylinder != null && start != null && cylinder.Tag == plan.Cylinder.Tag && start.Tag == plan.StartFace.Tag &&
-                    cylinder.GetBody().Tag == plan.Common.TargetBody.Tag && start.GetBody().Tag == plan.Common.TargetBody.Tag;
-                bool matches = faces && !builder.IsInternalThread && builder.ThreadInput == ThreadBuilder.Input.Manual &&
-                    builder.ThreadType == ThreadBuilder.Type.Detailed && builder.NumStarts == 1 && builder.ThreadLimit == ThreadBuilder.LimitOption.Value &&
-                    builder.ThreadHandedness == (r.Handedness == "right" ? ThreadBuilder.Handedness.RightHand : ThreadBuilder.Handedness.LeftHand) &&
-                    builder.ReverseThreadDirection == plan.Reverse && builder.ShaftPreference == ThreadBuilder.ShaftSizePreference.MajorDiameter &&
-                    M7Near(builder.MajorDiameterExp.Value, r.MajorDiameterMm) && M7Near(builder.MinorDiameterExp.Value, r.MinorDiameterMm) &&
-                    M7Near(builder.ShaftDiameterExp.Value, r.MajorDiameterMm) && M7Near(builder.PitchExp.Value, r.PitchMm) &&
-                    M7Near(builder.AngleExp.Value, 60) && M7Near(builder.ThreadLength.Value, r.LengthMm);
-                evidence.Add("native_definition", M7ThreadDefinition(builder)); evidence.Add("selected_face_associations_match", faces);
-                evidence.Add("prepared_axial_coverage", plan.ThreadCoverage);
-                return matches;
-            }
-            finally { builder.Destroy(); }
+                ThreadBuilder builder = work.Features.CreateThreadBuilder(thread);
+                try
+                {
+                    Face cylinder = builder.CylindricalFace.Value as Face, start = builder.StartObject.Value as Face;
+                    bool faces = cylinder != null && start != null && cylinder.Tag == plan.Cylinder.Tag && start.Tag == plan.StartFace.Tag &&
+                        cylinder.GetBody().Tag == plan.Common.TargetBody.Tag && start.GetBody().Tag == plan.Common.TargetBody.Tag;
+                    bool ok = faces && !builder.IsInternalThread && builder.ThreadInput == ThreadBuilder.Input.Manual &&
+                        builder.ThreadType == ThreadBuilder.Type.Detailed && builder.NumStarts == 1 && builder.ThreadLimit == ThreadBuilder.LimitOption.Value &&
+                        builder.ThreadHandedness == (r.Handedness == "right" ? ThreadBuilder.Handedness.RightHand : ThreadBuilder.Handedness.LeftHand) &&
+                        builder.ReverseThreadDirection == plan.Reverse && builder.ShaftPreference == ThreadBuilder.ShaftSizePreference.MajorDiameter &&
+                        M7Near(builder.MajorDiameterExp.Value, r.MajorDiameterMm) && M7Near(builder.MinorDiameterExp.Value, r.MinorDiameterMm) &&
+                        M7Near(builder.ShaftDiameterExp.Value, r.MajorDiameterMm) && M7Near(builder.PitchExp.Value, r.PitchMm) &&
+                        M7Near(builder.AngleExp.Value, 60) && M7Near(builder.ThreadLength.Value, r.LengthMm);
+                    threadEvidence.Add("native_definition", M7ThreadDefinition(builder));
+                    threadEvidence.Add("selected_face_associations_match", faces);
+                    threadEvidence.Add("prepared_axial_coverage", plan.ThreadCoverage);
+                    return ok;
+                }
+                finally { builder.Destroy(); }
+            });
+            evidence = threadEvidence;
+            return matches;
         }
         M7HelicalGrooveRequest g = plan.Groove; UFSession uf = UFSession.GetUFSession();
-        StringList guides, section, spine; MethodList orientation, scaling; int alignment, interpolation, bodyType;
-        double[] tolerances = new double[3]; uf.Modl.AskSweep(plan.Sweep.Tag, out guides, out section, out spine, out orientation, out scaling,
-            out alignment, out interpolation, out bodyType, tolerances);
-        bool result = guides.num == 3 && guides.id != null && guides.id.Length == 3 && section.num == 1 && section.id != null && section.id.Length == 4 &&
-            spine.num == 0 && bodyType == 1 && alignment == 1 && interpolation == 2 && orientation.method == 4 && scaling.method == 1 &&
-            M7Near(scaling.value[0], 1) && M7Near(tolerances[0], .001) && M7Near(tolerances[1], .05) && M7Near(tolerances[2], .001);
+        M7SweptReadback swept = M7ReadSweptData(work, plan.Sweep);
+        HashSet<Tag> guideTags = new HashSet<Tag>();
+        bool guidesSingleElement = swept.Guides != null && swept.Guides.Count == 3;
+        if (guidesSingleElement)
+        {
+            for (int i = 0; i < swept.Guides.Count; i++)
+            {
+                if (swept.Guides[i].CurveTags == null || swept.Guides[i].CurveTags.Count != 1)
+                {
+                    guidesSingleElement = false;
+                    break;
+                }
+                guideTags.Add(swept.Guides[i].CurveTags[0]);
+            }
+        }
+        HashSet<Tag> sectionTags = new HashSet<Tag>();
+        bool sectionFourElements = swept.Sections != null && swept.Sections.Count == 1 &&
+            swept.Sections[0].CurveTags != null && swept.Sections[0].CurveTags.Count == 4;
+        if (sectionFourElements)
+        {
+            for (int i = 0; i < swept.Sections[0].CurveTags.Count; i++)
+                sectionTags.Add(swept.Sections[0].CurveTags[i]);
+        }
+        bool result = guidesSingleElement && guideTags.Count == 3 && sectionFourElements && sectionTags.Count == 4 &&
+            swept.SpineSectionCount == 0 && swept.BodyTypeEnum == FeatureOptions.BodyStyle.Solid &&
+            swept.AlignmentEnum == AlignmentMethodBuilder.Type.Parameter &&
+#pragma warning disable 0618
+            swept.InterpolationEnum == SweptBuilder.InterpolationOptions.Linear &&
+#pragma warning restore 0618
+            swept.OrientationEnum == OrientationMethodBuilder.OrientationOptions.Fixed &&
+            swept.ScalingEnum == ScalingMethodBuilder.ScalingOptions.Constant &&
+            M7Near(swept.ScaleFactor, 1.0) && M7Near(swept.G0Tolerance, 0.001) && M7Near(swept.G1Tolerance, 0.05);
         double[,] vertices = M7Vertices(g); List<object> curveEvidence = new List<object>();
         for (int i = 0; i < 3; i++)
         {
-            bool associated = guides.id != null && guides.id.Length > i && guides.id[i] == plan.Guides[i].Tag;
+            bool associated = guideTags.Contains(plan.Guides[i].Tag);
             int degree, periodic, count; UFCurve.PtSlopeCrvatr[] points; double[] parameters;
             uf.Curve.AskSplineThruPts(plan.Guides[i].Tag, out degree, out periodic, out count, out points, out parameters);
             UFCurve.PtSlopeCrvatr[] expected = M7GuidePoints(g, vertices[i, 0], vertices[i, 1]);
@@ -707,7 +837,7 @@ public sealed partial class M2OpenModelAdapter
         {
             int j = (i + 1) % 4; Point3d start = M7Point(g.AxisOriginMm, u, v, w, vertices[i, 0], vertices[i, 1], g.PhaseDeg * Math.PI / 180);
             Point3d end = M7Point(g.AxisOriginMm, u, v, w, vertices[j, 0], vertices[j, 1], g.PhaseDeg * Math.PI / 180);
-            result = result && section.id.Length > i && section.id[i] == plan.Section[i].Tag && M7PointsNear(plan.Section[i].StartPoint, start) && M7PointsNear(plan.Section[i].EndPoint, end);
+            result = result && sectionTags.Contains(plan.Section[i].Tag) && M7PointsNear(plan.Section[i].StartPoint, start) && M7PointsNear(plan.Section[i].EndPoint, end);
         }
         FeatureSigns sign; Tag target, tool; bool retainTarget, retainTool;
         uf.Modl.AskBooleanWithRetainedOptions(plan.Common.Feature.Tag, out sign, out target, out tool, out retainTarget, out retainTool);
@@ -715,7 +845,7 @@ public sealed partial class M2OpenModelAdapter
         result = result && sign == FeatureSigns.Negative && target == plan.Common.TargetBody.Tag && !retainTarget && !retainTool && sweepParent;
         evidence.Add("guide_geometry", curveEvidence); evidence.Add("sweep_parent_association", sweepParent);
         evidence.Add("explicit_boolean_target_match", target == plan.Common.TargetBody.Tag); evidence.Add("native_subtract_sign", sign.ToString());
-        evidence.Add("sweep_definition", CaptureM7FeatureDefinition(work, plan.Sweep));
+        evidence.Add("sweep_definition", M7BuildSweptDefinitionRecord(plan.Sweep, swept));
         return result;
     }
     private static bool M7Near(double first, double second) { return Math.Abs(first - second) <= 1e-6; }
@@ -767,30 +897,180 @@ public sealed partial class M2OpenModelAdapter
             {
                 Dictionary<string, object> helper = M7CurveDefinition(curve);
                 helper.Add("definition_kind", "helical_helper_curve");
+                helper.Add("helper_role", curve.GetStringUserAttribute(M7HelperAttribute, -1));
                 helper.Add("blanked", curve.IsBlanked);
                 definitions.Add((Dictionary<string, object>)M7NormalizeNativeValue(helper));
             }
-        SortRecords(definitions, "journal_id", "native helical feature");
+        M7SortRecordsCanonical(definitions);
         return ToObjectList(definitions);
+    }
+    private static void M7SortRecordsCanonical(List<Dictionary<string, object>> records)
+    {
+        records.Sort(delegate(Dictionary<string, object> left, Dictionary<string, object> right)
+        {
+            return StringComparer.Ordinal.Compare(M2Json.CanonicalText(left), M2Json.CanonicalText(right));
+        });
+    }
+    private static List<M7SweptSectionReadback> M7ReadSectionList(SectionList list)
+    {
+        List<M7SweptSectionReadback> result = new List<M7SweptSectionReadback>();
+        Section[] sections = list == null ? null : list.GetContents();
+        if (sections == null) return result;
+        for (int i = 0; i < sections.Length; i++)
+        {
+            Section sec = sections[i];
+            if (sec == null) continue;
+            M7SweptSectionReadback item = new M7SweptSectionReadback {
+                CurveTags = new List<Tag>(),
+                CurveDefinitions = new List<Dictionary<string, object>>()
+            };
+            SectionData[] data;
+            sec.GetSectionData(out data);
+            try
+            {
+                if (data != null)
+                {
+                    for (int j = 0; j < data.Length; j++)
+                    {
+                        SectionData entry = data[j];
+                        if (entry == null) continue;
+                        SectionElementData[] elements;
+                        entry.GetSectionElementsData(out elements);
+                        try
+                        {
+                            if (elements == null) continue;
+                            for (int k = 0; k < elements.Length; k++)
+                            {
+                                SectionElementData element = elements[k];
+                                if (element == null) continue;
+                                DisplayableObject selected, startConnector, endConnector;
+                                Point3d startPoint, endPoint;
+                                element.GetSectionElementData1(out selected, out startConnector, out startPoint, out endConnector, out endPoint);
+                                if (selected == null)
+                                    throw new M2ModelException("MODEL_READ_FAILED", "sweep section element has no selected curve");
+                                item.CurveTags.Add(selected.Tag);
+                                item.CurveDefinitions.Add((Dictionary<string, object>)M7NormalizeNativeValue(M7CurveDefinition(selected)));
+                            }
+                        }
+                        finally
+                        {
+                            if (elements != null)
+                                for (int k = 0; k < elements.Length; k++)
+                                    if (elements[k] != null) elements[k].Dispose();
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                if (data != null)
+                    for (int j = 0; j < data.Length; j++)
+                        if (data[j] != null) data[j].Dispose();
+            }
+            M7SortRecordsCanonical(item.CurveDefinitions);
+            result.Add(item);
+        }
+        return result;
+    }
+    private static M7SweptReadback M7ReadSweptData(Part work, Feature feature)
+    {
+        Swept swept = feature as Swept;
+        if (swept == null)
+            throw new M2ModelException("MODEL_READ_FAILED", "native sweep feature is not an NXOpen.Features.Swept instance");
+        // On NX2506, UFModl.AskSweep crashes during managed marshaling (jam_managed_utils.c).
+        // Inspect the Swept feature via CreateSweptBuilder isolated inside ReadWithUndoMark so
+        // temporary builder state never dirties work.IsModified or leaks objects.
+        return ReadWithUndoMark(work, delegate
+        {
+#pragma warning disable 0618
+            SweptBuilder builder = work.Features.CreateSweptBuilder(swept);
+            if (builder == null)
+                throw new M2ModelException("MODEL_READ_FAILED", "CreateSweptBuilder returned null for native sweep feature");
+            try
+            {
+                int spineCount = 0;
+                if (builder.Spine != null)
+                {
+                    SectionData[] spineData;
+                    builder.Spine.GetSectionData(out spineData);
+                    try { spineCount = spineData == null ? 0 : spineData.Length; }
+                    finally
+                    {
+                        if (spineData != null)
+                            for (int i = 0; i < spineData.Length; i++)
+                                if (spineData[i] != null) spineData[i].Dispose();
+                    }
+                }
+                return new M7SweptReadback {
+                    AlignmentEnum = builder.AlignmentMethod.AlignType,
+                    OrientationEnum = builder.OrientationMethod.OrientationOption,
+                    ScalingEnum = builder.ScalingMethod.ScalingOption,
+                    ScaleFactor = builder.ScalingMethod.ScaleFactor,
+                    InterpolationEnum = builder.InterpolationOption,
+                    BodyTypeEnum = builder.BodyPreference.BodyType,
+                    G0Tolerance = builder.G0Tolerance,
+                    G1Tolerance = builder.G1Tolerance,
+                    SpineSectionCount = spineCount,
+                    Guides = M7ReadSectionList(builder.GuideList),
+                    Sections = M7ReadSectionList(builder.SectionList)
+                };
+            }
+            finally { builder.Destroy(); }
+#pragma warning restore 0618
+        });
+    }
+    private static List<object> M7SweptSectionsToRecords(List<M7SweptSectionReadback> sections)
+    {
+        List<object> records = new List<object>();
+        if (sections == null) return records;
+        for (int i = 0; i < sections.Count; i++)
+        {
+            M7SweptSectionReadback item = sections[i];
+            records.Add(new Dictionary<string, object>(StringComparer.Ordinal) {
+                { "element_count", item.CurveDefinitions.Count },
+                { "curve_definitions", ToObjectList(item.CurveDefinitions) }
+            });
+        }
+        return records;
+    }
+    private static Dictionary<string, object> M7BuildSweptDefinitionRecord(Feature feature, M7SweptReadback swept)
+    {
+        Dictionary<string, object> record = new Dictionary<string, object>(StringComparer.Ordinal) {
+            { "journal_id", RequiredJournalId(feature, "native feature") },
+            { "feature_type", feature.FeatureType },
+            { "guide_count", swept.Guides == null ? 0 : swept.Guides.Count },
+            { "section_count", swept.Sections == null ? 0 : swept.Sections.Count },
+            { "spine_section_count", swept.SpineSectionCount },
+            { "guides", M7SweptSectionsToRecords(swept.Guides) },
+            { "sections", M7SweptSectionsToRecords(swept.Sections) },
+            { "alignment", swept.AlignmentEnum.ToString() },
+            { "orientation", swept.OrientationEnum.ToString() },
+            { "scaling", swept.ScalingEnum.ToString() },
+            { "scale_factor", swept.ScaleFactor },
+            { "interpolation", swept.InterpolationEnum.ToString() },
+            { "body_type", swept.BodyTypeEnum.ToString() },
+            { "g0_tolerance", swept.G0Tolerance },
+            { "g1_tolerance", swept.G1Tolerance },
+            { "tolerances", new double[] { swept.G0Tolerance, swept.G1Tolerance } },
+            { "feature_errors", feature.GetFeatureErrorMessages() }
+        };
+        return (Dictionary<string, object>)M7NormalizeNativeValue(record);
     }
     private static Dictionary<string, object> CaptureM7FeatureDefinition(Part work, Feature feature)
     {
+        if (M7IsSweep(feature))
+            return M7BuildSweptDefinitionRecord(feature, M7ReadSweptData(work, feature));
         Dictionary<string, object> record = new Dictionary<string, object> { { "journal_id", RequiredJournalId(feature, "native feature") }, { "feature_type", feature.FeatureType } };
         NXOpen.Features.Thread thread = feature as NXOpen.Features.Thread;
         if (thread != null)
         {
-            ThreadBuilder builder = work.Features.CreateThreadBuilder(thread);
-            try { record.Add("thread", M7ThreadDefinition(builder)); }
-            finally { builder.Destroy(); }
-        }
-        else if (M7IsSweep(feature))
-        {
-            StringList guides, section, spine; MethodList orientation, scaling; int alignment, interpolation, bodyType; double[] tolerance = new double[3];
-            UFSession.GetUFSession().Modl.AskSweep(feature.Tag, out guides, out section, out spine, out orientation, out scaling,
-                out alignment, out interpolation, out bodyType, tolerance);
-            record.Add("guides", M7StringDefinition(guides)); record.Add("section", M7StringDefinition(section)); record.Add("spine", M7StringDefinition(spine));
-            record.Add("orientation", M7MethodDefinition(orientation)); record.Add("scaling", M7MethodDefinition(scaling));
-            record.Add("alignment", alignment); record.Add("interpolation", interpolation); record.Add("body_type", bodyType); record.Add("tolerances", tolerance);
+            Dictionary<string, object> threadDef = ReadWithUndoMark(work, delegate
+            {
+                ThreadBuilder builder = work.Features.CreateThreadBuilder(thread);
+                try { return M7ThreadDefinition(builder); }
+                finally { builder.Destroy(); }
+            });
+            record.Add("thread", threadDef);
         }
         else
         {
@@ -880,27 +1160,11 @@ public sealed partial class M2OpenModelAdapter
         if (obj == null) throw new M2ModelException("MODEL_READ_FAILED", "native association has no NX object identity");
         return RequiredJournalId(obj, "native association");
     }
-    private static Dictionary<string, object> M7MethodDefinition(MethodList method)
-    {
-        List<object> curves = new List<object>(); if (method.s_curve != null) foreach (StringList list in method.s_curve) curves.Add(M7StringDefinition(list));
-        return new Dictionary<string, object> { { "method", method.method }, { "interpolation", method.inter }, { "object_id", M7TagJournalId(method.id) }, { "value", method.value }, { "curves", curves } };
-    }
-    private static Dictionary<string, object> M7StringDefinition(StringList strings)
-    {
-        List<Dictionary<string, object>> curves = new List<Dictionary<string, object>>(); List<object> orderedIds = new List<object>();
-        if (strings.id != null) foreach (Tag tag in strings.id)
-        {
-            NXObject obj = NXOpen.Utilities.NXObjectManager.Get(tag) as NXObject;
-            if (obj == null) throw new M2ModelException("MODEL_READ_FAILED", "sweep curve could not be resolved");
-            string id = RequiredJournalId(obj, "sweep curve"); orderedIds.Add(id);
-            curves.Add(M7CurveDefinition(obj));
-        }
-        SortRecords(curves, "journal_id", "native sweep curve");
-        return new Dictionary<string, object> { { "string_count", strings.num }, { "segment_counts", strings._string }, { "directions", strings.dir }, { "ordered_curve_ids", orderedIds }, { "curve_definitions", ToObjectList(curves) } };
-    }
     private static Dictionary<string, object> M7CurveDefinition(NXObject obj)
     {
-        Dictionary<string, object> record = new Dictionary<string, object> { { "journal_id", RequiredJournalId(obj, "native curve") }, { "object_type", obj.GetType().Name } };
+        // Omit volatile curve JournalIdentifiers (ENTITY ... -> HANDLE R-... across SaveAs/reopen);
+        // curve identity is captured purely by invariant native geometry.
+        Dictionary<string, object> record = new Dictionary<string, object>(StringComparer.Ordinal) { { "object_type", obj.GetType().Name } };
         Line line = obj as Line; Spline spline = obj as Spline;
         if (line != null) { record.Add("start", Point(line.StartPoint)); record.Add("end", Point(line.EndPoint)); }
         else if (spline != null)
@@ -909,10 +1173,10 @@ public sealed partial class M2OpenModelAdapter
             List<object> poles = new List<object>();
             for (int i = 0; i < native.poles.GetLength(0); i++)
             {
-                List<object> pole = new List<object>(); for (int j = 0; j < native.poles.GetLength(1); j++) pole.Add(native.poles[i, j]); poles.Add(pole);
+                List<object> pole = new List<object>(); for (int j = 0; j < native.poles.GetLength(1); j++) pole.Add(NumberText(native.poles[i, j])); poles.Add(pole);
             }
             record.Add("pole_count", native.num_poles); record.Add("order", native.order); record.Add("rational", native.is_rational);
-            record.Add("knots", native.knots); record.Add("poles", poles); record.Add("start_parameter", native.start_param); record.Add("end_parameter", native.end_param);
+            record.Add("knots", NumberTextList(native.knots)); record.Add("poles", poles); record.Add("start_parameter", native.start_param); record.Add("end_parameter", native.end_param);
         }
         else throw new M2ModelException("UNSUPPORTED_MODEL", "native sweep definition readback supports only line and spline curves");
         return record;

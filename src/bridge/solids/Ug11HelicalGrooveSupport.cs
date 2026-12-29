@@ -196,8 +196,53 @@ namespace M2NxBridge
             double[] relMax = new[] { ptMax[0] - origin[0], ptMax[1] - origin[1], ptMax[2] - origin[2] };
             minW = Dot(relMin, w);
             maxW = Dot(relMax, w);
-            if (!Read.IsFinite(minW) || !Read.IsFinite(maxW) || minW > maxW)
+            if (!Read.IsFinite(minW) || !Read.IsFinite(maxW) || minW > maxW + Tol)
                 throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "Target body axial bounds are invalid.");
+            if (minW > maxW)
+            {
+                double tmp = minW;
+                minW = maxW;
+                maxW = tmp;
+            }
+        }
+
+        private static void BodyAxialBounds(UFSession uf, Body target, double[] origin, double[] u, double[] v, double[] w,
+            out double minW, out double maxW)
+        {
+            if (target == null)
+                throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "Target body is required for axial bounds.");
+            Face[] faces = target.GetFaces();
+            if (faces == null || faces.Length == 0)
+                throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "Target body has no faces for axial bounds.");
+            bool found = false;
+            minW = 0.0;
+            maxW = 0.0;
+            for (int i = 0; i < faces.Length; i++)
+            {
+                Face face = faces[i];
+                if (face == null) continue;
+                double fMin, fMax;
+                AxialBounds(uf, face.Tag, origin, u, v, w, out fMin, out fMax);
+                if (!found)
+                {
+                    minW = fMin;
+                    maxW = fMax;
+                    found = true;
+                }
+                else
+                {
+                    if (fMin < minW) minW = fMin;
+                    if (fMax > maxW) maxW = fMax;
+                }
+            }
+            if (!found || !Read.IsFinite(minW) || !Read.IsFinite(maxW) || minW > maxW + Tol)
+                throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "Target body axial bounds are invalid.");
+            if (minW > maxW)
+            {
+                double tmp = minW;
+                minW = maxW;
+                maxW = tmp;
+            }
         }
 
         internal static M7HelicalGrooveRequest Validate(M7HelicalGrooveRequest r)
@@ -261,7 +306,7 @@ namespace M2NxBridge
             double root = r.RootDiameterMm / 2, outer = r.OuterDiameterMm / 2;
             double wRoot = HalfWidth(r, root), wOuter = HalfWidth(r, outer);
             double minW, maxW;
-            AxialBounds(uf, target.Tag, r.AxisOriginMm, u, v, w, out minW, out maxW);
+            BodyAxialBounds(uf, target, r.AxisOriginMm, u, v, w, out minW, out maxW);
             if (r.StartMm + wOuter < minW || r.StartMm + r.LengthMm - wOuter > maxW)
                 throw new M2ModelException("GEOMETRY_OUT_OF_RANGE", "Helical groove travel does not overlap target axial range.");
             return new Ug11HelicalGrooveState {

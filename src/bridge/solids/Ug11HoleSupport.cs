@@ -740,27 +740,74 @@ namespace M2NxBridge
             if (features == null)
                 throw new M2ModelException("MODEL_READ_FAILED", "feature history returned null while capturing holes");
 
+            HashSet<Tag> containedPatternTags = CollectContainedPatternTags(features);
+
             foreach (Feature feature in features)
             {
                 HolePackage hole = feature as HolePackage;
-                if (hole == null || hole.JournalIdentifier == excludeFeatureId) continue;
+                if (hole == null) continue;
+                string holeId = hole.JournalIdentifier;
+                if (String.IsNullOrEmpty(holeId) ||
+                    (!String.IsNullOrEmpty(excludeFeatureId) &&
+                     String.Equals(holeId, excludeFeatureId, StringComparison.Ordinal)))
+                    continue;
 
-                Map actual;
+                bool isNonStandalone = false;
+                try
+                {
+                    if (hole.IsInternal || hole.ContainerFeature != null || containedPatternTags.Contains(hole.Tag))
+                    {
+                        isNonStandalone = true;
+                    }
+                    else
+                    {
+                        Feature[] parents = hole.GetParents();
+                        if (parents == null || parents.Length == 0)
+                            isNonStandalone = true;
+                    }
+                }
+                catch (Exception)
+                {
+                    isNonStandalone = true;
+                }
+                if (isNonStandalone)
+                {
+                    if (records.ContainsKey(holeId))
+                    {
+                        throw new M2ModelException("UNSUPPORTED_HOLE_PRESERVATION",
+                            "existing hole identities are not unique");
+                    }
+                    records.Add(holeId, BuildLightHoleDefinition(hole, "non_standalone_or_derived"));
+                    featureTags[holeId] = hole.Tag.ToString();
+                    continue;
+                }
+
+                Map actual = null;
+                bool readFailed = false;
                 try
                 {
                     actual = Ug11HoleFactory.Read(session, uf, workPart, hole);
                 }
                 catch (Exception ex)
                 {
-                    Exception mapped = TranslateHoleBaselineReadFailure(ex);
-                    if (Object.ReferenceEquals(mapped, ex)) throw;
-                    throw mapped;
+                    if (ex is Ug11HoleBuilderCleanupException ||
+                        ReadSupport.IsUnknownClassError(ex, "M3_ANALYSIS_STATE_UNKNOWN"))
+                    {
+                        throw;
+                    }
+                    readFailed = true;
                 }
 
-                if (actual == null || !Object.Equals(GetValue(actual, "section_association_verified"), true))
+                if (readFailed || actual == null || !Object.Equals(GetValue(actual, "section_association_verified"), true))
                 {
-                    throw new M2ModelException("UNSUPPORTED_HOLE_PRESERVATION",
-                        "existing hole Section point association is not uniquely verified");
+                    if (records.ContainsKey(holeId))
+                    {
+                        throw new M2ModelException("UNSUPPORTED_HOLE_PRESERVATION",
+                            "existing hole identities are not unique");
+                    }
+                    records.Add(holeId, BuildLightHoleDefinition(hole, "manual_or_non_strict_hole"));
+                    featureTags[holeId] = hole.Tag.ToString();
+                    continue;
                 }
 
                 List<string> relationFailures = new List<string>();
@@ -781,8 +828,14 @@ namespace M2NxBridge
                 RequireValue(actual, "direction_method", "Vector", relationFailures);
                 if (relationFailures.Count != 0)
                 {
-                    throw new M2ModelException("UNSUPPORTED_HOLE_PRESERVATION",
-                        "existing hole native frame or point association is inconsistent");
+                    if (records.ContainsKey(holeId))
+                    {
+                        throw new M2ModelException("UNSUPPORTED_HOLE_PRESERVATION",
+                            "existing hole identities are not unique");
+                    }
+                    records.Add(holeId, BuildLightHoleDefinition(hole, "manual_or_non_strict_hole"));
+                    featureTags[holeId] = hole.Tag.ToString();
+                    continue;
                 }
 
                 string id = ReadString(actual, "feature_id");
@@ -802,6 +855,142 @@ namespace M2NxBridge
                 PersistentDefinitions = records,
                 FeatureTags = featureTags
             };
+        }
+
+        private static HashSet<Tag> CollectContainedPatternTags(Feature[] features)
+        {
+            HashSet<Tag> tags = new HashSet<Tag>();
+            if (features == null) return tags;
+            foreach (Feature feature in features)
+            {
+                if (feature == null) continue;
+                try
+                {
+                    Feature[] contained = null;
+                    PatternFeature pattern = feature as PatternFeature;
+                    if (pattern != null)
+                    {
+                        contained = pattern.GetAllContainedFeatures();
+                    }
+                    else
+                    {
+                        InstanceFeature instance = feature as InstanceFeature;
+                        if (instance != null)
+                            contained = instance.GetAllContainedFeatures();
+                    }
+                    if (contained == null) continue;
+                    foreach (Feature item in contained)
+                    {
+                        if (item == null) continue;
+                        try
+                        {
+                            if (item.Tag != Tag.Null)
+                                tags.Add(item.Tag);
+                        }
+                        catch (Exception) { }
+                    }
+                }
+                catch (Exception) { }
+            }
+            return tags;
+        }
+
+        private static Feature[] TryGetParents(Feature feature)
+        {
+            if (feature == null) return null;
+            try
+            {
+                return feature.GetParents();
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static Body[] TryGetHoleBodies(HolePackage hole)
+        {
+            if (hole == null) return new Body[0];
+            try
+            {
+                return SimpleFeatureVerification.GetFeatureBodies(hole);
+            }
+            catch (Exception)
+            {
+                return new Body[0];
+            }
+        }
+
+        private static List<object> CollectSortedJournalIds(IEnumerable<NXObject> objects)
+        {
+            List<string> ids = new List<string>();
+            if (objects != null)
+            {
+                foreach (NXObject item in objects)
+                {
+                    if (item == null) continue;
+                    try
+                    {
+                        string jid = item.JournalIdentifier;
+                        if (!String.IsNullOrEmpty(jid)) ids.Add(jid);
+                    }
+                    catch (Exception) { }
+                }
+            }
+            ids.Sort(StringComparer.Ordinal);
+            return ReadSupport.ObjectStrings(ids);
+        }
+
+        private static Map BuildLightHoleDefinition(HolePackage hole, string category)
+        {
+            string featureType = null;
+            object isInternal = null;
+            bool suppressed = false;
+            string containerFeatureId = null;
+            try { featureType = hole.FeatureType; }
+            catch (Exception) { }
+            try { isInternal = hole.IsInternal; }
+            catch (Exception) { }
+            try { suppressed = hole.Suppressed; }
+            catch (Exception) { }
+            try
+            {
+                NXObject container = hole.ContainerFeature as NXObject;
+                if (container != null && !String.IsNullOrEmpty(container.JournalIdentifier))
+                    containerFeatureId = container.JournalIdentifier;
+            }
+            catch (Exception) { }
+
+            Map light = new Map(StringComparer.Ordinal)
+            {
+                { "snapshot_mode", "light" },
+                { "category", category },
+                { "feature_id", hole.JournalIdentifier },
+                { "feature_type", featureType },
+                { "is_internal", isInternal },
+                { "suppressed", suppressed },
+                { "container_feature_id", containerFeatureId },
+                { "parent_ids", CollectSortedJournalIds(TryGetParents(hole)) },
+                { "body_ids", CollectSortedJournalIds(TryGetHoleBodies(hole)) }
+            };
+
+            try
+            {
+                Point3d[] origins;
+                hole.GetOrigins(out origins);
+                light["origin_count"] = origins == null ? 0 : origins.Length;
+            }
+            catch (Exception) { }
+
+            try
+            {
+                Vector3d[] directions;
+                hole.GetDirections(out directions);
+                light["direction_count"] = directions == null ? 0 : directions.Length;
+            }
+            catch (Exception) { }
+
+            return light;
         }
 
         internal static bool HoleBaselinesEqual(
