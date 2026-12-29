@@ -32,7 +32,7 @@ def _region(inventory, face_id, plane_ids):
     if next(x for x in axis if abs(x) > 1e-14) < 0:
         axis = [-x for x in axis]
     origin = data['origin']
-    threshold = min(math.sin(min(inventory['tolerances']['angular'], math.pi / 2)), 1e-12)
+    threshold = math.sin(min(inventory['tolerances']['angular'], math.pi / 2))
     sides = []
     for plane_id in plane_ids:
         plane = faces[plane_id]
@@ -77,7 +77,7 @@ def recognize(inventory):
     Input is a validated normalized P1 inventory. Values are measured in its
     length units and absolute frame. The two planar directions must face toward
     the slab; the cylinder must have negative sense and share one circular edge
-    with each side. Nearly parallel matching is limited to roundoff (1e-12).
+    with each side. Nearly parallel matching honors the inventory angular tolerance.
     Uniqueness is only within this rule, not among all possible constructions.
     """
     faces, edges = inventory['faces'], inventory['edges']

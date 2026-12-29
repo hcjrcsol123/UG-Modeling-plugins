@@ -15,6 +15,8 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
     private const string V3CompositionConsumed = "NX_SKETCH_MCP_V3_CONSUMED_BY";
     private const string V3CompositionScope = "saved_independent_copy";
     private const string V3CompositionCurrentScope = "current_work_part";
+    private static readonly HashSet<string> CompositionReservedExpressionNames =
+        new HashSet<string>(new[] { "sin", "cos", "tan", "sqrt" }, StringComparer.OrdinalIgnoreCase);
 
     private sealed class V3CompositionPlan
     {
@@ -41,13 +43,8 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         Part part = state.WorkPart;
         Dictionary<string, Feature> known = CompositionFeatures(part);
         bool marked = part.HasUserAttribute(V3CompositionArtifact, NXObject.AttributeType.String, 0);
-        if (!marked && (part.Features.GetFeatures().Length != 0 || part.Bodies.ToArray().Length != 0 ||
-            part.Curves.ToArray().Length != 0 || part.Sketches.ToArray().Length != 0 || part.Expressions.ToArray().Length != 0))
-            throw new M2ModelException("UNSUPPORTED_MODEL", "V3 composition starts on a blank work part");
         double beforeDistance, beforeAngle;
         CompositionReadTolerances(part, out beforeDistance, out beforeAngle);
-        if (marked && !CompositionTolerancesMatch(beforeDistance, beforeAngle))
-            throw new M2ModelException("UNSUPPORTED_MODEL", "marked composition part has unexpected modeling tolerances");
         HashSet<string> ids = new HashSet<string>(known.Keys, StringComparer.Ordinal);
         HashSet<string> live = new HashSet<string>(known.Where(item => CompositionActiveBodies(part, item.Value).Length != 0)
             .Select(item => item.Key), StringComparer.Ordinal);
@@ -63,8 +60,10 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
             {
                 case "expression":
                     string name = CompositionString(step, "name");
-                    if (!Regex.IsMatch(name, @"^v3_[A-Za-z_0-9]{1,90}$") || expressions.Contains(name))
-                        throw CompositionInvalid("duplicate or invalid V3 expression " + name);
+                    if (!Regex.IsMatch(name, @"^[A-Za-z_][A-Za-z0-9_]{0,127}$") ||
+                        CompositionReservedExpressionNames.Contains(name) ||
+                        expressions.Contains(name))
+                        throw CompositionInvalid("duplicate or invalid expression " + name);
                     CompositionFormula(step, "formula", expressions);
                     CompositionUnit(part, step);
                     expressions.Add(name);
@@ -77,25 +76,25 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
                     {
                         var descriptor = CompositionMap(edge);
                         V3SketchConstraintBinding.EdgeSpec geometry = CompositionEdge(descriptor);
-                        if (descriptor.ContainsKey("point_expressions"))
+                        if (descriptor.ContainsKey("point_expressions") && descriptor["point_expressions"] != null)
                             CompositionPointReferences(descriptor, "point_expressions", geometry.Kind == "line" ? 2 :
                                 geometry.Kind == "arc" ? 3 : 0, expressions);
-                        if (descriptor.ContainsKey("pole_expressions"))
+                        if (descriptor.ContainsKey("pole_expressions") && descriptor["pole_expressions"] != null)
                             CompositionPointReferences(descriptor, "pole_expressions", geometry.Poles == null ? 0 :
                                 geometry.Poles.Length, expressions);
-                        if (descriptor.ContainsKey("radius_expression") &&
+                        if (descriptor.ContainsKey("radius_expression") && descriptor["radius_expression"] != null &&
                             (geometry.Kind != "circle" || geometry.Center.X != 0 || geometry.Center.Y != 0 ||
                              !expressions.Contains(CompositionString(descriptor, "radius_expression"))))
                             throw CompositionInvalid("driven circle must be centered at the sketch origin and use a current expression");
                     }
                     CompositionExtent(step, kind);
-                    if (step.ContainsKey("axis_points_expressions"))
+                    if (step.ContainsKey("axis_points_expressions") && step["axis_points_expressions"] != null)
                     {
                         if (kind != "revolve") throw CompositionInvalid("axis points are specific to a revolve");
                         CompositionPointReferences(step, "axis_points_expressions", 2, expressions);
                     }
-                    if (step.ContainsKey("start_formula")) CompositionFormula(step, "start_formula", expressions);
-                    if (step.ContainsKey("end_formula")) CompositionFormula(step, "end_formula", expressions);
+                    if (step.ContainsKey("start_formula") && step["start_formula"] != null) CompositionFormula(step, "start_formula", expressions);
+                    if (step.ContainsKey("end_formula") && step["end_formula"] != null) CompositionFormula(step, "end_formula", expressions);
                     live.Add(id);
                     break;
                 case "prism":
@@ -160,17 +159,12 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         try
         {
             if (!plan.Marked)
-            {
-                double distance = V3CompositionSolids.ModelingDistanceToleranceMm;
-                double angle = V3CompositionSolids.ModelingAngleToleranceDeg;
-                UFSession.GetUFSession().Modl.SetDistanceToleranceOfPart(part.Tag, ref distance);
-                UFSession.GetUFSession().Modl.SetAngleToleranceOfPart(part.Tag, ref angle);
                 part.SetUserAttribute(V3CompositionArtifact, 0, "1", Update.Option.Now);
-            }
             CompositionReadTolerances(part, out currentDistance, out currentAngle);
-            evidence["modeling_tolerances"] = CompositionToleranceEvidence(currentDistance, currentAngle);
-            if (!CompositionTolerancesMatch(currentDistance, currentAngle))
-                throw new InvalidOperationException("part modeling tolerances do not match the composition settings");
+            evidence["modeling_tolerances"] = CompositionToleranceEvidence(
+                currentDistance, currentAngle, plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance);
+            if (!CompositionTolerancesMatch(currentDistance, currentAngle, plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance))
+                throw new InvalidOperationException("part modeling tolerances do not match the baseline settings");
             foreach (Dictionary<string, object> step in plan.Steps)
             {
                 stepId = CompositionString(step, "id");
@@ -197,7 +191,8 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
                     changedBodies.Add(RequiredJournalId(target, "composition target"));
                     if (!retain)
                         foreach (Body tool in tools) changedBodies.Add(RequiredJournalId(tool, "composition tool"));
-                    feature = V3CompositionSolids.Boolean(part, CompositionString(step, "operation"), target, tools, false, retain);
+                    feature = V3CompositionSolids.Boolean(part, CompositionString(step, "operation"), target, tools, false, retain,
+                        plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance);
                     detail["input_feature_ids"] = new[] { RequiredJournalId(source, "composition input") }.Concat(
                         CompositionList(step, "tools").Select(t => RequiredJournalId(features[(string)t], "composition input"))).ToArray();
                     detail["retain_tools"] = retain;
@@ -213,7 +208,8 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
                     feature = V3CompositionSolids.CreatePrism(part, frame.Origin, frame.XAxis, frame.YAxis, sides[0], sides[1], sides[2]);
                 }
                 else
-                    feature = CompositionProfileSolid(part, step, kind, detail);
+                    feature = CompositionProfileSolid(part, step, kind, detail,
+                        plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance);
 
                 NxFeatureNameHelper.Apply(feature, CompositionOptionalFeatureName(step));
                 feature.SetUserAttribute(V3CompositionNode, 0, stepId, Update.Option.Now);
@@ -225,9 +221,11 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
             int updateErrors = state.Session.UpdateManager.DoUpdate(mark);
             evidence["update_error_count"] = updateErrors;
             if (updateErrors != 0) throw new InvalidOperationException("NX update returned errors");
+            SimpleFeatureVerification.RefreshViews(part);
             CompositionReadTolerances(part, out currentDistance, out currentAngle);
-            evidence["modeling_tolerances"] = CompositionToleranceEvidence(currentDistance, currentAngle);
-            if (!CompositionTolerancesMatch(currentDistance, currentAngle))
+            evidence["modeling_tolerances"] = CompositionToleranceEvidence(
+                currentDistance, currentAngle, plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance);
+            if (!CompositionTolerancesMatch(currentDistance, currentAngle, plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance))
                 throw new InvalidOperationException("part modeling tolerances changed during composition");
             SnapshotResult after = Capture(binding, state);
             CompositionPreserved(before.Snapshot, after.Snapshot, sketchGeometry, CaptureGeometryRecords(part, true), changedBodies);
@@ -249,8 +247,10 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         {
             state.Session.UndoToMarkWithStatus(mark, "V3 composition rollback");
             int errors = state.Session.UpdateManager.DoUpdate(mark);
+            SimpleFeatureVerification.RefreshViews(part);
             CompositionReadTolerances(part, out currentDistance, out currentAngle);
-            evidence["rollback_modeling_tolerances"] = CompositionToleranceEvidence(currentDistance, currentAngle);
+            evidence["rollback_modeling_tolerances"] = CompositionToleranceEvidence(
+                currentDistance, currentAngle, plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance);
             bool same = errors == 0 && CompositionSameTolerance(currentDistance, plan.BeforeDistanceTolerance) &&
                 CompositionSameTolerance(currentAngle, plan.BeforeAngleTolerance) &&
                 CanonicalSemanticSnapshot(Capture(binding, state).Snapshot) == plan.Before &&
@@ -284,22 +284,23 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         });
         double distance, angle;
         CompositionReadTolerances(state.WorkPart, out distance, out angle);
-        bool tolerancesMatch = CompositionTolerancesMatch(distance, angle);
+        bool tolerancesMatch = CompositionTolerancesMatch(
+            distance, angle, plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance);
         bool same = idsMatch && tolerancesMatch && CanonicalSemanticSnapshot(Capture(binding, state).Snapshot) == plan.After &&
             CaptureFullGeometry(state.WorkPart) == plan.AfterGeometry;
         var checks = new Dictionary<string, object>();
         foreach (string key in new[] { "bindings", "geometry", "history", "non_target_preservation" })
             checks.Add(key, VerificationCheck(same ? "VERIFIED" : "MISMATCH", new Dictionary<string, object> {
                 { "matches_execute", same }, { "logical_feature_ids_verified", idsMatch },
-                { "modeling_tolerances", CompositionToleranceEvidence(distance, angle) }
+                { "modeling_tolerances", CompositionToleranceEvidence(
+                    distance, angle, plan.BeforeDistanceTolerance, plan.BeforeAngleTolerance) }
             }));
         return new M2PartVerificationResult { Verified = same, RevisionId = binding.RevisionId, Checks = checks };
     }
 
     private static void CompositionReadTolerances(Part part, out double distance, out double angle)
     {
-        UFSession.GetUFSession().Modl.AskDistanceToleranceOfPart(part.Tag, out distance);
-        UFSession.GetUFSession().Modl.AskAngleToleranceOfPart(part.Tag, out angle);
+        V3CompositionSolids.ReadPartModelingTolerances(part, out distance, out angle);
     }
 
     private static bool CompositionSameTolerance(double actual, double expected)
@@ -307,24 +308,26 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         return !Double.IsNaN(actual) && !Double.IsInfinity(actual) && Math.Abs(actual - expected) <= 1e-12;
     }
 
-    private static bool CompositionTolerancesMatch(double distance, double angle)
+    private static bool CompositionTolerancesMatch(double distance, double angle,
+        double expectedDistance, double expectedAngle)
     {
-        return CompositionSameTolerance(distance, V3CompositionSolids.ModelingDistanceToleranceMm) &&
-            CompositionSameTolerance(angle, V3CompositionSolids.ModelingAngleToleranceDeg);
+        return CompositionSameTolerance(distance, expectedDistance) &&
+            CompositionSameTolerance(angle, expectedAngle);
     }
 
-    private static Dictionary<string, object> CompositionToleranceEvidence(double distance, double angle)
+    private static Dictionary<string, object> CompositionToleranceEvidence(double distance, double angle,
+        double expectedDistance, double expectedAngle)
     {
         return new Dictionary<string, object> {
             { "distance_mm", distance }, { "angle_degrees", angle },
-            { "expected_distance_mm", V3CompositionSolids.ModelingDistanceToleranceMm },
-            { "expected_angle_degrees", V3CompositionSolids.ModelingAngleToleranceDeg },
-            { "verified", CompositionTolerancesMatch(distance, angle) }
+            { "expected_distance_mm", expectedDistance },
+            { "expected_angle_degrees", expectedAngle },
+            { "verified", CompositionTolerancesMatch(distance, angle, expectedDistance, expectedAngle) }
         };
     }
 
     private static Feature CompositionProfileSolid(Part part, Dictionary<string, object> step, string kind,
-        Dictionary<string, object> detail)
+        Dictionary<string, object> detail, double distanceToleranceMm, double angleToleranceDeg)
     {
         var frame = CompositionFrame(CompositionMap(step["frame"]));
         var edges = CompositionList(step, "edges").Select(CompositionMap).ToArray();
@@ -332,7 +335,8 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
             frame.XAxis.Z * frame.YAxis.X - frame.XAxis.X * frame.YAxis.Z, frame.XAxis.X * frame.YAxis.Y - frame.XAxis.Y * frame.YAxis.X);
         var curves = new Curve[edges.Length];
         var specs = edges.Select(CompositionEdge).ToArray();
-        var sketchEdges = Enumerable.Range(0, edges.Length).Where(i => !edges[i].ContainsKey("point_expressions") &&
+        var sketchEdges = Enumerable.Range(0, edges.Length).Where(i =>
+            !(edges[i].ContainsKey("point_expressions") && edges[i]["point_expressions"] != null) &&
             !Object.Equals(edges[i].ContainsKey("method") ? edges[i]["method"] : null, "studio")).ToArray();
         var drivenSplines = new List<object>();
         var drivenCurves = new List<object>();
@@ -351,7 +355,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
                 for (int j = 0; j < sketchEdges.Length; j++) curves[sketchEdges[j]] = geometry.Curves[j];
                 foreach (int i in sketchEdges)
                 {
-                    if (!edges[i].ContainsKey("radius_expression")) continue;
+                    if (!(edges[i].ContainsKey("radius_expression") && edges[i]["radius_expression"] != null)) continue;
                     Arc circle = (Arc)curves[i];
                     Expression expression = part.Expressions.ToArray().Single(e => e.Name == CompositionString(edges[i], "radius_expression"));
                     V3SketchConstraintBinding.CircleCenterAtOrigin(sketch, circle);
@@ -380,7 +384,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         for (int i = 0; i < edges.Length; i++)
         {
             if (curves[i] != null) continue;
-            curves[i] = edges[i].ContainsKey("point_expressions")
+            curves[i] = edges[i].ContainsKey("point_expressions") && edges[i]["point_expressions"] != null
                 ? CompositionDrivenEdge(part, frame, specs[i], edges[i], expressions, points, drivenCurves)
                 : CompositionStudioSpline(part, frame, specs[i], edges[i], drivenSplines);
             curves[i].SetUserAttribute(V3SpatialPersistentId, 0,
@@ -389,24 +393,24 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         detail["studio_splines"] = drivenSplines;
         detail["driven_curves"] = drivenCurves;
         Section section = V3SketchConstraintBinding.CreateSection(part, new V3SketchConstraintBinding.ProfileResult { Curves = curves },
-            frame.Origin, 0.0001, 0.0001, V3CompositionSolids.ModelingAngleToleranceDeg);
+            frame.Origin, distanceToleranceMm, distanceToleranceMm, angleToleranceDeg);
         double[] limits = CompositionExtent(step, kind);
-        string startFormula = step.ContainsKey("start_formula") ? (string)step["start_formula"] : null;
-        string endFormula = step.ContainsKey("end_formula") ? (string)step["end_formula"] : null;
+        string startFormula = step.ContainsKey("start_formula") && step["start_formula"] != null ? CompositionString(step, "start_formula") : null;
+        string endFormula = step.ContainsKey("end_formula") && step["end_formula"] != null ? CompositionString(step, "end_formula") : null;
         Feature feature;
         if (kind == "extrude")
             feature = V3CompositionSolids.CreateExtrude(part, section, CompositionDirection(step["direction"]),
-                limits[0], limits[1], startFormula, endFormula);
+                limits[0], limits[1], startFormula, endFormula, distanceToleranceMm, angleToleranceDeg);
         else
         {
-            NXOpen.Point[] axisPoints = step.ContainsKey("axis_points_expressions")
+            NXOpen.Point[] axisPoints = step.ContainsKey("axis_points_expressions") && step["axis_points_expressions"] != null
                 ? CompositionList(step, "axis_points_expressions").Cast<List<object>>().Select(row =>
                     V3SketchConstraintBinding.CreateDrivenPoint(part,
                         row.Cast<string>().Select(name => expressions[name]).ToArray()).Point).ToArray()
                 : new NXOpen.Point[2];
             feature = V3CompositionSolids.CreateRevolve(part, section, CompositionPoint(step["axis_point"]),
                 CompositionDirection(step["axis_direction"]), limits[0], limits[1], startFormula, endFormula,
-                axisPoints[0], axisPoints[1]);
+                axisPoints[0], axisPoints[1], distanceToleranceMm, angleToleranceDeg);
         }
         detail["native_limits"] = V3CompositionSolids.ReadLimits(part, feature);
         return feature;
@@ -496,7 +500,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
         if (spec.Kind != "spline" || spec.Order != 4 || spec.Weights.Any(w => w != 1.0) || spec.ActiveRange != null)
             throw CompositionInvalid("Studio Spline expects the clamped nonrational cubic FIN profile");
         Unit mm = part.UnitCollection.FindObject("MilliMeter");
-        List<object> names = edge.ContainsKey("pole_expressions") ? CompositionList(edge, "pole_expressions") : null;
+        List<object> names = edge.ContainsKey("pole_expressions") && edge["pole_expressions"] != null ? CompositionList(edge, "pole_expressions") : null;
         if (names != null && names.Count != spec.Poles.Length) throw CompositionInvalid("pole expression count does not match basis");
         var coordinates = new Expression[spec.Poles.Length, 3];
         var existing = part.Expressions.ToArray().ToDictionary(e => e.Name, StringComparer.Ordinal);
@@ -710,7 +714,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
 
     private static Unit CompositionUnit(Part part, Dictionary<string, object> step)
     {
-        string unit = step.ContainsKey("unit") ? CompositionString(step, "unit") : "mm";
+        string unit = step.ContainsKey("unit") && step["unit"] != null ? CompositionString(step, "unit") : "mm";
         if (unit == "mm") return part.UnitCollection.FindObject("MilliMeter");
         if (unit == "rad") return part.UnitCollection.FindObject("Radians");
         if (unit == "1") return null;
@@ -801,7 +805,7 @@ public sealed partial class M2OpenModelAdapter : IV3CompositionAdapter
             case "spline":
                 result.Order = Convert.ToInt32(CompositionNumber(edge["order"]));
                 result.Knots = CompositionList(edge, "knots").Select(CompositionNumber).ToArray();
-                if (edge.ContainsKey("active_range")) result.ActiveRange = CompositionVector(edge["active_range"], 2);
+                if (edge.ContainsKey("active_range") && edge["active_range"] != null) result.ActiveRange = CompositionVector(edge["active_range"], 2);
                 double[][] poles = CompositionList(edge, "poles").Select(p => CompositionVector(p, 3)).ToArray();
                 result.Poles = poles.Select(p => new V3SketchConstraintBinding.Point2(p[0], p[1])).ToArray();
                 result.Weights = poles.Select(p => p[2]).ToArray();

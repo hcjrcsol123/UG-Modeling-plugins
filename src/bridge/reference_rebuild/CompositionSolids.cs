@@ -4,6 +4,7 @@ using System.Globalization;
 using NXOpen;
 using NXOpen.Features;
 using NXOpen.GeometricUtilities;
+using NXOpen.UF;
 
 // Narrow native solid operations for the P3 construction route. The caller owns
 // the transaction, section construction, model update, and rollback on failure.
@@ -12,18 +13,34 @@ public static class V3CompositionSolids
     public const double ModelingDistanceToleranceMm = 0.00025;
     public const double ModelingAngleToleranceDeg = 0.01;
 
+    public static void ReadPartModelingTolerances(Part part, out double distanceToleranceMm, out double angleToleranceDeg)
+    {
+        RequirePart(part);
+#if UG11_NATIVE_TRIAL || UG11_DIRECT
+        UFSession.GetUFSession().Modl.AskDistanceTolerance(out distanceToleranceMm);
+        UFSession.GetUFSession().Modl.AskAngleTolerance(out angleToleranceDeg);
+#else
+        UFSession.GetUFSession().Modl.AskDistanceToleranceOfPart(part.Tag, out distanceToleranceMm);
+        UFSession.GetUFSession().Modl.AskAngleToleranceOfPart(part.Tag, out angleToleranceDeg);
+#endif
+        if (!IsPositiveFinite(distanceToleranceMm) || !IsPositiveFinite(angleToleranceDeg))
+            throw new InvalidOperationException("Part modeling tolerances must be finite and positive.");
+    }
+
     public static Feature CreateExtrude(Part part, Section section, Vector3d direction,
-        double startMm, double endMm, string startFormula = null, string endFormula = null)
+        double startMm, double endMm, string startFormula = null, string endFormula = null,
+        double? distanceToleranceMm = null, double? angleToleranceDeg = null)
     {
         RequirePart(part); RequireInterval(startMm, endMm, "extrusion");
+        double distTol, angleTol;
+        ResolveTolerances(part, distanceToleranceMm, angleToleranceDeg, out distTol, out angleTol);
         Vector3d unit = Unit(direction);
         HashSet<Tag> inputs = SectionInputs(section);
         Direction d = part.Directions.CreateDirection(new Point3d(0, 0, 0), unit, SmartObject.UpdateOption.WithinModeling);
         Feature feature; ExtrudeBuilder b = part.Features.CreateExtrudeBuilder(null);
         try {
             b.Section = section; b.Direction = d;
-            b.SetToleranceValues(ModelingDistanceToleranceMm, section.ChainingTolerance,
-                ModelingDistanceToleranceMm, ModelingAngleToleranceDeg);
+            b.SetToleranceValues(distTol, section.ChainingTolerance, distTol, angleTol);
             b.FeatureOptions.BodyType = FeatureOptions.BodyStyle.Solid;
             b.Draft.DraftOption = SimpleDraft.SimpleDraftType.NoDraft;
             b.Draft.DraftAngle.RightHandSide = "0"; b.Draft.FrontDraftAngle.RightHandSide = "0"; b.Draft.BackDraftAngle.RightHandSide = "0";
@@ -45,8 +62,8 @@ public static class V3CompositionSolids
                 read.Direction == null || !VectorNear(read.Direction.Vector, unit) || !inputs.SetEquals(SectionInputs(read.Section)))
                 throw new InvalidOperationException("Committed extrusion differs from its native section, direction, finite limits, or create definition.");
             VerifyFormula(read.Limits.StartExtend.Value, startFormula); VerifyFormula(read.Limits.EndExtend.Value, endFormula);
-            if (!SameTolerance(read.DistanceTolerance, ModelingDistanceToleranceMm) ||
-                !SameTolerance(read.AngularTolerance, ModelingAngleToleranceDeg))
+            if (!SameTolerance(read.DistanceTolerance, distTol) ||
+                !SameTolerance(read.AngularTolerance, angleTol))
                 throw new InvalidOperationException("Committed extrusion did not retain the requested modeling tolerances.");
         } finally { read.Destroy(); }
         return feature;
@@ -54,9 +71,12 @@ public static class V3CompositionSolids
 
     public static Feature CreateRevolve(Part part, Section section, Point3d axisPoint, Vector3d axisDirection,
         double startDeg, double endDeg, string startFormula = null, string endFormula = null,
-        Point axisStart = null, Point axisEnd = null)
+        Point axisStart = null, Point axisEnd = null,
+        double? distanceToleranceMm = null, double? angleToleranceDeg = null)
     {
         RequirePart(part); RequirePoint(axisPoint); RequireInterval(startDeg, endDeg, "revolution");
+        double distTol, angleTol;
+        ResolveTolerances(part, distanceToleranceMm, angleToleranceDeg, out distTol, out angleTol);
         if (endDeg - startDeg > 360.0 || startDeg < -360.0 || endDeg > 360.0)
             throw new ArgumentOutOfRangeException("endDeg", "Revolution must have a positive span of at most 360 degrees within +/-360 degrees.");
         Vector3d unit = Unit(axisDirection); HashSet<Tag> inputs = SectionInputs(section);
@@ -87,7 +107,7 @@ public static class V3CompositionSolids
             b.Limits.SymmetricOption = false;
             b.Offset.Option = NXOpen.GeometricUtilities.Type.NoOffset;
             b.Offset.StartOffset.RightHandSide = "0"; b.Offset.EndOffset.RightHandSide = "0";
-            b.Tolerance = ModelingDistanceToleranceMm;
+            b.Tolerance = distTol;
             b.Limits.StartExtend.Value.RightHandSide = Formula(startFormula, startDeg);
             b.Limits.EndExtend.Value.RightHandSide = Formula(endFormula, endDeg);
             b.BooleanOperation.Type = BooleanOperation.BooleanType.Create;
@@ -107,8 +127,8 @@ public static class V3CompositionSolids
             if (axisStart != null && (read.Axis.Point.Tag != axisStart.Tag || read.Axis.Direction.Tag != d.Tag))
                 throw new InvalidOperationException("Committed revolution did not retain the associative axis objects.");
             VerifyFormula(read.Limits.StartExtend.Value, startFormula); VerifyFormula(read.Limits.EndExtend.Value, endFormula);
-            if (!SameTolerance(read.Tolerance, ModelingDistanceToleranceMm) ||
-                !SameTolerance(read.Section.AngleTolerance, ModelingAngleToleranceDeg))
+            if (!SameTolerance(read.Tolerance, distTol) ||
+                !SameTolerance(read.Section.AngleTolerance, angleTol))
                 throw new InvalidOperationException("Committed revolution did not retain the requested modeling tolerances.");
         } finally { read.Destroy(); }
         return feature;
@@ -142,13 +162,16 @@ public static class V3CompositionSolids
 
     // retainTarget is intentionally unsupported: place stock in the tool slot
     // and retainTools=true for the roll/stock intersection.
-    public static Feature Boolean(Part part, string operation, Body target, Body[] tools, bool retainTarget, bool retainTools)
+    public static Feature Boolean(Part part, string operation, Body target, Body[] tools, bool retainTarget, bool retainTools,
+        double? distanceToleranceMm = null, double? angleToleranceDeg = null)
     {
         if (retainTarget) throw new ArgumentException("Place the body to retain in the tool collector.", "retainTarget");
+        double distTol, angleTol;
+        ResolveTolerances(part, distanceToleranceMm, angleToleranceDeg, out distTol, out angleTol);
 #if UG11_NATIVE_TRIAL || UG11_DIRECT
-        Feature f = Ug11BooleanFactory.CreateForUg11(part, operation, target, tools, retainTools, ModelingDistanceToleranceMm);
+        Feature f = Ug11BooleanFactory.CreateForUg11(part, operation, target, tools, retainTools, distTol);
 #else
-        Feature f = V2BooleanFactory.Create(part, operation, target, tools, retainTools, ModelingDistanceToleranceMm);
+        Feature f = V2BooleanFactory.Create(part, operation, target, tools, retainTools, distTol);
 #endif
         // V2 verifies all output solids; a Boolean may produce several bodies.
         return f;
@@ -226,6 +249,20 @@ public static class V3CompositionSolids
         double x = v.X/scale, y = v.Y/scale, z = v.Z/scale, length = Math.Sqrt(x*x+y*y+z*z);
         return new Vector3d(x/length,y/length,z/length);
     }
+    private static void ResolveTolerances(Part part, double? distanceToleranceMm, double? angleToleranceDeg,
+        out double distance, out double angle)
+    {
+        double partDistance = 0.0, partAngle = 0.0;
+        if (!distanceToleranceMm.HasValue || !angleToleranceDeg.HasValue)
+            ReadPartModelingTolerances(part, out partDistance, out partAngle);
+        distance = distanceToleranceMm.HasValue ? distanceToleranceMm.Value : partDistance;
+        angle = angleToleranceDeg.HasValue ? angleToleranceDeg.Value : partAngle;
+        if (!IsPositiveFinite(distance))
+            throw new ArgumentOutOfRangeException("distanceToleranceMm", "Distance tolerance must be finite and positive.");
+        if (!IsPositiveFinite(angle))
+            throw new ArgumentOutOfRangeException("angleToleranceDeg", "Angle tolerance must be finite and positive.");
+    }
+    private static bool IsPositiveFinite(double x) { return !Double.IsNaN(x) && !Double.IsInfinity(x) && x > 0.0; }
     private static bool Near(double a, double b) { return !Double.IsNaN(a) && !Double.IsInfinity(a) && Math.Abs(a-b) <= 1e-8 * Math.Max(1.0, Math.Abs(b)); }
     private static bool SameTolerance(double a, double b) { return Math.Abs(a-b) <= 1e-12; }
     private static bool VectorNear(Vector3d a, Vector3d b) { return Near(a.X,b.X) && Near(a.Y,b.Y) && Near(a.Z,b.Z); }

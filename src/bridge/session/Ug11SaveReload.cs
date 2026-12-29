@@ -159,6 +159,292 @@ internal static class Ug11SaveReload
         catch (Exception ex) { RecordException(result, ex); return Fail(result, "OPERATION_FAILED"); }
     }
 
+    internal static Ug11SaveReloadResult SaveWithOptions(Session session, Part source, string newAbsoluteTarget,
+        bool reopen, bool allowOverwrite, bool inPlace, bool useExplicitCloseOpen)
+    {
+        Ug11SaveReloadResult result = new Ug11SaveReloadResult { State = "REJECTED", Phase = "preflight" };
+        string sourcePath = "";
+        string targetPath = "";
+        bool sourceExistedBefore = false;
+        Part current;
+        try
+        {
+            if (session == null || source == null)
+                return Fail(result, "INVALID_REQUEST");
+
+            string rawSourcePath = source.FullPath ?? "";
+            if (!String.IsNullOrWhiteSpace(rawSourcePath))
+                sourcePath = Path.IsPathRooted(rawSourcePath) ? Path.GetFullPath(rawSourcePath) : rawSourcePath;
+            sourceExistedBefore = !String.IsNullOrWhiteSpace(sourcePath) && Path.IsPathRooted(sourcePath) && File.Exists(sourcePath);
+
+            if (inPlace)
+            {
+                if (source.IsReadOnly)
+                    return Fail(result, "PART_READ_ONLY");
+                if (String.IsNullOrWhiteSpace(sourcePath) || !Path.IsPathRooted(sourcePath) ||
+                    !String.Equals(Path.GetExtension(sourcePath), ".prt", StringComparison.OrdinalIgnoreCase))
+                    return Fail(result, "INVALID_TARGET_PATH");
+                if (!String.IsNullOrWhiteSpace(newAbsoluteTarget))
+                {
+                    if (!Path.IsPathRooted(newAbsoluteTarget))
+                        return Fail(result, "INVALID_TARGET_PATH");
+                    string normalizedRequested = Path.GetFullPath(newAbsoluteTarget);
+                    if (!SamePath(normalizedRequested, sourcePath))
+                        return Fail(result, "INVALID_TARGET_PATH");
+                }
+                targetPath = sourcePath;
+                string parentDir = Path.GetDirectoryName(targetPath);
+                if (String.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir))
+                    return Fail(result, "TARGET_DIRECTORY_NOT_FOUND");
+            }
+            else
+            {
+                if (String.IsNullOrWhiteSpace(newAbsoluteTarget) || !Path.IsPathRooted(newAbsoluteTarget))
+                    return Fail(result, "INVALID_REQUEST");
+                targetPath = Path.GetFullPath(newAbsoluteTarget);
+                if (!String.Equals(Path.GetExtension(targetPath), ".prt", StringComparison.OrdinalIgnoreCase))
+                    return Fail(result, "INVALID_TARGET_PATH");
+                if (!String.IsNullOrEmpty(sourcePath) && Path.IsPathRooted(sourcePath) && SamePath(sourcePath, targetPath))
+                    return Fail(result, "TARGET_IS_SOURCE_PART");
+                string parentDir = Path.GetDirectoryName(targetPath);
+                if (String.IsNullOrWhiteSpace(parentDir) || !Directory.Exists(parentDir))
+                    return Fail(result, "TARGET_DIRECTORY_NOT_FOUND");
+                if (Directory.Exists(targetPath))
+                    return Fail(result, "TARGET_ALREADY_EXISTS");
+                if (!allowOverwrite && File.Exists(targetPath))
+                    return Fail(result, "TARGET_ALREADY_EXISTS");
+                BasePart[] openParts = session.Parts.ToArray();
+                string targetLeaf = SafeGetFileName(targetPath);
+                if (openParts != null)
+                {
+                    foreach (BasePart openPart in openParts)
+                    {
+                        if (openPart == null || openPart.Tag == source.Tag) continue;
+                        if (SamePath(openPart.FullPath, targetPath))
+                            return Fail(result, "TARGET_PART_OPEN");
+                        string openLeaf = SafeGetFileName(openPart.FullPath);
+                        if (String.IsNullOrEmpty(openLeaf))
+                        {
+                            try { openLeaf = SafeGetFileName(openPart.Leaf); }
+                            catch { openLeaf = ""; }
+                        }
+                        if (!String.IsNullOrEmpty(targetLeaf) && !String.IsNullOrEmpty(openLeaf) &&
+                            String.Equals(openLeaf, targetLeaf, StringComparison.OrdinalIgnoreCase))
+                            return Fail(result, "TARGET_PART_NAME_CONFLICT");
+                    }
+                }
+            }
+
+            current = session.Parts.Work;
+            if (current == null || current.Tag != source.Tag)
+                return Fail(result, "STALE_BINDING");
+            result.Evidence["source_path"] = sourcePath;
+            result.Evidence["target_path"] = targetPath;
+            result.Evidence["source_existed_before"] = sourceExistedBefore;
+            result.Evidence["in_place"] = inPlace;
+            result.Evidence["allow_overwrite"] = allowOverwrite;
+            result.Evidence["reopen"] = reopen;
+        }
+        catch (NXException ex) { RecordException(result, ex); return Fail(result, "PREFLIGHT_FAILED"); }
+        catch (Exception ex) { RecordException(result, ex); return Fail(result, "PREFLIGHT_FAILED"); }
+
+        // From dispatch onward even an exception may follow a partial filesystem
+        // or session change. The caller must halt and inspect, not retry.
+        result.State = "UNKNOWN";
+        result.Phase = inPlace ? "save_in_place" : "save_as";
+        result.Evidence["save_attempted"] = true;
+        result.Evidence["reload_method"] = reopen ? (useExplicitCloseOpen ? "close_open" : "reopen") : "none";
+
+        string backupPath = null;
+        bool saveCommitted = false;
+        try
+        {
+            if (inPlace)
+            {
+                using (PartSaveStatus status = source.Save(BasePart.SaveComponents.True, BasePart.CloseAfterSave.False))
+                {
+                    if (status == null) return Fail(result, "SAVE_STATUS_MISSING");
+                    result.Evidence["unsaved_part_count"] = status.NumberUnsavedParts;
+                    result.Evidence["unsaved_object_count"] = status.NumberUnsavedObjects;
+                    if (status.NumberUnsavedParts != 0 || status.NumberUnsavedObjects != 0)
+                        return Fail(result, "SAVE_INCOMPLETE");
+                }
+                saveCommitted = true;
+            }
+            else
+            {
+                if (allowOverwrite && File.Exists(targetPath))
+                {
+                    backupPath = targetPath + ".bak." + Guid.NewGuid().ToString("N");
+                    File.Move(targetPath, backupPath);
+                    result.Evidence["overwrite_backup_created"] = true;
+                }
+                using (PartSaveStatus status = source.SaveAs(targetPath))
+                {
+                    if (status == null)
+                    {
+                        RestoreOverwriteBackup(backupPath, targetPath, result);
+                        return Fail(result, "SAVE_STATUS_MISSING");
+                    }
+                    result.Evidence["unsaved_part_count"] = status.NumberUnsavedParts;
+                    result.Evidence["unsaved_object_count"] = status.NumberUnsavedObjects;
+                    if (status.NumberUnsavedParts != 0 || status.NumberUnsavedObjects != 0)
+                    {
+                        RestoreOverwriteBackup(backupPath, targetPath, result);
+                        return Fail(result, "SAVE_INCOMPLETE");
+                    }
+                }
+                if (!File.Exists(targetPath))
+                {
+                    RestoreOverwriteBackup(backupPath, targetPath, result);
+                    return Fail(result, "SAVE_FILE_IDENTITY_UNKNOWN");
+                }
+                saveCommitted = true;
+                if (!String.IsNullOrEmpty(backupPath) && File.Exists(backupPath))
+                {
+                    try
+                    {
+                        File.Delete(backupPath);
+                        result.Evidence["overwrite_backup_deleted"] = true;
+                    }
+                    catch (Exception delEx)
+                    {
+                        result.Evidence["overwrite_backup_deleted"] = false;
+                        result.Evidence["overwrite_backup_delete_exception"] = delEx.GetType().Name;
+                    }
+                }
+            }
+
+            result.Phase = "verify_saved_identity";
+            bool targetExists = File.Exists(targetPath);
+            bool sourceExists = !String.IsNullOrEmpty(sourcePath) && Path.IsPathRooted(sourcePath) && File.Exists(sourcePath);
+            result.Evidence["target_file_exists"] = targetExists;
+            result.Evidence["source_file_exists"] = sourceExists;
+            if (!targetExists || (sourceExistedBefore && !sourceExists))
+                return Fail(result, "SAVE_FILE_IDENTITY_UNKNOWN");
+            current = session.Parts.Work;
+            if (current == null || !SamePath(current.FullPath, targetPath))
+                return Fail(result, "SAVED_WORK_PART_IDENTITY_UNKNOWN");
+            bool modified = UFSession.GetUFSession().Part.IsModified(current.Tag);
+            result.Evidence["modified_after_save"] = modified;
+            result.Evidence["is_modified_after_save"] = modified;
+            if (modified) return Fail(result, "SAVED_PART_MODIFIED");
+
+            if (!reopen)
+            {
+                result.Part = current;
+                result.State = "SAVED";
+                result.Phase = "complete";
+                return result;
+            }
+
+            if (useExplicitCloseOpen)
+            {
+                Tag savedTag = current.Tag;
+                result.Phase = "close";
+                current.Close(BasePart.CloseWholeTree.False, BasePart.CloseModified.DontCloseModified, null);
+                result.Phase = "verify_closed";
+                foreach (BasePart openPart in session.Parts.ToArray())
+                    if (openPart != null && (openPart.Tag == savedTag || SamePath(openPart.FullPath, targetPath)))
+                        return Fail(result, "SAVED_PART_STILL_OPEN");
+                result.Evidence["target_unloaded_after_close"] = true;
+
+                result.Phase = "open";
+                PartLoadStatus loadStatus = null;
+                BasePart opened;
+                try
+                {
+                    opened = session.Parts.OpenBaseDisplay(targetPath, out loadStatus);
+                    if (opened != null)
+                        result.Evidence["modified_immediately_after_open"] = UFSession.GetUFSession().Part.IsModified(opened.Tag);
+                    if (opened == null || loadStatus == null) return Fail(result, "OPEN_STATUS_MISSING");
+                    result.Evidence["unloaded_part_count"] = loadStatus.NumberUnloadedParts;
+                    if (loadStatus.NumberUnloadedParts != 0) return Fail(result, "OPEN_INCOMPLETE");
+                    Part work = session.Parts.Work;
+                    if (work == null || work.Tag != opened.Tag)
+                        return Fail(result, "OPENED_WORK_PART_IDENTITY_UNKNOWN");
+                }
+                finally { if (loadStatus != null) loadStatus.Dispose(); }
+            }
+            else
+            {
+                result.Phase = "reopen";
+                using (PartReopenReport report = Reopen(current))
+                {
+                    Part reopenedPart = session.Parts.Work;
+                    if (reopenedPart != null)
+                        result.Evidence["modified_immediately_after_open"] = UFSession.GetUFSession().Part.IsModified(reopenedPart.Tag);
+                    if (report == null) return Fail(result, "REOPEN_REPORT_MISSING");
+                    result.Evidence["could_not_reset_work_part"] = report.CouldNotResetWorkPart;
+                    if (report.CouldNotResetWorkPart) return Fail(result, "REOPEN_WORK_PART_RESET_FAILED");
+                    PartReopenStatus[] statuses = report.GetStatuses();
+                    int count = report.NumberReopenParts;
+                    result.Evidence["reopen_part_count"] = count;
+                    try
+                    {
+                        if (statuses == null || count < 1 || statuses.Length != count)
+                            return Fail(result, "REOPEN_STATUS_MISSING");
+                        foreach (PartReopenStatus status in statuses)
+                        {
+                            if (status == null) return Fail(result, "REOPEN_STATUS_MISSING");
+                            if (status.CouldNotClose || status.LoadStatus != 0)
+                            {
+                                result.Evidence["reopen_could_not_close"] = status.CouldNotClose;
+                                result.Evidence["reopen_load_status"] = status.LoadStatus;
+                                return Fail(result, "REOPEN_PART_FAILED");
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        if (statuses != null)
+                            foreach (PartReopenStatus status in statuses)
+                                if (status != null) status.Dispose();
+                    }
+                }
+            }
+            result.Phase = "verify_reopened_identity";
+            Part active = session.Parts.Work;
+            if (active == null || !active.IsFullyLoaded || !SamePath(active.FullPath, targetPath) ||
+                (sourceExistedBefore && !File.Exists(sourcePath)))
+                return Fail(result, "REOPENED_WORK_PART_IDENTITY_UNKNOWN");
+            result.Part = active;
+            result.State = "SAVED_REOPENED";
+            result.Phase = "complete";
+            return result;
+        }
+        catch (NXException ex)
+        {
+            if (!saveCommitted) RestoreOverwriteBackup(backupPath, targetPath, result);
+            RecordException(result, ex);
+            return Fail(result, "NX_OPERATION_FAILED");
+        }
+        catch (Exception ex)
+        {
+            if (!saveCommitted) RestoreOverwriteBackup(backupPath, targetPath, result);
+            RecordException(result, ex);
+            return Fail(result, "OPERATION_FAILED");
+        }
+    }
+
+    private static void RestoreOverwriteBackup(string backupPath, string targetPath, Ug11SaveReloadResult result)
+    {
+        if (String.IsNullOrEmpty(backupPath) || !File.Exists(backupPath))
+            return;
+        try
+        {
+            if (File.Exists(targetPath))
+                File.Delete(targetPath);
+            File.Move(backupPath, targetPath);
+            result.Evidence["overwrite_backup_restored"] = true;
+        }
+        catch (Exception restoreEx)
+        {
+            result.Evidence["overwrite_backup_restored"] = false;
+            result.Evidence["overwrite_restore_exception"] = restoreEx.GetType().Name;
+        }
+    }
+
     private static PartReopenReport Reopen(Part part)
     {
         PartReopenReport report;
@@ -172,10 +458,40 @@ internal static class Ug11SaveReload
         return report;
     }
 
+    private static string SafeGetFileName(string path)
+    {
+        if (String.IsNullOrWhiteSpace(path)) return "";
+        try
+        {
+            string name = Path.GetFileName(path.Trim());
+            if (String.IsNullOrEmpty(name)) return "";
+            if (!name.EndsWith(".prt", StringComparison.OrdinalIgnoreCase))
+                name = name + ".prt";
+            return name;
+        }
+        catch (Exception)
+        {
+            return "";
+        }
+    }
+
     private static bool SamePath(string left, string right)
     {
-        return !String.IsNullOrEmpty(left) && !String.IsNullOrEmpty(right) &&
-            String.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+        if (String.IsNullOrWhiteSpace(left) || String.IsNullOrWhiteSpace(right))
+            return false;
+        try
+        {
+            if (!Path.IsPathRooted(left) || !Path.IsPathRooted(right))
+                return String.Equals(left.Trim(), right.Trim(), StringComparison.OrdinalIgnoreCase);
+            return String.Equals(
+                Path.GetFullPath(left).TrimEnd('\\', '/'),
+                Path.GetFullPath(right).TrimEnd('\\', '/'),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return String.Equals(left.Trim(), right.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     private static Ug11SaveReloadResult Fail(Ug11SaveReloadResult result, string code)

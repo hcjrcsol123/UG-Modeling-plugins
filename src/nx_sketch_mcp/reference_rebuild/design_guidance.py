@@ -4,6 +4,7 @@ This module neither changes a plan nor authorizes native execution. Exact
 expression identities are required: equality of nominal values is insufficient.
 """
 from collections import Counter
+import math
 
 # One shared, advisory policy for MCP initialization and every guidance result.
 SKETCH_PREFERENCE = (
@@ -43,26 +44,70 @@ def design_guidance_base():
                              'recommendation': NAMING_PREFERENCE}]}
 
 
+def _is_finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _is_point(value):
+    return isinstance(value, list) and len(value) in (2, 3) and all(_is_finite_number(v) for v in value)
+
+
+def _edge_expression_rows(edge):
+    field = 'pole_expressions' if edge.get('kind') == 'spline' else 'point_expressions'
+    rows = edge.get(field)
+    if field not in edge or rows is None or rows == []:
+        return None
+    return rows
+
+
+def _edge_signature(edges):
+    return [
+        {k: v for k, v in edge.items()
+         if not (k in ('point_expressions', 'pole_expressions') and (v is None or v == []))}
+        for edge in edges
+    ]
+
+
 def _driven_edges(edges, expressions):
     if not isinstance(edges, list) or not edges:
         return False
+    required = {
+        'line': {'kind', 'start', 'end'},
+        'arc': {'kind', 'start', 'mid', 'end'},
+        'spline': {'kind', 'method', 'order', 'knots', 'poles'},
+    }
     for edge in edges:
         if not isinstance(edge, dict):
             return False
         kind = edge.get('kind')
-        keys = {'line': {'kind', 'start', 'end', 'point_expressions'},
-                'arc': {'kind', 'start', 'mid', 'end', 'point_expressions'},
-                'spline': {'kind', 'method', 'order', 'knots', 'poles', 'pole_expressions'}}
-        if kind not in keys or set(edge) != keys[kind]:
+        if kind not in required or not required[kind].issubset(edge):
             return False
-        field = 'pole_expressions' if kind == 'spline' else 'point_expressions'
+        wrong_field = 'point_expressions' if kind == 'spline' else 'pole_expressions'
+        if wrong_field in edge:
+            return False
+        if kind == 'line':
+            if not (_is_point(edge['start']) and _is_point(edge['end'])):
+                return False
+        elif kind == 'arc':
+            if not (_is_point(edge['start']) and _is_point(edge['mid']) and _is_point(edge['end'])):
+                return False
+        else:
+            poles = edge.get('poles')
+            knots = edge.get('knots')
+            if (not isinstance(edge['method'], str) or not edge['method'].strip()
+                    or type(edge['order']) is not int or edge['order'] < 2
+                    or not isinstance(knots, list) or not knots or not all(_is_finite_number(v) for v in knots)
+                    or not isinstance(poles, list) or not poles or not all(_is_point(p) for p in poles)):
+                return False
+        rows = _edge_expression_rows(edge)
+        if rows is None:
+            continue
         expected = {'line': 2, 'arc': 3}.get(kind)
-        rows = edge.get(field)
-        if kind not in ('line', 'arc', 'spline') or not isinstance(rows, list) or not rows:
+        if not isinstance(rows, list) or not rows:
             return False
         if expected is not None and len(rows) != expected:
             return False
-        if kind == 'spline' and len(rows) != len(edge.get('poles', [])):
+        if kind == 'spline' and len(rows) != len(edge['poles']):
             return False
         if any(not isinstance(row, list) or len(row) != 3 or
                any(not isinstance(name, str) or expressions.get(name) != 1 for name in row)
@@ -111,9 +156,10 @@ def build_design_guidance(plan, groups, *, layout_evidence=None):
         if (not isinstance(step.get('id'), str) or step['id'] not in identity or not isinstance(step.get('frame'), dict)
                 or not _driven_edges(step.get('edges'), expressions)):
             continue
+        signature = _edge_signature(step['edges'])
         for group in classes:
             if (identity[step['id']] == identity[group[0]['id']] and
-                    step['frame'] == group[0]['frame'] and step['edges'] == group[0]['edges']):
+                    step['frame'] == group[0]['frame'] and signature == _edge_signature(group[0]['edges'])):
                 group.append(step)
                 break
         else:
@@ -124,14 +170,43 @@ def build_design_guidance(plan, groups, *, layout_evidence=None):
             continue
         consumers = [s['id'] for s in group]
         duplicate_profiles = len(group) - 1
+        profile_id = identity[group[0]['id']]
+        driven_flags = [_edge_expression_rows(edge) is not None for edge in group[0]['edges']]
+        if all(driven_flags):
+            basis_head = ('Same source profile identity (' + profile_id + '), identical ordered profile '
+                          'definitions, coordinate frame and named point drivers in the lowered steps.')
+            estimated_benefit = {
+                'duplicate_profile_instances': duplicate_profiles,
+                'duplicate_curve_producing_features': duplicate_profiles * len(group[0]['edges']),
+                'definition': ('For the UG11 driven-profile route, one curve-producing feature per edge '
+                               'per consumer; excludes operations, points, expressions and section objects. '
+                               'Estimate assumes one shared curve set is supported.'),
+            }
+        elif any(driven_flags):
+            basis_head = ('Same source profile identity (' + profile_id + '), identical ordered profile '
+                          'definitions, coordinate frame and explicit point drivers on driven edges in '
+                          'the lowered steps.')
+            estimated_benefit = {
+                'duplicate_profile_instances': duplicate_profiles,
+                'status': 'not_estimated',
+                'definition': ('Mixed driven and plain numeric constant profile edges; no uniform '
+                               'UG11 curve-per-edge feature count is assumed.'),
+            }
+        else:
+            basis_head = ('Same source profile identity (' + profile_id + '), identical ordered plain '
+                          'numeric profile definitions and coordinate frame in the lowered steps.')
+            estimated_benefit = {
+                'duplicate_profile_instances': duplicate_profiles,
+                'status': 'not_estimated',
+                'definition': ('Plain numeric constant profile edges; no UG11 driven-profile '
+                               'curve-per-edge feature count is assumed.'),
+            }
         actions.append({
             'action': 'review_shared_profile', 'applicable_to': consumers,
-            'basis': ['Same source profile identity (' + identity[group[0]['id']] + '), identical ordered profile definitions, coordinate frame and named point drivers in the lowered steps.',
+            'basis': [basis_head,
                       'Each listed operation currently creates its own profile curves.'],
             'impact': 'Editing a shared profile would affect every listed consumer; retain separate features if independent edits are required.',
-            'estimated_benefit': {'duplicate_profile_instances': duplicate_profiles,
-                                  'duplicate_curve_producing_features': duplicate_profiles * len(group[0]['edges']),
-                                  'definition': 'For the UG11 driven-profile route, one curve-producing feature per edge per consumer; excludes operations, points, expressions and section objects. Estimate assumes one shared curve set is supported.'},
+            'estimated_benefit': estimated_benefit,
             'confirm_and_verify': ['Confirm shared design intent for all consumers and their edit propagation.',
                                    'Verify target-version support for reusing the curves, operation behavior, ordering, edits and geometry before changing the history.'],
         })
@@ -146,8 +221,13 @@ def build_design_guidance(plan, groups, *, layout_evidence=None):
                         for edge in step['edges']]
             if geometry(left) != geometry(right):
                 continue
+            left_driven = any(_edge_expression_rows(edge) is not None for edge in left['edges'])
+            right_driven = any(_edge_expression_rows(edge) is not None for edge in right['edges'])
+            basis_text = ('Nominal profile geometry and frame match, but source profile identity or named drivers differ.'
+                          if left_driven or right_driven
+                          else 'Nominal plain numeric profile geometry and frame match, but source profile identity differs.')
             actions.append({'action': 'keep_independent', 'applicable_to': [left['id'], right['id']],
-                            'basis': ['Nominal profile geometry and frame match, but source profile identity or named drivers differ.'],
+                            'basis': [basis_text],
                             'impact': 'Separate construction preserves independent edits; equal initial values do not imply a shared design.',
                             'estimated_benefit': {'status': 'not_estimated', 'definition': 'No merging benefit is claimed.'},
                             'confirm_and_verify': ['If linkage is desired, confirm the design relationship and verify edit propagation before changing it.']})

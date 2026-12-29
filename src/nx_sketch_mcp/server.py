@@ -332,6 +332,157 @@ def _hole_schema() -> dict[str, Any]:
     return {"type": "object", "oneOf": variants}
 
 
+def _v3_composition_step_schema() -> dict[str, Any]:
+    frame_schema = {
+        "type": "object",
+        "properties": {
+            "origin": dict(_ORIGIN_3_SCHEMA),
+            "x_axis": dict(_VECTOR_3_SCHEMA),
+            "y_axis": dict(_VECTOR_3_SCHEMA),
+        },
+        "required": ["origin", "x_axis", "y_axis"],
+    }
+    nullable_formula = {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 200}, {"type": "null"}]}
+    nullable_feature_name = {"anyOf": [dict(_FEATURE_NAME_SCHEMA), {"type": "null"}]}
+    point_expr_row = {"type": "array", "minItems": 3, "maxItems": 3, "items": dict(_NONEMPTY_STRING_SCHEMA)}
+    step_id_schema = {"type": "string", "minLength": 1, "maxLength": 128}
+    edge_schema = {
+        "type": "object",
+        "oneOf": [
+            {
+                "properties": {
+                    "kind": {"const": "line"},
+                    "start": dict(_POINT_2_SCHEMA),
+                    "end": dict(_POINT_2_SCHEMA),
+                    "point_expressions": {
+                        "anyOf": [{"type": "array", "minItems": 2, "maxItems": 2, "items": dict(point_expr_row)}, {"type": "null"}],
+                    },
+                },
+                "required": ["kind", "start", "end"],
+            },
+            {
+                "properties": {
+                    "kind": {"const": "arc"},
+                    "start": dict(_POINT_2_SCHEMA),
+                    "mid": dict(_POINT_2_SCHEMA),
+                    "end": dict(_POINT_2_SCHEMA),
+                    "point_expressions": {
+                        "anyOf": [{"type": "array", "minItems": 3, "maxItems": 3, "items": dict(point_expr_row)}, {"type": "null"}],
+                    },
+                },
+                "required": ["kind", "start", "mid", "end"],
+            },
+            {
+                "properties": {
+                    "kind": {"const": "circle"},
+                    "center": dict(_POINT_2_SCHEMA),
+                    "radius": {"type": "number", "exclusiveMinimum": 0},
+                    "radius_expression": {"anyOf": [dict(_NONEMPTY_STRING_SCHEMA), {"type": "null"}]},
+                },
+                "required": ["kind", "center", "radius"],
+            },
+            {
+                "properties": {
+                    "kind": {"const": "spline"},
+                    "order": {"type": "integer", "minimum": 2},
+                    "knots": {"type": "array", "minItems": 1, "items": dict(_NUMBER_SCHEMA)},
+                    "poles": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "array", "minItems": 3, "maxItems": 3, "items": dict(_NUMBER_SCHEMA)},
+                    },
+                    "active_range": {
+                        "anyOf": [{"type": "array", "minItems": 2, "maxItems": 2, "items": dict(_NUMBER_SCHEMA)}, {"type": "null"}],
+                    },
+                    "method": {"anyOf": [{"type": "string", "minLength": 1}, {"type": "null"}]},
+                    "pole_expressions": {
+                        "anyOf": [{"type": "array", "minItems": 1, "items": dict(point_expr_row)}, {"type": "null"}],
+                    },
+                },
+                "required": ["kind", "order", "knots", "poles"],
+            },
+        ],
+    }
+    return {
+        "type": "object",
+        "oneOf": [
+            {
+                "properties": {
+                    "id": dict(step_id_schema),
+                    "kind": {"const": "expression"},
+                    "name": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "formula": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "unit": {"anyOf": [{"type": "string", "enum": ["mm", "rad", "1"]}, {"type": "null"}]},
+                },
+                "required": ["id", "kind", "name", "formula"],
+            },
+            {
+                "properties": {
+                    "id": dict(step_id_schema),
+                    "kind": {"const": "extrude"},
+                    "feature_name": dict(nullable_feature_name),
+                    "frame": dict(frame_schema),
+                    "edges": {"type": "array", "minItems": 1, "items": dict(edge_schema)},
+                    "direction": dict(_VECTOR_3_SCHEMA),
+                    "start": dict(_NUMBER_SCHEMA),
+                    "end": dict(_NUMBER_SCHEMA),
+                    "start_formula": dict(nullable_formula),
+                    "end_formula": dict(nullable_formula),
+                },
+                "required": ["id", "kind", "frame", "edges", "direction", "start", "end"],
+            },
+            {
+                "properties": {
+                    "id": dict(step_id_schema),
+                    "kind": {"const": "revolve"},
+                    "feature_name": dict(nullable_feature_name),
+                    "frame": dict(frame_schema),
+                    "edges": {"type": "array", "minItems": 1, "items": dict(edge_schema)},
+                    "axis_point": dict(_ORIGIN_3_SCHEMA),
+                    "axis_direction": dict(_VECTOR_3_SCHEMA),
+                    "start_degrees": dict(_NUMBER_SCHEMA),
+                    "end_degrees": dict(_NUMBER_SCHEMA),
+                    "axis_points_expressions": {
+                        "anyOf": [{"type": "array", "minItems": 2, "maxItems": 2, "items": dict(point_expr_row)}, {"type": "null"}],
+                    },
+                    "start_formula": dict(nullable_formula),
+                    "end_formula": dict(nullable_formula),
+                },
+                "required": ["id", "kind", "frame", "edges", "axis_point", "axis_direction", "start_degrees", "end_degrees"],
+            },
+            {
+                "properties": {
+                    "id": dict(step_id_schema),
+                    "kind": {"const": "prism"},
+                    "feature_name": dict(nullable_feature_name),
+                    "origin": dict(_ORIGIN_3_SCHEMA),
+                    "x_axis": dict(_VECTOR_3_SCHEMA),
+                    "y_axis": dict(_VECTOR_3_SCHEMA),
+                    "lengths": {
+                        "type": "array",
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "items": {"type": "number", "exclusiveMinimum": 0},
+                    },
+                },
+                "required": ["id", "kind", "origin", "x_axis", "y_axis", "lengths"],
+            },
+            {
+                "properties": {
+                    "id": dict(step_id_schema),
+                    "kind": {"const": "boolean"},
+                    "feature_name": dict(nullable_feature_name),
+                    "operation": {"type": "string", "enum": ["unite", "subtract", "intersect"]},
+                    "target": dict(step_id_schema),
+                    "tools": {"type": "array", "minItems": 1, "items": dict(step_id_schema)},
+                    "retain_tools": {"type": "boolean"},
+                },
+                "required": ["id", "kind", "operation", "target", "tools", "retain_tools"],
+            },
+        ],
+    }
+
+
 def _sketch_corner_schema() -> dict[str, Any]:
     return {
         "type": "object",
@@ -1584,16 +1735,19 @@ TOOLS: list[dict[str, Any]] = [
         "name": "nx_prepare_v3_composition",
         "title": "Prepare bounded V3 composition",
         "description": (
-            "Prepare a bounded native composition on the currently owned work part; execution and fresh verification "
-            "use the existing lifecycle. Default modeling uses plain numeric-constant native NX expressions "
-            "(p#=<num>) for direct double-click editing in NX; include named 'expression' steps or formula links "
-            "only when parametric linkage is explicitly requested."
+            "Prepare a bounded native composition (expression, extrude, revolve, prism, and boolean steps; "
+            "up to 512 steps and 262144 bytes / 256 KB UTF-8 JSON payload) on the currently owned work part, "
+            "including non-blank incremental work parts. Named 'expression' steps accept standard NX identifiers "
+            "(no v3_ prefix lock). Default modeling uses plain numeric-constant native NX expressions (p#=<num>) "
+            "for direct double-click editing in NX; include named 'expression' steps or formula links only when "
+            "parametric linkage is explicitly requested. Pass execute=true to prepare, execute, and wait in one "
+            "step, or use nx_execute_plan and nx_verify_part."
         ),
         "inputSchema": {
             "type": "object", "properties": {
                 "operation_id": dict(_OPERATION_ID_SCHEMA), "ownership_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "binding_epoch": dict(_POSITIVE_INTEGER_SCHEMA), "revision_id": dict(_NONEMPTY_STRING_SCHEMA),
-                "steps": {"type": "array", "minItems": 1, "maxItems": 512, "items": {"type": "object"}},
+                "steps": {"type": "array", "minItems": 1, "maxItems": 512, "items": _v3_composition_step_schema()},
             },
             "required": ["operation_id", "ownership_id", "binding_epoch", "revision_id", "steps"],
             "additionalProperties": False,
@@ -1956,15 +2110,16 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "nx_prepare_operation",
-        "title": "Prepare NX sketch operation",
+        "title": "Prepare NX parameter or dimension edit",
         "description": (
-            "Dynamically checks the identified Driving constraint, unique expression relation, "
-            "Millimeters Work Part, exact mm expression unit, and current geometry before "
-            "preparing an immutable plan for a positive finite value. Supported signatures are "
-            "DiameterDim on one full Arc; HorizontalDim on ArcCenter plus Point for X offset; "
-            "and HorizontalDim or VerticalDim on both endpoints of one Line for the corresponding "
-            "projected length. Ambiguous, changed, or unsupported targets are refused. This does "
-            "not execute the plan."
+            "Prepares an immutable plan to update a finite numeric constant value (plain numeric decimal literal, "
+            "no formula) on either: (1) a sketch Driving dimensional constraint (sketch_id + constraint_id + "
+            "non-empty unit such as 'mm', 'deg', or 'rad'), or (2) a 3D feature or standalone expression "
+            "(feature_id and/or expression_name, with optional unit; empty or omitted unit adopts the expression's "
+            "native unit or allows unitless). The two target modes are mutually exclusive. Default modeling uses "
+            "plain numeric-constant native NX expressions (p#=<num>) for direct double-click editing in NX. "
+            "Pass execute=true to prepare, execute, and wait in one step, or execute the returned plan with "
+            "nx_execute_plan."
         ),
         "inputSchema": {
             "type": "object",
@@ -1975,12 +2130,22 @@ TOOLS: list[dict[str, Any]] = [
                 "revision_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "sketch_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "constraint_id": dict(_NONEMPTY_STRING_SCHEMA),
+                "feature_id": {"type": "string", "minLength": 1, "maxLength": 4096},
+                "expression_name": {"type": "string", "minLength": 1, "maxLength": 256},
                 "value": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": _DECIMAL_PATTERN},
-                "unit": dict(_NONEMPTY_STRING_SCHEMA),
+                "unit": {"type": "string"},
             },
-            "required": [
-                "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
-                "constraint_id", "value", "unit",
+            "required": ["operation_id", "ownership_id", "binding_epoch", "revision_id", "value"],
+            "oneOf": [
+                {
+                    "required": ["sketch_id", "constraint_id", "unit"],
+                    "properties": {"unit": dict(_NONEMPTY_STRING_SCHEMA)},
+                    "not": {"anyOf": [{"required": ["feature_id"]}, {"required": ["expression_name"]}]},
+                },
+                {
+                    "anyOf": [{"required": ["feature_id"]}, {"required": ["expression_name"]}],
+                    "not": {"anyOf": [{"required": ["sketch_id"]}, {"required": ["constraint_id"]}]},
+                },
             ],
             "additionalProperties": False,
         },
@@ -2055,13 +2220,16 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "nx_save_copy",
-        "title": "Save and reopen NX copy",
+        "title": "Save NX part or copy",
         "description": (
-            "Explicitly saves the currently owned Work Part to a new, nonexistent .prt path, then "
-            "reopens that copy and compares actual expressions, sketch geometry, feature history, "
-            "and dimensional associations. reopen=true is required for the round-trip evidence. "
-            "The active binding and ownership credentials rotate after success; use the returned "
-            "new_ownership_id and new_binding_epoch for later tools."
+            "Saves the currently owned Work Part either as a copy (in_place=false, default) or in place "
+            "(in_place=true). When in_place=false, target_path is required (absolute .prt path; existing "
+            "targets require allow_overwrite=true and cannot be the source part or open in another NX part). "
+            "When in_place=true, target_path is optional/empty (defaults to the active work part path). "
+            "When reopen=true (default), performs a save-and-reopen verification round trip and rotates "
+            "ownership_id and binding_epoch (use the returned credentials for later calls). When "
+            "reopen=false, skips reopening; if in_place=true and the active part tag/path are unchanged, "
+            "existing ownership_id and binding_epoch remain valid (plans_invalidated=false)."
         ),
         "inputSchema": {
             "type": "object",
@@ -2069,10 +2237,26 @@ TOOLS: list[dict[str, Any]] = [
                 "operation_id": dict(_OPERATION_ID_SCHEMA),
                 "ownership_id": dict(_NONEMPTY_STRING_SCHEMA),
                 "binding_epoch": dict(_POSITIVE_INTEGER_SCHEMA),
-                "target_path": {"type": "string", "minLength": 1, "maxLength": 4096},
-                "reopen": {"type": "boolean", "const": True},
+                "target_path": {"type": "string", "maxLength": 4096},
+                "reopen": {"type": "boolean", "default": True},
+                "allow_overwrite": {"type": "boolean", "default": False},
+                "in_place": {"type": "boolean", "default": False},
             },
-            "required": ["operation_id", "ownership_id", "binding_epoch", "target_path", "reopen"],
+            "required": ["operation_id", "ownership_id", "binding_epoch"],
+            "allOf": [
+                {
+                    "if": {
+                        "anyOf": [
+                            {"not": {"required": ["in_place"]}},
+                            {"properties": {"in_place": {"const": False}}, "required": ["in_place"]},
+                        ]
+                    },
+                    "then": {
+                        "required": ["target_path"],
+                        "properties": {"target_path": {"type": "string", "minLength": 1, "maxLength": 4096}},
+                    },
+                },
+            ],
             "additionalProperties": False,
         },
         "annotations": {
@@ -2284,8 +2468,10 @@ class McpServer:
                     "nx_prepare_operation; execute a returned plan with nx_execute_plan (wait=true by default). "
                     "Writes require an AI_OWNED session and an unhalted write gate; if writes are frozen, "
                     "use nx_unfreeze to recover cleanly. nx_return always returns ownership even if writes were halted. "
-                    "Supported parameter-edit targets are DiameterDim on one full Arc, HorizontalDim ArcCenter plus Point X offset, and "
-                    "HorizontalDim or VerticalDim between both endpoints of one Line. Use the "
+                    "Supported parameter-edit targets include Driving sketch dimensions (any valid expression unit, "
+                    "not restricted to mm) via sketch_id+constraint_id, or 3D feature/expression numeric edits via "
+                    "feature_id and/or expression_name (mutually exclusive modes; plain numeric constants p#=<num> "
+                    "by default). Use the "
                     "operation_id to query or cancel queued work. After a successful execute, call "
                     "nx_verify_part with its execute_operation_id when independent readback is desired. "
                     "Use nx_terminate_journal if a standalone run_journal.exe batch is stuck (never touches ugraf.exe)."
@@ -3022,14 +3208,28 @@ class McpServer:
                 if self._is_uncertain_operation_result(result):
                     self._unknown_operation_ids.add(request["operation_id"])
             elif name == "nx_prepare_operation":
-                expected = {
-                    "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id",
-                    "constraint_id", "value", "unit",
-                }
-                if set(arguments) != expected:
-                    return self._error(request_id, -32602, "nx_prepare_operation requires exactly operation_id, ownership_id, binding_epoch, revision_id, sketch_id, constraint_id, value, and unit")
+                required_common = {"operation_id", "ownership_id", "binding_epoch", "revision_id", "value"}
+                allowed = required_common | {"sketch_id", "constraint_id", "feature_id", "expression_name", "unit"}
+                if not required_common <= set(arguments) <= allowed:
+                    return self._error(
+                        request_id,
+                        -32602,
+                        "nx_prepare_operation requires operation_id, ownership_id, binding_epoch, revision_id, value, and either (sketch_id, constraint_id, unit) or feature_id/expression_name with optional unit",
+                    )
                 request = self._validate_operation_prepare(arguments)
-                result = self._bridge.call("operation.prepare", request)
+                if self._unknown_operation_ids:
+                    return self._result(request_id, self._tool_error(
+                        "CLIENT_OUTCOME_UNKNOWN",
+                        "A previous operation outcome is unknown; query its operation_id before submitting another write.",
+                    ))
+                try:
+                    result = self._bridge.call("operation.prepare", request)
+                except BridgeFailure as exc:
+                    if exc.outcome_unknown:
+                        self._unknown_operation_ids.add(request["operation_id"])
+                    raise
+                if self._is_uncertain_operation_result(result):
+                    self._unknown_operation_ids.add(request["operation_id"])
             elif name == "nx_execute_plan":
                 expected = {"operation_id", "ownership_id", "binding_epoch", "plan_id"}
                 if not expected <= set(arguments) or not set(arguments) <= expected | {"wait"}:
@@ -3065,9 +3265,14 @@ class McpServer:
                 if self._is_uncertain_operation_result(result):
                     self._unknown_operation_ids.add(request["operation_id"])
             elif name == "nx_save_copy":
-                expected = {"operation_id", "ownership_id", "binding_epoch", "target_path", "reopen"}
-                if set(arguments) != expected:
-                    return self._error(request_id, -32602, "nx_save_copy requires exactly operation_id, ownership_id, binding_epoch, target_path, and reopen")
+                required = {"operation_id", "ownership_id", "binding_epoch"}
+                allowed = required | {"target_path", "reopen", "allow_overwrite", "in_place"}
+                if not required <= set(arguments) <= allowed:
+                    return self._error(
+                        request_id,
+                        -32602,
+                        "nx_save_copy requires operation_id, ownership_id, binding_epoch, target_path (required when in_place is false), and optional boolean reopen, allow_overwrite, in_place",
+                    )
                 request = self._validate_save_copy(arguments)
                 if self._unknown_operation_ids:
                     return self._result(
@@ -3393,6 +3598,12 @@ class McpServer:
             status.get("model_hole_write_enabled") is True
             and hole_adapter_available and write_enabled and not self._unknown_operation_ids
         )
+        v3_composition_adapter_available = status.get("model_v3_composition_adapter_available") is True
+        v3_composition_write_enabled = (
+            status.get("model_v3_composition_write_enabled") is True
+            and v3_composition_adapter_available and write_enabled and not self._unknown_operation_ids
+        )
+        save_options_adapter_available = status.get("model_save_options_adapter_available") is True
         capabilities = {
             "protocol_version": PROTOCOL_VERSION,
             "bridge_configured": self._config.configured,
@@ -3454,6 +3665,9 @@ class McpServer:
             "model_edge_blend_write_enabled": edge_blend_write_enabled,
             "model_hole_adapter_available": hole_adapter_available,
             "model_hole_write_enabled": hole_write_enabled,
+            "model_v3_composition_adapter_available": v3_composition_adapter_available,
+            "model_v3_composition_write_enabled": v3_composition_write_enabled,
+            "model_save_options_adapter_available": save_options_adapter_available,
             "model_read_requires": ["AI_OWNED", "ownership_id", "binding_epoch"],
             "artifact_scope": artifact_scope,
             "default_artifact_scope": "current_work_part",
@@ -3910,21 +4124,16 @@ class McpServer:
             "write_halt_reason": status.get("write_halt_reason"),
             "active_operations": status.get("active_operations", 0),
             "model_write_support": {
-                "operation": "set_driving_dimension_value",
+                "operation": "set_driving_dimension_value | set_feature_expression_value",
                 "availability_requires": [
                     "ownership_state=AI_OWNED", "parameter-edit adapter loaded", "writes_halted=false",
                 ],
-                "work_part_units": ["Millimeters"],
-                "expression_unit_symbol": "mm",
-                "requested_value": "finite positive decimal string",
-                "supported_geometry_signatures": [
-                    {"dimension_type": "DiameterDim", "geometry": "one full Arc; measured value is diameter"},
-                    {"dimension_type": "HorizontalDim", "geometry": "ArcCenter plus Point; absolute X offset"},
-                    {"dimension_type": "HorizontalDim", "geometry": "one Line with StartPoint and EndPoint; horizontal endpoint projection"},
-                    {"dimension_type": "VerticalDim", "geometry": "one Line with StartPoint and EndPoint; vertical endpoint projection"},
-                ],
-                "line_length": "The measured line length is the Euclidean distance between endpoints; M2 parameter edits can change one horizontal or vertical endpoint projection per operation, not Euclidean length directly.",
-                "validation": "Prepare resolves the live Driving constraint, unique expression relation, unit, and geometry; execute revalidates the prepared target.",
+                "target_modes": {
+                    "sketch": "sketch_id + constraint_id + non-empty unit (any valid expression unit, not restricted to mm)",
+                    "feature_or_expression": "feature_id and/or expression_name + optional unit (empty/omitted adopts native unit or unitless)",
+                },
+                "requested_value": "finite numeric decimal literal string (no formulas; plain numeric constants p#=<num> default; adapters enforce >0 where geometry requires)",
+                "validation": "Modes are mutually exclusive. Prepare resolves the live target, expression unit, and value; execute verifies readback and expression/geometry change.",
             },
             "model_datum_plane_write_support": {
                 "operation": "operation.prepare_datum_plane",
@@ -3945,12 +4154,13 @@ class McpServer:
                 "operation_id_requires": "a SUCCEEDED execute_parameter_edit operation in this bridge load",
             },
             "model_save_copy_support": {
-                "operation": "nxopen_saveas_new_prt",
-                "target_requires": "absolute .prt path that does not exist and differs from the takeover source path",
-                "reopen_required": True,
+                "operation": "nxopen_save_copy_or_in_place",
+                "target_requires": "absolute .prt path when in_place=false (allow_overwrite=true permits replacing an existing unopened non-source .prt); optional/empty when in_place=true",
+                "reopen_default": True,
+                "options": ["reopen (default true)", "allow_overwrite (default false)", "in_place (default false)"],
                 "current_work_part": "SUPPORTED_WHEN_WRITABLE",
                 "checks": ["expressions", "sketch_geometry", "feature_history", "dimension_associations"],
-                "success_rotates": ["ownership_id", "binding_epoch"],
+                "rotation_semantics": "reopen=true or path/tag change rotates ownership_id and binding_epoch and invalidates plans; reopen=false with in_place=true and unchanged tag/path preserves credentials",
             },
             "model_control_enabled": False,
             "unavailable_reason": unavailable_reason,
@@ -3979,6 +4189,21 @@ class McpServer:
         if hole_adapter_available:
             capabilities["available_operations"].append("operation.prepare_hole")
             capabilities["model_native_geometry_support"]["prepare_operations"].append("operation.prepare_hole")
+        if v3_composition_adapter_available:
+            capabilities["available_operations"].append("operation.prepare_v3_composition")
+            capabilities["model_native_geometry_support"]["prepare_operations"].append("operation.prepare_v3_composition")
+            capabilities["model_v3_composition_write_support"] = {
+                "operation": "operation.prepare_v3_composition",
+                "step_kinds": ["expression", "extrude", "revolve", "prism", "boolean"],
+                "max_steps": 512,
+                "max_payload_bytes": 262_144,
+                "incremental_non_blank_parts": True,
+                "expression_prefix_lock": None,
+                "default_expression_style": "plain numeric constants (p#=<num>); named expression steps/formulas only when requested",
+                "artifact_scope": "current_work_part",
+                "supported_artifact_scopes": ["current_work_part", "saved_independent_copy"],
+                "execution": "prepare only; execute the reviewed returned plan with nx_execute_plan (or pass execute=true) and verify with nx_verify_part",
+            }
         if "unknown_operation_ids" in status:
             capabilities["unknown_operation_ids"] = status["unknown_operation_ids"]
         return capabilities
@@ -4011,6 +4236,7 @@ class McpServer:
         sweep = takeover and status.get("model_sweep_adapter_available") is True
         parameter_edits = takeover and status.get("model_parameter_edit_adapter_available") is True
         save_copy = takeover and status.get("model_save_copy_available") is True
+        save_options = save_copy and status.get("model_save_options_adapter_available") is True
         operations = list(_UG11_TRANSPORT_OPERATIONS) if scope else []
         if takeover:
             operations.extend(_UG11_READ_OPERATIONS)
@@ -4177,6 +4403,7 @@ class McpServer:
             "model_write_enabled": write_enabled,
             "model_feature_plan_adapter_available": feature_plans,
             "model_parameter_edit_adapter_available": parameter_edits,
+            "model_save_options_adapter_available": save_options,
             "model_save_copy_enabled": (save_copy and state == "AI_OWNED" and status.get("writes_halted") is False
                                         and not bool(self._unknown_operation_ids)
                                         and identity.get("artifact_scope") in ("current_work_part", "saved_independent_copy")
@@ -4241,6 +4468,11 @@ class McpServer:
             capabilities["model_v3_composition_write_support"] = {
                 "operation": "operation.prepare_v3_composition",
                 "step_kinds": ["expression", "extrude", "revolve", "prism", "boolean"],
+                "max_steps": 512,
+                "max_payload_bytes": 262_144,
+                "incremental_non_blank_parts": True,
+                "expression_prefix_lock": None,
+                "default_expression_style": "plain numeric constants (p#=<num>); named expression steps/formulas only when requested",
                 "artifact_scope": "current_work_part",
                 "supported_artifact_scopes": ["current_work_part", "saved_independent_copy"],
                 "execution": "prepare only; execute the reviewed returned plan with nx_execute_plan (or pass execute=true) and verify with nx_verify_part",
@@ -4476,7 +4708,7 @@ class McpServer:
                     "execution": {
                         "prepare": "read-only preview, execute with nx_execute_plan",
                         "verify": "call nx_verify_part to read back the groove geometry and feature history",
-                        "save_copy": "use nx_save_copy with reopen=true to verify the saved independent copy",
+                        "save_copy": "use nx_save_copy (reopen=true by default for round-trip verification; reopen=false, allow_overwrite, and in_place supported when available)",
                         "unknown_outcome": "query nx_get_operation without replaying the operation, writes remain halted",
                     },
                 }
@@ -4653,27 +4885,24 @@ class McpServer:
             capabilities["model_native_geometry_support"] = native_support
         if parameter_edits:
             capabilities["model_write_support"] = {
-                "operation": "set_driving_dimension_value",
+                "operation": "set_driving_dimension_value | set_feature_expression_value",
                 "availability_requires": [
                     "ownership_state=AI_OWNED", "model_parameter_edit_adapter_available", "writes_halted=false",
                 ],
-                "work_part_units": ["Millimeters"],
-                "expression_unit_symbol": "mm",
-                "requested_value": "finite positive decimal string",
-                "supported_geometry_signatures": [
-                    {"dimension_type": "DiameterDim", "geometry": "one full Arc; measured value is diameter"},
-                    {"dimension_type": "RadiusDim", "geometry": "one full Arc; measured value is radius"},
-                    {"dimension_type": "HorizontalDim", "geometry": "ArcCenter plus Point; absolute sketch-X offset"},
-                    {"dimension_type": "HorizontalDim", "geometry": "one Line with StartPoint and EndPoint; sketch-X endpoint projection"},
-                    {"dimension_type": "VerticalDim", "geometry": "one Line with StartPoint and EndPoint; sketch-Y endpoint projection"},
-                ],
+                "target_modes": {
+                    "sketch": "sketch_id + constraint_id + non-empty unit (any valid expression unit, not restricted to mm)",
+                    "feature_or_expression": "feature_id and/or expression_name + optional unit (empty/omitted adopts native unit or unitless)",
+                },
+                "requested_value": "finite numeric decimal literal string (no formulas; plain numeric constants p#=<num> default; adapters enforce >0 where geometry requires)",
+                "validation": "Modes are mutually exclusive. Prepare resolves the live target, expression unit, and value; execute verifies readback and expression/geometry change.",
             }
         if save_copy:
             capabilities["model_save_copy_support"] = {
-                "operation": "nxopen_saveas_new_prt",
-                "reopen_required": True,
+                "operation": "nxopen_save_copy_or_in_place",
+                "reopen_default": True,
+                "options": ["reopen (default true)", "allow_overwrite (default false)", "in_place (default false)"],
                 "checks": ["expression", "geometry", "history", "associations"],
-                "success_rotates": ["ownership_id", "binding_epoch"],
+                "rotation_semantics": "reopen=true or path/tag change rotates ownership_id and binding_epoch and invalidates plans; reopen=false with in_place=true and unchanged tag/path preserves credentials",
             }
         if "unknown_operation_ids" in status:
             capabilities["unknown_operation_ids"] = status["unknown_operation_ids"]
@@ -4745,16 +4974,49 @@ class McpServer:
 
     @classmethod
     def _validate_operation_prepare(cls, arguments: dict[str, Any]) -> dict[str, Any]:
-        request = {
+        has_sketch_id = "sketch_id" in arguments
+        has_constraint_id = "constraint_id" in arguments
+        has_feature_id = "feature_id" in arguments
+        has_expression_name = "expression_name" in arguments
+        has_sketch_mode = has_sketch_id or has_constraint_id
+        has_feature_mode = has_feature_id or has_expression_name
+        if has_sketch_mode and has_feature_mode:
+            raise _InvalidToolArguments(
+                "nx_prepare_operation target modes are mutually exclusive: pass either (sketch_id, constraint_id) or feature_id/expression_name"
+            )
+        if not has_sketch_mode and not has_feature_mode:
+            raise _InvalidToolArguments(
+                "nx_prepare_operation requires either (sketch_id, constraint_id) or at least one of feature_id, expression_name"
+            )
+        request: dict[str, Any] = {
             "operation_id": cls._validated_operation_id(arguments["operation_id"]),
             "ownership_id": cls._validated_nonempty_string(arguments["ownership_id"], "ownership_id"),
             "binding_epoch": cls._validated_positive_int(arguments["binding_epoch"], "binding_epoch"),
             "revision_id": cls._validated_nonempty_string(arguments["revision_id"], "revision_id"),
-            "sketch_id": cls._validated_nonempty_string(arguments["sketch_id"], "sketch_id"),
-            "constraint_id": cls._validated_nonempty_string(arguments["constraint_id"], "constraint_id"),
             "value": cls._validated_decimal_string(arguments["value"]),
-            "unit": cls._validated_unit_symbol(arguments["unit"]),
         }
+        if has_sketch_mode:
+            if not (has_sketch_id and has_constraint_id):
+                raise _InvalidToolArguments("sketch mode requires both sketch_id and constraint_id")
+            if "unit" not in arguments:
+                raise _InvalidToolArguments("sketch mode requires a non-empty unit")
+            request["sketch_id"] = cls._validated_nonempty_string(arguments["sketch_id"], "sketch_id")
+            request["constraint_id"] = cls._validated_nonempty_string(arguments["constraint_id"], "constraint_id")
+            request["unit"] = cls._validated_unit_symbol(arguments["unit"])
+        else:
+            if has_feature_id:
+                request["feature_id"] = cls._validated_bounded_nonempty_string(arguments["feature_id"], "feature_id", 4096)
+            if has_expression_name:
+                request["expression_name"] = cls._validated_bounded_nonempty_string(
+                    arguments["expression_name"], "expression_name", 256
+                )
+            raw_unit = arguments.get("unit", "")
+            if not isinstance(raw_unit, str):
+                raise _InvalidToolArguments("unit must be a string")
+            if raw_unit == "":
+                request["unit"] = ""
+            else:
+                request["unit"] = cls._validated_unit_symbol(raw_unit)
         return request
 
     @classmethod
@@ -5903,8 +6165,8 @@ class McpServer:
             encoded = json.dumps(request, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
         except (TypeError, ValueError, OverflowError, UnicodeError) as exc:
             raise _InvalidToolArguments("composition steps must contain finite JSON values") from exc
-        if len(encoded) > 14000:
-            raise _InvalidToolArguments("composition request exceeds 14000 bytes")
+        if len(encoded) > 262_144:
+            raise _InvalidToolArguments("composition request exceeds 262144 bytes")
         return request
 
     @classmethod
@@ -6292,15 +6554,32 @@ class McpServer:
 
     @classmethod
     def _validate_save_copy(cls, arguments: dict[str, Any]) -> dict[str, Any]:
-        reopen = arguments["reopen"]
-        if not isinstance(reopen, bool) or not reopen:
-            raise _InvalidToolArguments("reopen must be true for NX save-copy round-trip verification")
+        reopen = arguments.get("reopen", True)
+        if not isinstance(reopen, bool):
+            raise _InvalidToolArguments("reopen must be a boolean")
+        allow_overwrite = arguments.get("allow_overwrite", False)
+        if not isinstance(allow_overwrite, bool):
+            raise _InvalidToolArguments("allow_overwrite must be a boolean")
+        in_place = arguments.get("in_place", False)
+        if not isinstance(in_place, bool):
+            raise _InvalidToolArguments("in_place must be a boolean")
+        if in_place:
+            raw_target = arguments.get("target_path", "")
+            if not isinstance(raw_target, str):
+                raise _InvalidToolArguments("target_path must be a string")
+            target_path = "" if raw_target == "" else cls._validated_bounded_nonempty_string(raw_target, "target_path", 4096)
+        else:
+            if "target_path" not in arguments:
+                raise _InvalidToolArguments("target_path is required when in_place is false")
+            target_path = cls._validated_bounded_nonempty_string(arguments["target_path"], "target_path", 4096)
         return {
             "operation_id": cls._validated_operation_id(arguments["operation_id"]),
             "ownership_id": cls._validated_nonempty_string(arguments["ownership_id"], "ownership_id"),
             "binding_epoch": cls._validated_positive_int(arguments["binding_epoch"], "binding_epoch"),
-            "target_path": cls._validated_nonempty_string(arguments["target_path"], "target_path"),
-            "reopen": True,
+            "target_path": target_path,
+            "reopen": reopen,
+            "allow_overwrite": allow_overwrite,
+            "in_place": in_place,
         }
 
     @staticmethod

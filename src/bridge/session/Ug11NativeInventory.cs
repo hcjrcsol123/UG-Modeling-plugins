@@ -540,6 +540,7 @@ internal static class Ug11NativeInventory
                 string expressionName = null;
                 string expressionRhs = null;
                 string value = null;
+                string unit = "";
                 try
                 {
                     expression = dimension.AssociatedExpression;
@@ -547,6 +548,9 @@ internal static class Ug11NativeInventory
                     {
                         expressionName = expression.Name;
                         expressionRhs = expression.RightHandSide;
+                        unit = expression.Units != null && expression.Units.Abbreviation != null
+                            ? expression.Units.Abbreviation
+                            : "";
                         double v = expression.Value;
                         if (!Double.IsNaN(v) && !Double.IsInfinity(v))
                             value = v.ToString("R", CultureInfo.InvariantCulture);
@@ -569,6 +573,7 @@ internal static class Ug11NativeInventory
                     { "expression_name", expressionName },
                     { "expression_value", value }, { "value", value },
                     { "expression_rhs", expressionRhs },
+                    { "unit", unit },
                     { "geometry_refs", new List<object>(references.ConvertAll<object>(delegate(string item) { return item; })) }
                 });
             }

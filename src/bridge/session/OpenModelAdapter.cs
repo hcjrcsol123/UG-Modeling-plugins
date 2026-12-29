@@ -12,9 +12,9 @@ using NXOpen.UF;
 using NxSketchMcp.M2;
 
 // NXOpen-backed adapter. M2Bridge calls these methods only after takeover and
-// only on the WinForms dispatcher thread. Parameter edits are opt-in and limited
-// to a revalidated Driving sketch dimension with a supported geometry readback.
-public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAdapter, IM2M27ModelAdapter, IM3OperationAdapter,
+// only on the WinForms dispatcher thread. Parameter edits support Driving numeric
+// sketch dimensions as well as 3D feature and part numeric expressions.
+public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAdapter, IM2M27ModelAdapter, IM2SaveOptionsAdapter, IM3OperationAdapter,
     IM3DatumPlaneOperationAdapter, IM3RevolveOperationAdapter, IM3HoleOperationAdapter, IM3BooleanOperationAdapter, IM3EdgeBlendOperationAdapter, IM3ChamferOperationAdapter, IM3FeaturePatternOperationAdapter, IM3FeatureMirrorOperationAdapter, IM3SpatialCurveOperationAdapter, IM3SweepOperationAdapter, IM3SketchCornerOperationAdapter, IM3SketchOffsetOperationAdapter,
     IM4FaceQueryAdapter, IM7HelicalOperationAdapter, IV3ReferenceAdapter, IV3ReferenceDetailAdapter
 {
@@ -134,17 +134,28 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
     private sealed class ParameterPlanState
     {
         internal BindingState Binding;
+        internal bool IsFeatureExpression;
+        internal bool IsGenericSketchDimension;
+        internal bool ComputedSizeUnitAligned;
         internal Sketch Sketch;
         internal SketchDimensionalConstraint Dimension;
+        internal Feature Feature;
         internal Expression Expression;
         internal Unit Unit;
         internal string RevisionId;
         internal string SemanticSnapshot;
         internal string FullGeometrySnapshot;
+        internal string FullGeometrySnapshotAfter;
         internal List<object> HistorySnapshot;
+        internal List<object> FeatureHistoryStructureBefore;
         internal List<object> AssociationSnapshot;
+        internal List<object> SketchConstraintAssociationsBefore;
+        internal List<object> BodyMeasurementsBefore;
+        internal List<object> BodyMeasurementsAfterExecute;
         internal string SketchId;
         internal string ConstraintId;
+        internal string FeatureId;
+        internal string RequestedFeatureId;
         internal string SketchFeatureId;
         internal string ExpressionName;
         internal string ExpressionRightHandSide;
@@ -153,6 +164,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         internal string GeometrySignature;
         internal string GeometryKind;
         internal List<string> GeometryRefs;
+        internal List<string> UsingFeatureIds;
         internal double CurrentExpressionValue;
         internal double GeometryValue;
         internal double RequestedValue;
@@ -165,12 +177,18 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
     private sealed class ParameterTarget
     {
+        internal bool IsFeatureExpression;
+        internal bool IsGenericSketchDimension;
+        internal bool ComputedSizeUnitAligned;
         internal Sketch Sketch;
         internal SketchDimensionalConstraint Dimension;
+        internal Feature Feature;
         internal Expression Expression;
         internal Unit Unit;
         internal string SketchId;
         internal string ConstraintId;
+        internal string FeatureId;
+        internal string ExpressionName;
         internal string ExpressionRightHandSide;
         internal string UnitSymbol;
         internal string DimensionType;
@@ -178,6 +196,8 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         internal string GeometrySignature;
         internal string GeometryKind;
         internal List<string> GeometryRefs;
+        internal List<string> UsingFeatureIds;
+        internal List<object> BodyMeasurements;
         internal double ExpressionValue;
         internal double GeometryValue;
         internal Dictionary<string, object> GeometryReadback;
@@ -786,12 +806,21 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
     public M2ParameterPlanSnapshot PrepareParameterEdit(M2ModelBinding binding, M2ParameterEditRequest request)
     {
         if (request == null) throw new M2ModelException("INVALID_REQUEST", "parameter edit request is required");
-        if (String.IsNullOrWhiteSpace(request.RevisionId) || String.IsNullOrWhiteSpace(request.SketchId) ||
-            String.IsNullOrWhiteSpace(request.ConstraintId) || String.IsNullOrWhiteSpace(request.ValueText) ||
-            String.IsNullOrWhiteSpace(request.Unit))
-            throw new M2ModelException("INVALID_REQUEST", "revision_id, sketch_id, constraint_id, value_text and unit are required");
+        if (String.IsNullOrWhiteSpace(request.RevisionId) || String.IsNullOrWhiteSpace(request.ValueText))
+            throw new M2ModelException("INVALID_REQUEST", "revision_id and value_text are required");
 
-        double requestedValue = ParsePositiveMillimeters(request.ValueText, "value_text");
+        bool hasSketch = !String.IsNullOrWhiteSpace(request.SketchId) || !String.IsNullOrWhiteSpace(request.ConstraintId);
+        bool hasFeatureOrExpr = !String.IsNullOrWhiteSpace(request.FeatureId) || !String.IsNullOrWhiteSpace(request.ExpressionName);
+        if (hasSketch && hasFeatureOrExpr)
+            throw new M2ModelException("INVALID_REQUEST", "cannot mix sketch_id/constraint_id with feature_id/expression_name");
+        if (!hasSketch && !hasFeatureOrExpr)
+            throw new M2ModelException("INVALID_REQUEST", "either sketch_id+constraint_id or feature_id/expression_name is required");
+        if (hasSketch && (String.IsNullOrWhiteSpace(request.SketchId) ||
+            String.IsNullOrWhiteSpace(request.ConstraintId) || String.IsNullOrWhiteSpace(request.Unit)))
+            throw new M2ModelException("INVALID_REQUEST", "sketch_id, constraint_id and unit are required for sketch dimension edits");
+
+        double requestedValue = ParseFiniteNumericValue(request.ValueText, "value_text");
+        string normalizedRequestedUnit = String.IsNullOrWhiteSpace(request.Unit) ? String.Empty : request.Unit.Trim();
         BindingState state = RequireState(binding);
         RequireWritableSimplePart(state.WorkPart);
         string bindingReason;
@@ -810,56 +839,90 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         if (!String.Equals(request.RevisionId, binding.RevisionId, StringComparison.Ordinal))
             throw new M2ModelException("STALE_REVISION", "model semantics changed while preparing the parameter edit");
         RefreshM4SupportTracksFromPart(state.WorkPart, state);
-        RequireM4SubtractContourEditSupported(state.WorkPart, state, request.SketchId);
+        if (hasSketch)
+            RequireM4SubtractContourEditSupported(state.WorkPart, state, request.SketchId);
 
         ParameterTarget target;
         string fullGeometrySnapshot;
         try
         {
-            RequireMillimeterPartAndUnit(state.WorkPart, request.Unit, null);
-            target = ResolveParameterTarget(state.WorkPart, request.SketchId, request.ConstraintId);
-            if (target.Sketch.Feature == null || target.Sketch.Feature.IsOccurrence ||
-                target.Sketch.Feature.OwningPart == null || target.Sketch.Feature.OwningPart.Tag != state.WorkPart.Tag)
-                throw new M2ModelException("SKETCH_HISTORY_UNAVAILABLE", "the selected Sketch has no native feature history; only supported operations that append new features are available");
+            if (hasSketch)
+            {
+                target = ResolveParameterTarget(state.WorkPart, request.SketchId, request.ConstraintId);
+                if (target.Sketch.Feature == null || target.Sketch.Feature.IsOccurrence ||
+                    target.Sketch.Feature.OwningPart == null || target.Sketch.Feature.OwningPart.Tag != state.WorkPart.Tag)
+                    throw new M2ModelException("SKETCH_HISTORY_UNAVAILABLE", "the selected Sketch has no native feature history; only supported operations that append new features are available");
+            }
+            else
+            {
+                target = ResolveFeatureExpressionTarget(state.WorkPart, request.FeatureId, request.ExpressionName, normalizedRequestedUnit);
+                RequireM4FeatureExpressionEditSupported(state.WorkPart, state, target);
+            }
             fullGeometrySnapshot = CaptureFullGeometry(state.WorkPart);
         }
         catch (M2ModelException) { throw; }
         catch (Exception ex)
         {
-            throw new M2ModelException("PARAMETER_PREPARE_FAILED", "selected dimension could not be inspected safely (" + ex.GetType().Name + ")");
+            throw new M2ModelException("PARAMETER_PREPARE_FAILED", "selected parameter could not be inspected safely (" + ex.GetType().Name + ")");
         }
-        if (!String.Equals(target.UnitSymbol, request.Unit, StringComparison.Ordinal))
-            throw new M2ModelException("UNIT_MISMATCH", "requested unit must exactly match the associated expression unit symbol");
-        if (!NearlyEqual(target.ExpressionValue, target.GeometryValue))
-            throw new M2ModelException("UNSUPPORTED_PARAMETER", "associated expression value does not match the measured target geometry");
+
+        if (hasSketch)
+        {
+            if (!String.Equals(target.UnitSymbol, normalizedRequestedUnit, StringComparison.Ordinal))
+                throw new M2ModelException("UNIT_MISMATCH", "requested unit must exactly match the associated expression unit symbol");
+            if (IsPositiveOnlySketchParameter(target) && requestedValue <= 0.0)
+                throw new M2ModelException("INVALID_VALUE", "value_text must be positive for this geometric dimension");
+            if (String.Equals(target.GeometryKind, "HORIZONTAL_ARC_CENTER_TO_POINT", StringComparison.Ordinal) && requestedValue < 0.0)
+                throw new M2ModelException("INVALID_VALUE", "value_text must be non-negative for this distance dimension");
+            if (target.IsGenericSketchDimension && target.ComputedSizeUnitAligned && requestedValue < 0.0)
+                throw new M2ModelException("INVALID_VALUE", "value_text must be non-negative for this magnitude-measured sketch dimension");
+            if ((!target.IsGenericSketchDimension || target.ComputedSizeUnitAligned) &&
+                !NearlyEqual(target.ExpressionValue, target.GeometryValue))
+                throw new M2ModelException("UNSUPPORTED_PARAMETER", "associated expression value does not match the measured target geometry");
+        }
+        else if (!String.IsNullOrEmpty(normalizedRequestedUnit) &&
+            !String.Equals(target.UnitSymbol, normalizedRequestedUnit, StringComparison.Ordinal))
+        {
+            throw new M2ModelException("UNIT_MISMATCH", "requested unit must exactly match the expression unit symbol");
+        }
 
         ParameterPlanState planState = new ParameterPlanState();
         planState.Binding = state;
+        planState.IsFeatureExpression = target.IsFeatureExpression;
+        planState.IsGenericSketchDimension = target.IsGenericSketchDimension;
+        planState.ComputedSizeUnitAligned = target.ComputedSizeUnitAligned;
         planState.SemanticSnapshot = CanonicalSemanticSnapshot(preparedCapture.Snapshot);
         planState.FullGeometrySnapshot = fullGeometrySnapshot;
         planState.HistorySnapshot = HistoryProjection(preparedCapture.Snapshot);
+        planState.FeatureHistoryStructureBefore = FeatureHistoryStructureProjection(preparedCapture.Snapshot);
         planState.AssociationSnapshot = AssociationProjection(preparedCapture.Snapshot);
+        planState.SketchConstraintAssociationsBefore = SketchConstraintAssociationProjection(preparedCapture.Snapshot);
+        planState.BodyMeasurementsBefore = target.IsFeatureExpression ? target.BodyMeasurements : BodyMeasurementProjection(preparedCapture.Snapshot);
         planState.Sketch = target.Sketch;
         planState.Dimension = target.Dimension;
+        planState.Feature = target.Feature;
         planState.Expression = target.Expression;
         planState.Unit = target.Unit;
         planState.RevisionId = binding.RevisionId;
         planState.SketchId = target.SketchId;
         planState.ConstraintId = target.ConstraintId;
-        planState.SketchFeatureId = target.Sketch.Feature == null
-            ? null : RequiredJournalId(target.Sketch.Feature, "sketch feature");
-        planState.ExpressionName = target.Expression.Name;
+        planState.FeatureId = target.FeatureId;
+        planState.RequestedFeatureId = String.IsNullOrWhiteSpace(request.FeatureId) ? null : request.FeatureId.Trim();
+        planState.SketchFeatureId = target.Sketch != null && target.Sketch.Feature != null
+            ? RequiredJournalId(target.Sketch.Feature, "sketch feature") : null;
+        planState.ExpressionName = target.ExpressionName;
         planState.ExpressionRightHandSide = target.ExpressionRightHandSide;
         planState.UnitSymbol = target.UnitSymbol;
         planState.DimensionType = target.DimensionType;
         planState.GeometrySignature = target.GeometrySignature;
         planState.GeometryKind = target.GeometryKind;
         planState.GeometryRefs = CopyStrings(target.GeometryRefs);
+        planState.UsingFeatureIds = CopyStrings(target.UsingFeatureIds);
         planState.CurrentExpressionValue = target.ExpressionValue;
         planState.GeometryValue = target.GeometryValue;
         planState.RequestedValue = requestedValue;
         planState.RequestedValueText = request.ValueText.Trim();
-        planState.RequestedUnit = request.Unit;
+        planState.RequestedUnit = normalizedRequestedUnit;
         planState.GeometryBefore = Clone(target.GeometryReadback);
         planState.M4SupportAssociationsBefore = M4SupportSnapshot(state);
         planState.HasM4SupportAssociations = planState.M4SupportAssociationsBefore.Count > 0;
@@ -868,10 +931,11 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         snapshot.RevisionId = binding.RevisionId;
         snapshot.SketchId = target.SketchId;
         snapshot.ConstraintId = target.ConstraintId;
+        snapshot.FeatureId = target.IsFeatureExpression ? target.FeatureId : null;
         snapshot.DimensionType = target.DimensionType;
         snapshot.DimensionState = target.DimensionState;
         snapshot.SketchFeatureId = planState.SketchFeatureId;
-        snapshot.ExpressionName = target.Expression.Name;
+        snapshot.ExpressionName = target.ExpressionName;
         snapshot.ExpressionRightHandSide = target.ExpressionRightHandSide;
         snapshot.CurrentValue = NumberText(target.ExpressionValue);
         snapshot.Unit = target.UnitSymbol;
@@ -892,6 +956,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         evidence.Add("after_rhs", null);
         evidence.Add("after_value", null);
         evidence.Add("after_unit", null);
+        evidence.Add("expression_after", null);
         evidence.Add("geometry_after", null);
 
         ParameterPlanState plan = prepared == null ? null : prepared.AdapterState as ParameterPlanState;
@@ -917,14 +982,19 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             return ParameterResult("UNCHANGED", binding.RevisionId, evidence, "INVALID_PLAN", "prepared plan fields do not match its retained NX state");
 
         double parsedRequested;
-        try { parsedRequested = ParsePositiveMillimeters(requestedValue, "requested_value"); }
+        try { parsedRequested = ParseFiniteNumericValue(requestedValue, "requested_value"); }
         catch (M2ModelException ex)
         {
             return ParameterResult("UNCHANGED", binding.RevisionId, evidence, ex.Code, ex.Message);
         }
+        string normalizedReqUnit = String.IsNullOrWhiteSpace(requestedUnit) ? String.Empty : requestedUnit.Trim();
+        bool unitMatchesPlan = plan.IsFeatureExpression
+            ? (String.Equals(normalizedReqUnit, plan.RequestedUnit, StringComparison.Ordinal) ||
+               String.Equals(normalizedReqUnit, plan.UnitSymbol, StringComparison.Ordinal))
+            : String.Equals(normalizedReqUnit, plan.RequestedUnit, StringComparison.Ordinal);
         if (!NearlyEqual(parsedRequested, plan.RequestedValue) ||
             !String.Equals(requestedValue == null ? null : requestedValue.Trim(), plan.RequestedValueText, StringComparison.Ordinal) ||
-            !String.Equals(requestedUnit, plan.RequestedUnit, StringComparison.Ordinal))
+            !unitMatchesPlan)
             return ParameterResult("UNCHANGED", binding.RevisionId, evidence, "INVALID_REQUEST", "execution value and unit must match the prepared request");
 
         string bindingReason;
@@ -949,6 +1019,12 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             if (!String.Equals(CanonicalSemanticSnapshot(currentCapture.Snapshot), plan.SemanticSnapshot, StringComparison.Ordinal) ||
                 !String.Equals(CaptureFullGeometry(state.WorkPart), plan.FullGeometrySnapshot, StringComparison.Ordinal))
                 return ParameterResult("UNCHANGED", binding.RevisionId, evidence, "STALE_GEOMETRY", "part geometry or semantic state changed after parameter preparation");
+            if (plan.IsFeatureExpression)
+            {
+                Dictionary<string, object> preBodyDiff;
+                if (!BodyMeasurementRecordsEqual(plan.BodyMeasurementsBefore, BodyMeasurementProjection(currentCapture.Snapshot), out preBodyDiff))
+                    return ParameterResult("UNCHANGED", binding.RevisionId, evidence, "STALE_GEOMETRY", "part body measurements changed after parameter preparation");
+            }
         }
         catch (Exception ex)
         {
@@ -962,8 +1038,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         try
         {
             RequireWritableSimplePart(state.WorkPart);
-            RequireMillimeterPartAndUnit(state.WorkPart, requestedUnit, plan.UnitSymbol);
-            current = ResolveParameterTarget(state.WorkPart, plan.SketchId, plan.ConstraintId);
+            current = ResolvePlanTarget(state.WorkPart, plan);
             RequireSameTarget(plan, current);
         }
         catch (M2ModelException ex)
@@ -974,25 +1049,34 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         }
         catch (Exception ex)
         {
-            return ParameterResult("UNCHANGED", binding.RevisionId, evidence, "PARAMETER_READ_FAILED", "selected dimension could not be revalidated (" + ex.GetType().Name + ")");
+            return ParameterResult("UNCHANGED", binding.RevisionId, evidence, "PARAMETER_READ_FAILED", "selected parameter could not be revalidated (" + ex.GetType().Name + ")");
         }
 
-        if (!String.Equals(current.ExpressionRightHandSide, plan.ExpressionRightHandSide, StringComparison.Ordinal) ||
+        bool staleParam = !String.Equals(current.ExpressionRightHandSide, plan.ExpressionRightHandSide, StringComparison.Ordinal) ||
             !NearlyEqual(current.ExpressionValue, plan.CurrentExpressionValue) ||
-            !NearlyEqual(current.GeometryValue, plan.GeometryValue))
+            (!plan.IsFeatureExpression && (!plan.IsGenericSketchDimension || plan.ComputedSizeUnitAligned) &&
+             !NearlyEqual(current.GeometryValue, plan.GeometryValue));
+        if (staleParam)
             return ParameterResult("UNCHANGED", binding.RevisionId, evidence, "STALE_PARAMETER", "selected expression or measured geometry changed after preparation");
 
         evidence["association_verified_before"] = true;
         evidence["unit_verified_before"] = true;
-        if (NearlyEqual(parsedRequested, current.GeometryValue) && NearlyEqual(parsedRequested, current.ExpressionValue))
+        bool alreadyAtRequested = plan.IsFeatureExpression
+            ? (NearlyEqual(parsedRequested, current.ExpressionValue) && IsNumericRhsEqual(current.ExpressionRightHandSide, parsedRequested))
+            : (NearlyEqual(parsedRequested, current.GeometryValue) && NearlyEqual(parsedRequested, current.ExpressionValue) &&
+               IsNumericRhsEqual(current.ExpressionRightHandSide, parsedRequested));
+        if (alreadyAtRequested)
         {
             SetFinalReadbackEvidence(evidence, current);
             evidence["readback_verified"] = true;
             return ParameterResult("UNCHANGED", binding.RevisionId, evidence, null, null);
         }
 
+        string undoMarkName = plan.IsFeatureExpression
+            ? "M2 feature expression edit"
+            : "M2 selected sketch dimension edit";
         Session.UndoMarkId mark;
-        try { mark = state.Session.SetUndoMark(Session.MarkVisibility.Invisible, "M2 selected sketch dimension edit"); }
+        try { mark = state.Session.SetUndoMark(Session.MarkVisibility.Invisible, undoMarkName); }
         catch (Exception ex)
         {
             return ParameterResult("UNCHANGED", binding.RevisionId, evidence, "UPDATE_FAILED", "could not create an NX update mark (" + ex.GetType().Name + ")");
@@ -1000,20 +1084,42 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
         int updateErrors = -1;
         bool updateCallReturned = false;
+        bool bodiesConsistent = false;
         string operationError = null;
         ParameterTarget after = null;
         bool m4SupportsValid = true;
         List<object> m4SupportEvidence = new List<object>();
         M2ModelException operationUnknown = null;
+        bool fullGeometryChanged = false;
+        string fullGeometryAfter = null;
         try
         {
             evidence["write_attempted"] = true;
-            state.WorkPart.Expressions.EditExpressionWithUnits(current.Expression, current.Unit, plan.RequestedValueText);
-            updateErrors = state.Session.UpdateManager.DoUpdate(mark);
+            if (current.Unit != null)
+                state.WorkPart.Expressions.EditExpressionWithUnits(current.Expression, current.Unit, plan.RequestedValueText);
+            else
+                current.Expression.RightHandSide = plan.RequestedValueText;
+            updateErrors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
             updateCallReturned = true;
             evidence["update_error_count"] = updateErrors;
-            after = ResolveParameterTarget(state.WorkPart, plan.SketchId, plan.ConstraintId);
+            if (updateErrors == 0)
+            {
+                if (plan.IsFeatureExpression && current.Feature != null)
+                    SimpleFeatureVerification.VerifyBodiesConsistent(SimpleFeatureVerification.GetFeatureBodies(current.Feature));
+                Body[] allBodies = state.WorkPart.Bodies.ToArray();
+                if (allBodies != null && allBodies.Length > 0)
+                    SimpleFeatureVerification.VerifyBodiesConsistent(allBodies);
+                bodiesConsistent = true;
+                evidence["bodies_consistent"] = true;
+            }
+            after = ResolvePlanTarget(state.WorkPart, plan);
             RequireSameTarget(plan, after);
+            if (plan.IsGenericSketchDimension)
+            {
+                fullGeometryAfter = CaptureFullGeometry(state.WorkPart);
+                fullGeometryChanged = !String.Equals(fullGeometryAfter, plan.FullGeometrySnapshot, StringComparison.Ordinal);
+                evidence["full_geometry_changed"] = fullGeometryChanged;
+            }
             m4SupportsValid = ValidateM4SupportTracks(state, out m4SupportEvidence, null);
             evidence["support_associations_before"] = plan.M4SupportAssociationsBefore ?? new List<object>();
             evidence["support_associations_after"] = m4SupportEvidence;
@@ -1026,15 +1132,52 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             operationUnknown = M3AnalysisStateUnknownOrNull(ex);
             operationError = operationUnknown != null
                 ? operationUnknown.Message
-                : "parameter edit or verification failed (" + ex.GetType().Name + ")";
+                : "parameter edit or verification failed (" + ex.GetType().Name + ": " + ex.Message + ")";
         }
 
-        bool geometryChanged = after != null && !NearlyEqual(after.GeometryValue, plan.GeometryValue);
-        bool appliedReadback = updateCallReturned && updateErrors == 0 && after != null &&
-            geometryChanged && NearlyEqual(after.ExpressionValue, parsedRequested) &&
-            NearlyEqual(after.GeometryValue, parsedRequested) &&
-            String.Equals(after.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) &&
-            IsNumericRhsEqual(after.ExpressionRightHandSide, parsedRequested) && m4SupportsValid;
+        bool expressionChanged = after != null &&
+            (!NearlyEqual(after.ExpressionValue, plan.CurrentExpressionValue) ||
+             !String.Equals(after.ExpressionRightHandSide, plan.ExpressionRightHandSide, StringComparison.Ordinal));
+        bool geometryChanged;
+        bool appliedReadback;
+        if (plan.IsFeatureExpression)
+        {
+            Dictionary<string, object> bodyDiff = null;
+            bool bodiesChanged = after != null &&
+                !BodyMeasurementRecordsEqual(plan.BodyMeasurementsBefore, after.BodyMeasurements, out bodyDiff);
+            geometryChanged = bodiesChanged;
+            evidence["bodies_changed"] = bodiesChanged;
+            if (bodyDiff != null) evidence["body_measurements_comparison"] = bodyDiff;
+            appliedReadback = updateCallReturned && updateErrors == 0 && bodiesConsistent && after != null &&
+                (expressionChanged || bodiesChanged) &&
+                NearlyEqual(after.ExpressionValue, parsedRequested) &&
+                String.Equals(after.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) &&
+                IsNumericRhsEqual(after.ExpressionRightHandSide, parsedRequested) && m4SupportsValid;
+        }
+        else if (plan.IsGenericSketchDimension)
+        {
+            bool alignedGeometryVerified = plan.ComputedSizeUnitAligned
+                ? (after != null && after.ComputedSizeUnitAligned &&
+                   !NearlyEqual(after.GeometryValue, plan.GeometryValue) &&
+                   NearlyEqual(after.GeometryValue, parsedRequested))
+                : fullGeometryChanged;
+            geometryChanged = alignedGeometryVerified;
+            appliedReadback = updateCallReturned && updateErrors == 0 && bodiesConsistent && after != null &&
+                alignedGeometryVerified &&
+                NearlyEqual(after.ExpressionValue, parsedRequested) &&
+                String.Equals(after.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) &&
+                IsNumericRhsEqual(after.ExpressionRightHandSide, parsedRequested) && m4SupportsValid;
+        }
+        else
+        {
+            geometryChanged = after != null && !NearlyEqual(after.GeometryValue, plan.GeometryValue);
+            appliedReadback = updateCallReturned && updateErrors == 0 && bodiesConsistent && after != null &&
+                geometryChanged && NearlyEqual(after.ExpressionValue, parsedRequested) &&
+                NearlyEqual(after.GeometryValue, parsedRequested) &&
+                String.Equals(after.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) &&
+                IsNumericRhsEqual(after.ExpressionRightHandSide, parsedRequested) && m4SupportsValid;
+        }
+        evidence["expression_changed"] = expressionChanged;
         evidence["geometry_changed"] = geometryChanged;
         evidence["readback_verified"] = appliedReadback;
         if (after != null)
@@ -1049,6 +1192,11 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
         if (appliedReadback)
         {
+            if (plan.IsFeatureExpression)
+                plan.BodyMeasurementsAfterExecute = after.BodyMeasurements;
+            if (plan.IsGenericSketchDimension)
+                plan.FullGeometrySnapshotAfter = fullGeometryAfter;
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
             SetFinalReadbackEvidence(evidence, after);
             try
             {
@@ -1070,9 +1218,11 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         if (operationError == null)
             operationError = updateCallReturned && updateErrors != 0
                 ? "NX update reported errors"
-                : geometryChanged ? "expression and geometry readback did not match the requested value" : "selected geometry did not move to the requested value";
+                : (geometryChanged || expressionChanged)
+                    ? "expression and geometry readback did not match the requested value"
+                    : "selected parameter did not move to the requested value";
         evidence["operation_error"] = operationError;
-        string restorationState = TryRestoreParameter(binding, state, plan, mark, evidence);
+        string restorationState = TryRestoreParameter(binding, state, plan, mark, undoMarkName, evidence);
         TryDeleteUndoMark(state.Session, mark);
         if (String.Equals(restorationState, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal))
         {
@@ -1119,21 +1269,145 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
         SnapshotResult captured = Capture(binding, state);
         ParameterTarget actual;
-        try { actual = ResolveParameterTarget(state.WorkPart, plan.SketchId, plan.ConstraintId); }
+        try { actual = ResolvePlanTarget(state.WorkPart, plan); }
         catch (M2ModelException ex)
         {
             M2PartVerificationResult rejected = VerificationFailure(binding.RevisionId, ex.Code + ": " + ex.Message);
             rejected.ErrorCode = "PART_VERIFICATION_FAILED";
-            rejected.ErrorMessage = "The selected Driving expression or geometry relationship could not be resolved from the live NX model.";
+            rejected.ErrorMessage = plan.IsFeatureExpression
+                ? "The selected feature or part expression could not be resolved from the live NX model."
+                : "The selected Driving expression or geometry relationship could not be resolved from the live NX model.";
             return rejected;
+        }
+
+        if (plan.IsFeatureExpression)
+        {
+            bool exprMatches = String.Equals(actual.ExpressionName, plan.ExpressionName, StringComparison.Ordinal) &&
+                String.Equals(actual.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) &&
+                NearlyEqual(actual.ExpressionValue, plan.RequestedValue) &&
+                IsNumericRhsEqual(actual.ExpressionRightHandSide, plan.RequestedValue);
+
+            bool bodiesConsistent = true;
+            string bodyConsistencyError = null;
+            try
+            {
+                if (actual.Feature != null)
+                    SimpleFeatureVerification.VerifyBodiesConsistent(SimpleFeatureVerification.GetFeatureBodies(actual.Feature));
+                Body[] allBodies = state.WorkPart.Bodies.ToArray();
+                if (allBodies != null && allBodies.Length > 0)
+                    SimpleFeatureVerification.VerifyBodiesConsistent(allBodies);
+            }
+            catch (Exception ex)
+            {
+                bodiesConsistent = false;
+                bodyConsistencyError = ex.GetType().Name + ": " + ex.Message;
+            }
+            Dictionary<string, object> verifyBodyDiff = null;
+            bool bodiesMatchExecute = plan.BodyMeasurementsAfterExecute == null ||
+                BodyMeasurementRecordsEqual(plan.BodyMeasurementsAfterExecute, actual.BodyMeasurements, out verifyBodyDiff);
+            bool geomMatches = bodiesConsistent && bodiesMatchExecute && actual.GeometryReadback != null;
+
+            Dictionary<string, object> featHistoryEvidence;
+            bool selectedFeatMatches = plan.FeatureId == null
+                ? BuildPartExpressionHistoryEvidence(state.WorkPart, actual.Expression, out featHistoryEvidence)
+                : SelectedFeatureHistoryMatches(state.WorkPart, actual.Feature, plan.FeatureId, out featHistoryEvidence);
+            List<object> currentStructure = FeatureHistoryStructureProjection(captured.Snapshot);
+            featHistoryEvidence.Add("before", plan.FeatureHistoryStructureBefore);
+            featHistoryEvidence.Add("after", currentStructure);
+            bool histMatches = selectedFeatMatches &&
+                SemanticValuesEqual(plan.FeatureHistoryStructureBefore, currentStructure, "history");
+
+            List<object> currentSketchConstraints = SketchConstraintAssociationProjection(captured.Snapshot);
+            bool targetSigMatches = true;
+            string targetSigReason = null;
+            try { RequireSameTarget(plan, actual); }
+            catch (M2ModelException ex)
+            {
+                targetSigMatches = false;
+                targetSigReason = ex.Code + ": " + ex.Message;
+            }
+            bool assocMatches = targetSigMatches &&
+                SemanticValuesEqual(plan.SketchConstraintAssociationsBefore, currentSketchConstraints, "associations");
+            List<object> featSupportNow;
+            bool featSupportMatches = ValidateM4SupportTracks(state, out featSupportNow, null);
+
+            Dictionary<string, object> exprEv = new Dictionary<string, object>(StringComparer.Ordinal);
+            exprEv.Add("feature_id", plan.FeatureId);
+            exprEv.Add("expression_name", actual.ExpressionName);
+            exprEv.Add("expected_value", NumberText(plan.RequestedValue));
+            exprEv.Add("actual_rhs", actual.ExpressionRightHandSide);
+            exprEv.Add("actual_value", NumberText(actual.ExpressionValue));
+            exprEv.Add("unit", actual.UnitSymbol);
+
+            Dictionary<string, object> geomEv = new Dictionary<string, object>(StringComparer.Ordinal);
+            geomEv.Add("feature_id", plan.FeatureId);
+            geomEv.Add("expression_name", actual.ExpressionName);
+            geomEv.Add("bodies_consistent", bodiesConsistent);
+            geomEv.Add("bodies_match_execute", bodiesMatchExecute);
+            if (verifyBodyDiff != null) geomEv.Add("body_measurements_comparison", verifyBodyDiff);
+            if (bodyConsistencyError != null) geomEv.Add("body_consistency_error", bodyConsistencyError);
+            geomEv.Add("expected_value", NumberText(plan.RequestedValue));
+            geomEv.Add("actual_value", NumberText(actual.ExpressionValue));
+            geomEv.Add("geometry", actual.GeometryReadback);
+
+            Dictionary<string, object> assocEv = new Dictionary<string, object>(StringComparer.Ordinal);
+            assocEv.Add("feature_id", plan.FeatureId);
+            assocEv.Add("expression_name", actual.ExpressionName);
+            assocEv.Add("using_feature_ids", ObjectStrings(actual.UsingFeatureIds));
+            assocEv.Add("unit", actual.UnitSymbol);
+            assocEv.Add("target_signature_verified", targetSigMatches);
+            assocEv.Add("target_signature_reason", targetSigReason);
+            assocEv.Add("before", plan.SketchConstraintAssociationsBefore);
+            assocEv.Add("after", currentSketchConstraints);
+
+            Dictionary<string, object> featSupportEv = new Dictionary<string, object>(StringComparer.Ordinal);
+            featSupportEv.Add("before", plan.M4SupportAssociationsBefore ?? new List<object>());
+            featSupportEv.Add("after", featSupportNow);
+            featSupportEv.Add("native_unique_domain_verified", featSupportMatches);
+
+            Dictionary<string, object> featChecks = new Dictionary<string, object>(StringComparer.Ordinal);
+            featChecks.Add("expression", VerificationCheck(exprMatches ? "VERIFIED" : "MISMATCH", exprEv));
+            featChecks.Add("geometry", VerificationCheck(geomMatches ? "VERIFIED" : "MISMATCH", geomEv));
+            featChecks.Add("history", VerificationCheck(histMatches ? "VERIFIED" : "MISMATCH", featHistoryEvidence));
+            featChecks.Add("associations", VerificationCheck(assocMatches ? "VERIFIED" : "MISMATCH", assocEv));
+            if (plan.HasM4SupportAssociations)
+                featChecks.Add("support_associations", VerificationCheck(featSupportMatches ? "VERIFIED" : "MISMATCH", featSupportEv));
+            bool featVerified = exprMatches && geomMatches && histMatches && assocMatches &&
+                (!plan.HasM4SupportAssociations || featSupportMatches);
+            return new M2PartVerificationResult
+            {
+                Verified = featVerified,
+                RevisionId = binding.RevisionId,
+                Checks = featChecks,
+                ErrorCode = featVerified ? null : "PART_VERIFICATION_FAILED",
+                ErrorMessage = featVerified ? null : "The live NX expression, body consistency, feature history, or associations differ from the successful execute plan."
+            };
         }
 
         bool expressionMatches = String.Equals(actual.Expression.Name, plan.ExpressionName, StringComparison.Ordinal) &&
             String.Equals(actual.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) &&
             NearlyEqual(actual.ExpressionValue, plan.RequestedValue) &&
             IsNumericRhsEqual(actual.ExpressionRightHandSide, plan.RequestedValue);
-        bool geometryMatches = StringListsEqual(actual.GeometryRefs, plan.GeometryRefs) &&
-            NearlyEqual(actual.GeometryValue, plan.RequestedValue);
+        bool geometryMatches;
+        if (!plan.IsGenericSketchDimension)
+        {
+            geometryMatches = StringListsEqual(actual.GeometryRefs, plan.GeometryRefs) &&
+                NearlyEqual(actual.GeometryValue, plan.RequestedValue);
+        }
+        else if (plan.ComputedSizeUnitAligned)
+        {
+            geometryMatches = StringListsEqual(actual.GeometryRefs, plan.GeometryRefs) &&
+                actual.ComputedSizeUnitAligned &&
+                NearlyEqual(actual.GeometryValue, plan.RequestedValue);
+        }
+        else
+        {
+            string liveFullGeometry = CaptureFullGeometry(state.WorkPart);
+            bool matchesExecutedGeometry = plan.FullGeometrySnapshotAfter == null
+                ? !String.Equals(liveFullGeometry, plan.FullGeometrySnapshot, StringComparison.Ordinal)
+                : String.Equals(liveFullGeometry, plan.FullGeometrySnapshotAfter, StringComparison.Ordinal);
+            geometryMatches = StringListsEqual(actual.GeometryRefs, plan.GeometryRefs) && matchesExecutedGeometry;
+        }
         Dictionary<string, object> historyEvidence;
         bool selectedFeatureMatches = SelectedHistoryMatches(state.WorkPart, actual.Sketch,
             prepared.SketchFeatureId, out historyEvidence);
@@ -5460,6 +5734,12 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
     public M2SaveCopyResult SaveCopy(M2ModelBinding binding, string targetPath, bool reopen)
     {
+        return SaveCopyWithOptions(binding, targetPath, reopen, false, false);
+    }
+
+    public M2SaveCopyResult SaveCopyWithOptions(M2ModelBinding binding, string targetPath, bool reopen,
+        bool allowOverwrite, bool inPlace)
+    {
         BindingState state = RequireState(binding);
         string sourcePath = state.WorkPart == null ? null : state.WorkPart.FullPath;
         Dictionary<string, object> evidence = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -5467,74 +5747,187 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         evidence.Add("saved_path", targetPath);
         evidence.Add("save_attempted", false);
         evidence.Add("reopen_requested", reopen);
+        evidence.Add("allow_overwrite", allowOverwrite);
+        evidence.Add("in_place", inPlace);
 
         if (!String.Equals(binding.ArtifactScope, "saved_independent_copy", StringComparison.Ordinal) &&
             !String.Equals(binding.ArtifactScope, "current_work_part", StringComparison.Ordinal))
             return SaveCopyRejected("UNSUPPORTED_ARTIFACT_SCOPE", "saving requires saved_independent_copy or current_work_part artifact_scope.", evidence);
         if (IsPartReadOnly(state.WorkPart))
             return SaveCopyRejected("READ_ONLY_PART", "saving is not allowed for a read-only Work Part.", evidence);
-        if (!reopen)
-            return SaveCopyRejected("REOPEN_REQUIRED", "reopen=true is required so the saved native copy can be checked after loading it again.", evidence);
         string bindingReason;
         if (!IsBindingCurrent(binding, out bindingReason))
             return SaveCopyRejected("STALE_BINDING", bindingReason ?? "NX model binding is no longer current.", evidence);
+
         string fullTarget;
-        try { fullTarget = Path.GetFullPath(targetPath); }
-        catch (Exception ex)
+        string canonicalTarget;
+        if (inPlace)
         {
-            return SaveCopyRejected("INVALID_TARGET_PATH", "target_path cannot be canonicalized (" + ex.GetType().Name + ").", evidence);
+            if (String.IsNullOrWhiteSpace(state.PartPath) || !Path.IsPathRooted(state.PartPath))
+                return SaveCopyRejected("INVALID_TARGET_PATH", "in-place save requires the active Work Part to have a rooted .prt file path.", evidence);
+            try { fullTarget = Path.GetFullPath(state.PartPath); }
+            catch (Exception ex)
+            {
+                return SaveCopyRejected("INVALID_TARGET_PATH", "active Work Part path cannot be canonicalized (" + ex.GetType().Name + ").", evidence);
+            }
+            if (!String.Equals(Path.GetExtension(fullTarget), ".prt", StringComparison.OrdinalIgnoreCase))
+                return SaveCopyRejected("INVALID_TARGET_PATH", "in-place save requires a native .prt Work Part path.", evidence);
+            canonicalTarget = CanonicalPath(fullTarget);
+            if (!String.IsNullOrWhiteSpace(targetPath))
+            {
+                string requestedFull;
+                try { requestedFull = Path.GetFullPath(targetPath); }
+                catch (Exception ex)
+                {
+                    return SaveCopyRejected("INVALID_TARGET_PATH", "target_path cannot be canonicalized (" + ex.GetType().Name + ").", evidence);
+                }
+                if (!String.Equals(CanonicalPath(requestedFull), canonicalTarget, StringComparison.OrdinalIgnoreCase))
+                    return SaveCopyRejected("INVALID_TARGET_PATH", "when in_place=true, target_path must be omitted or match the active Work Part path.", evidence);
+            }
+            string parentDir = Path.GetDirectoryName(fullTarget);
+            if (String.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir))
+                return SaveCopyRejected("TARGET_DIRECTORY_NOT_FOUND", "active Work Part parent directory does not exist.", evidence);
+            if (File.Exists(fullTarget))
+            {
+                try
+                {
+                    if ((File.GetAttributes(fullTarget) & FileAttributes.ReadOnly) != 0)
+                        return SaveCopyRejected("READ_ONLY_PART", "active Work Part file is read-only on disk.", evidence);
+                }
+                catch (Exception ex)
+                {
+                    return SaveCopyRejected("INVALID_TARGET_PATH", "active Work Part file attributes could not be inspected (" + ex.GetType().Name + ").", evidence);
+                }
+            }
+            evidence["saved_path"] = fullTarget;
         }
-        string canonicalTarget = CanonicalPath(fullTarget);
-        if (!String.Equals(Path.GetExtension(fullTarget), ".prt", StringComparison.OrdinalIgnoreCase))
-            return SaveCopyRejected("INVALID_TARGET_PATH", "target_path must end in .prt.", evidence);
-        if (String.Equals(state.CanonicalPath, canonicalTarget, StringComparison.OrdinalIgnoreCase))
-            return SaveCopyRejected("TARGET_IS_SOURCE_PART", "target_path cannot overwrite the takeover source part.", evidence);
-        if (File.Exists(fullTarget) || Directory.Exists(fullTarget))
-            return SaveCopyRejected("TARGET_ALREADY_EXISTS", "target_path already exists; save copy never overwrites existing files.", evidence);
-        if (!Directory.Exists(Path.GetDirectoryName(fullTarget)))
-            return SaveCopyRejected("TARGET_DIRECTORY_NOT_FOUND", "target_path directory does not exist.", evidence);
+        else
+        {
+            if (String.IsNullOrWhiteSpace(targetPath) || !Path.IsPathRooted(targetPath))
+                return SaveCopyRejected("INVALID_TARGET_PATH", "target_path must be a non-empty rooted .prt path.", evidence);
+            try { fullTarget = Path.GetFullPath(targetPath); }
+            catch (Exception ex)
+            {
+                return SaveCopyRejected("INVALID_TARGET_PATH", "target_path cannot be canonicalized (" + ex.GetType().Name + ").", evidence);
+            }
+            canonicalTarget = CanonicalPath(fullTarget);
+            if (!String.Equals(Path.GetExtension(fullTarget), ".prt", StringComparison.OrdinalIgnoreCase))
+                return SaveCopyRejected("INVALID_TARGET_PATH", "target_path must end in .prt.", evidence);
+            if (String.Equals(state.CanonicalPath, canonicalTarget, StringComparison.OrdinalIgnoreCase))
+                return SaveCopyRejected("TARGET_IS_SOURCE_PART", "target_path cannot overwrite the takeover source part; use in_place=true for in-place save.", evidence);
+            if (Directory.Exists(fullTarget))
+                return SaveCopyRejected(allowOverwrite ? "INVALID_TARGET_PATH" : "TARGET_ALREADY_EXISTS", "target_path points to an existing directory.", evidence);
+            string parentDir = Path.GetDirectoryName(fullTarget);
+            if (String.IsNullOrEmpty(parentDir) || !Directory.Exists(parentDir))
+                return SaveCopyRejected("TARGET_DIRECTORY_NOT_FOUND", "target_path directory does not exist.", evidence);
 
-        SnapshotResult before;
-        List<object> geometryBefore;
-        Dictionary<string, object> holeDefinitionsBefore;
-        Dictionary<string, object> booleanDefinitionsBefore;
-        Dictionary<string, object> blendDefinitionsBefore;
-        Dictionary<string, object> chamferDefinitionsBefore;
-        Dictionary<string, object> patternDefinitionsBefore;
-        Dictionary<string, object> mirrorDefinitionsBefore;
-        List<object> sweptDefinitionsBefore;
-        try
-        {
-            holeDefinitionsBefore = ReadWithUndoMark(state.WorkPart, delegate { return F14CapturePersistentHoleDefinitions(state.WorkPart, null); });
-            booleanDefinitionsBefore = ReadWithUndoMark(state.WorkPart, delegate { return F15CaptureDefinitions(state.WorkPart, null); });
-            blendDefinitionsBefore = ReadWithUndoMark(state.WorkPart, delegate { return F16CaptureDefinitions(state.WorkPart, null); });
-            chamferDefinitionsBefore = ReadWithUndoMark(state.WorkPart, delegate { return F17CaptureDefinitions(state.WorkPart, null); });
-            patternDefinitionsBefore = F18CaptureDefinitions(state.WorkPart, null);
-            mirrorDefinitionsBefore = F19CaptureDefinitions(state.WorkPart, null);
-            sweptDefinitionsBefore = F21PersistentDefinitions(state.WorkPart, F21CaptureDefinitions(state.WorkPart, null));
-            before = Capture(binding, state);
-            F20PersistentRecords(SnapshotList(before.Snapshot,"spatial_curves"));
-            geometryBefore = CaptureGeometryRecords(state.WorkPart, false);
-        }
-        catch (M2ModelException ex)
-        {
-            if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal))
-                return SaveCopyUnknown(ex.Code, "Native readback cleanup could not be verified before SaveAs. " + ex.Message, evidence);
-            return SaveCopyRejected(ex.Code, "The native Work Part could not be read before SaveAs: " + ex.Message, evidence);
-        }
-        catch (Exception ex)
-        {
-            return SaveCopyRejected("MODEL_READ_FAILED", "The native Work Part could not be read before SaveAs (" + ex.GetType().Name + ").", evidence);
+            BasePart[] openParts = state.Session.Parts.ToArray();
+            if (openParts != null)
+            {
+                foreach (BasePart openPart in openParts)
+                {
+                    if (openPart == null || openPart.Tag == state.WorkPart.Tag) continue;
+                    string openPath = openPart.FullPath;
+                    if (!String.IsNullOrEmpty(openPath) &&
+                        String.Equals(CanonicalPartIdentityPath(openPath), canonicalTarget, StringComparison.OrdinalIgnoreCase))
+                        return SaveCopyRejected("TARGET_PART_OPEN", "target_path is currently open in another part in the NX session.", evidence);
+                }
+            }
+
+            if (File.Exists(fullTarget))
+            {
+                if (!allowOverwrite)
+                    return SaveCopyRejected("TARGET_ALREADY_EXISTS", "target_path already exists; pass allow_overwrite=true to replace an existing file.", evidence);
+                try
+                {
+                    if ((File.GetAttributes(fullTarget) & FileAttributes.ReadOnly) != 0)
+                        return SaveCopyRejected("TARGET_READ_ONLY", "target_path is read-only and cannot be overwritten.", evidence);
+                }
+                catch (Exception ex)
+                {
+                    return SaveCopyRejected("INVALID_TARGET_PATH", "target_path file attributes could not be inspected (" + ex.GetType().Name + ").", evidence);
+                }
+            }
+            evidence["saved_path"] = fullTarget;
         }
 
-        Dictionary<string, object> faceAssociationAuditBefore;
-        try { faceAssociationAuditBefore = FaceAssociationPersistenceAudit(before.Snapshot); }
-        catch (Exception ex) { faceAssociationAuditBefore = FailedFaceAssociationPersistenceAudit(ex); }
-        evidence["face_association_persistence_before_save"] = faceAssociationAuditBefore;
-        if (!String.Equals(Convert.ToString(faceAssociationAuditBefore["status"], CultureInfo.InvariantCulture),
-            "VERIFIED", StringComparison.Ordinal))
-            return SaveCopyRejected("UNSUPPORTED_ASSOCIATION_PERSISTENCE",
-                "SaveAs was rejected because a Face-supported Sketch or DatumPlane cannot be uniquely reidentified after reopening.", evidence);
+        List<object> auditSkippedReasons = new List<object>();
+        SnapshotResult before = null;
+        List<object> geometryBefore = null;
+        Dictionary<string, object> holeDefinitionsBefore = null;
+        Dictionary<string, object> booleanDefinitionsBefore = null;
+        Dictionary<string, object> blendDefinitionsBefore = null;
+        Dictionary<string, object> chamferDefinitionsBefore = null;
+        Dictionary<string, object> patternDefinitionsBefore = null;
+        Dictionary<string, object> mirrorDefinitionsBefore = null;
+        List<object> sweptDefinitionsBefore = null;
+        bool hasHoleBefore = false;
+        bool hasBooleanBefore = false;
+        bool hasBlendBefore = false;
+        bool hasChamferBefore = false;
+        bool hasPatternBefore = false;
+        bool hasMirrorBefore = false;
+        bool hasSweptBefore = false;
+
+        if (reopen)
+        {
+            try
+            {
+                holeDefinitionsBefore = TryCaptureSaveAuditDict("hole", delegate { return ReadWithUndoMark(state.WorkPart, delegate { return F14CapturePersistentHoleDefinitions(state.WorkPart, null); }); }, auditSkippedReasons, out hasHoleBefore);
+                booleanDefinitionsBefore = TryCaptureSaveAuditDict("boolean", delegate { return ReadWithUndoMark(state.WorkPart, delegate { return F15CaptureDefinitions(state.WorkPart, null); }); }, auditSkippedReasons, out hasBooleanBefore);
+                blendDefinitionsBefore = TryCaptureSaveAuditDict("edge_blend", delegate { return ReadWithUndoMark(state.WorkPart, delegate { return F16CaptureDefinitions(state.WorkPart, null); }); }, auditSkippedReasons, out hasBlendBefore);
+                chamferDefinitionsBefore = TryCaptureSaveAuditDict("chamfer", delegate { return ReadWithUndoMark(state.WorkPart, delegate { return F17CaptureDefinitions(state.WorkPart, null); }); }, auditSkippedReasons, out hasChamferBefore);
+                patternDefinitionsBefore = TryCaptureSaveAuditDict("feature_pattern", delegate { return F18CaptureDefinitions(state.WorkPart, null); }, auditSkippedReasons, out hasPatternBefore);
+                mirrorDefinitionsBefore = TryCaptureSaveAuditDict("feature_mirror", delegate { return F19CaptureDefinitions(state.WorkPart, null); }, auditSkippedReasons, out hasMirrorBefore);
+                sweptDefinitionsBefore = TryCaptureSaveAuditList("swept", delegate { return F21PersistentDefinitions(state.WorkPart, F21CaptureDefinitions(state.WorkPart, null)); }, auditSkippedReasons, out hasSweptBefore);
+                before = Capture(binding, state);
+                F20PersistentRecords(SnapshotList(before.Snapshot, "spatial_curves"));
+                geometryBefore = CaptureGeometryRecords(state.WorkPart, false);
+            }
+            catch (M2ModelException ex)
+            {
+                if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal))
+                    return SaveCopyUnknown(ex.Code, "Native readback cleanup could not be verified before save. " + ex.Message, evidence);
+                return SaveCopyRejected(ex.Code, "The native Work Part could not be read before save: " + ex.Message, evidence);
+            }
+            catch (Exception ex)
+            {
+                return SaveCopyRejected("MODEL_READ_FAILED", "The native Work Part could not be read before save (" + ex.GetType().Name + ").", evidence);
+            }
+
+            Dictionary<string, object> faceAssociationAuditBefore;
+            try { faceAssociationAuditBefore = FaceAssociationPersistenceAudit(before.Snapshot); }
+            catch (Exception ex) { faceAssociationAuditBefore = FailedFaceAssociationPersistenceAudit(ex); }
+            evidence["face_association_persistence_before_save"] = faceAssociationAuditBefore;
+            AppendAuditSkippedReasons(auditSkippedReasons, faceAssociationAuditBefore);
+            if (!String.Equals(Convert.ToString(faceAssociationAuditBefore["status"], CultureInfo.InvariantCulture),
+                "VERIFIED", StringComparison.Ordinal))
+                return SaveCopyRejected("UNSUPPORTED_ASSOCIATION_PERSISTENCE",
+                    "Save was rejected because a Face-supported Sketch or DatumPlane cannot be uniquely reidentified after reopening.", evidence);
+        }
+        else
+        {
+            auditSkippedReasons.Add("reopen=false skips pre-save and post-reopen round-trip verification checks");
+        }
+
+        string backupPath = null;
+        bool movedExistingToBackup = false;
+        if (!inPlace && allowOverwrite && File.Exists(fullTarget))
+        {
+            backupPath = fullTarget + ".bak." + Guid.NewGuid().ToString("N");
+            evidence["overwrite_backup_path"] = backupPath;
+            try
+            {
+                File.Move(fullTarget, backupPath);
+                movedExistingToBackup = true;
+                evidence["overwrite_backup_created"] = true;
+            }
+            catch (Exception ex)
+            {
+                AddExceptionEvidence(evidence, "backup", ex);
+                return SaveCopyRejected("OVERWRITE_BACKUP_FAILED", "could not move existing target file to a sibling backup before SaveAs.", evidence);
+            }
+        }
 
         evidence["source_revision_id"] = binding.RevisionId;
         evidence["source_part_tag"] = state.PartTag;
@@ -5542,20 +5935,27 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         PartSaveStatus saveStatus = null;
         try
         {
-            saveStatus = state.WorkPart.SaveAs(fullTarget);
+            saveStatus = inPlace
+                ? state.WorkPart.Save(BasePart.SaveComponents.True, BasePart.CloseAfterSave.False)
+                : state.WorkPart.SaveAs(fullTarget);
             if (saveStatus == null)
-                return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", "NX SaveAs returned no status object.", evidence);
+            {
+                TryRestoreOverwriteBackup(backupPath, fullTarget, movedExistingToBackup, evidence);
+                return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", inPlace ? "NX Save returned no status object." : "NX SaveAs returned no status object.", evidence);
+            }
             if (saveStatus.NumberUnsavedParts != 0 || saveStatus.NumberUnsavedObjects != 0)
             {
                 evidence["unsaved_part_count"] = saveStatus.NumberUnsavedParts;
                 evidence["unsaved_object_count"] = saveStatus.NumberUnsavedObjects;
-                return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", "NX SaveAs reported unsaved parts or objects.", evidence);
+                TryRestoreOverwriteBackup(backupPath, fullTarget, movedExistingToBackup, evidence);
+                return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", inPlace ? "NX Save reported unsaved parts or objects." : "NX SaveAs reported unsaved parts or objects.", evidence);
             }
         }
         catch (Exception ex)
         {
             AddExceptionEvidence(evidence, "save", ex);
-            return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", "NX SaveAs did not return a verifiable status.", evidence);
+            TryRestoreOverwriteBackup(backupPath, fullTarget, movedExistingToBackup, evidence);
+            return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", inPlace ? "NX Save did not return a verifiable status." : "NX SaveAs did not return a verifiable status.", evidence);
         }
         finally
         {
@@ -5563,8 +5963,73 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         }
 
         if (!File.Exists(fullTarget))
-            return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", "NX SaveAs returned success but the requested .prt file is absent.", evidence);
+        {
+            TryRestoreOverwriteBackup(backupPath, fullTarget, movedExistingToBackup, evidence);
+            return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", "NX save returned success but the requested .prt file is absent.", evidence);
+        }
+        if (movedExistingToBackup)
+        {
+            try
+            {
+                if (File.Exists(backupPath)) File.Delete(backupPath);
+                evidence["overwrite_backup_deleted"] = true;
+            }
+            catch (Exception ex)
+            {
+                evidence["overwrite_backup_deleted"] = false;
+                evidence["overwrite_backup_delete_warning"] = ex.GetType().Name + ": " + ex.Message;
+            }
+        }
+
+        bool isModifiedAfterSave = SimpleFeatureVerification.IsPartModified(state.WorkPart);
+        evidence["is_modified_after_save"] = isModifiedAfterSave;
         evidence["target_file_exists_after_save"] = true;
+
+        if (!reopen)
+        {
+            string activePath = String.IsNullOrEmpty(state.WorkPart.FullPath) ? fullTarget : state.WorkPart.FullPath;
+            string activeTag = state.WorkPart.Tag.ToString();
+            state.PartPath = activePath;
+            state.CanonicalPath = CanonicalPartIdentityPath(activePath);
+            state.PartTag = activeTag;
+            binding.PartPath = state.PartPath;
+            binding.PartTag = state.PartTag;
+            if (String.IsNullOrEmpty(binding.RevisionId))
+                binding.RevisionId = state.RevisionNumber.ToString(CultureInfo.InvariantCulture);
+
+            Dictionary<string, object> identity = BuildIdentity(binding, state.WorkPart, state.ReadEffects);
+            identity["part_path"] = state.PartPath;
+            identity["part_tag"] = state.PartTag;
+            identity["is_modified"] = isModifiedAfterSave;
+            binding.Identity = identity;
+
+            Dictionary<string, object> skippedDetail = new Dictionary<string, object>(StringComparer.Ordinal);
+            skippedDetail.Add("reason", "reopen=false");
+            Dictionary<string, object> skippedChecks = new Dictionary<string, object>(StringComparer.Ordinal);
+            skippedChecks.Add("expression", VerificationCheck("SKIPPED", Clone(skippedDetail)));
+            skippedChecks.Add("geometry", VerificationCheck("SKIPPED", Clone(skippedDetail)));
+            skippedChecks.Add("history", VerificationCheck("SKIPPED", Clone(skippedDetail)));
+            skippedChecks.Add("associations", VerificationCheck("SKIPPED", Clone(skippedDetail)));
+
+            evidence["source_path"] = sourcePath;
+            evidence["saved_path"] = fullTarget;
+            evidence["active_part_path"] = state.PartPath;
+            evidence["active_part_tag"] = state.PartTag;
+            evidence["reopened"] = false;
+            if (auditSkippedReasons.Count > 0) evidence["audit_skipped_reasons"] = auditSkippedReasons;
+
+            return new M2SaveCopyResult
+            {
+                State = "SAVED",
+                PartPath = fullTarget,
+                PartTag = state.PartTag,
+                RevisionId = binding.RevisionId,
+                Identity = Clone(binding.Identity),
+                Reopened = false,
+                Checks = skippedChecks,
+                Evidence = evidence
+            };
+        }
 
         Part reopenedPart;
         try
@@ -5578,56 +6043,123 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             state.CanonicalPath = CanonicalPath(reopenedPart.FullPath);
             binding.PartPath = state.PartPath;
             binding.PartTag = state.PartTag;
-            Dictionary<string, object> holeDefinitionsAfter = ReadWithUndoMark(reopenedPart, delegate { return F14CapturePersistentHoleDefinitions(reopenedPart, null); });
-            Dictionary<string, object> booleanDefinitionsAfter = ReadWithUndoMark(reopenedPart, delegate { return F15CaptureDefinitions(reopenedPart, null); });
-            Dictionary<string, object> blendDefinitionsAfter = ReadWithUndoMark(reopenedPart, delegate { return F16CaptureDefinitions(reopenedPart, null); });
-            Dictionary<string, object> chamferDefinitionsAfter = ReadWithUndoMark(reopenedPart, delegate { return F17CaptureDefinitions(reopenedPart, null); });
-            Dictionary<string, object> patternDefinitionsAfter = F18CaptureDefinitions(reopenedPart, null);
-            Dictionary<string, object> mirrorDefinitionsAfter = F19CaptureDefinitions(reopenedPart, null);
-            List<object> sweptDefinitionsAfter = F21PersistentDefinitions(reopenedPart, F21CaptureDefinitions(reopenedPart, null));
+
+            bool hasHoleAfter = false;
+            bool hasBooleanAfter = false;
+            bool hasBlendAfter = false;
+            bool hasChamferAfter = false;
+            bool hasPatternAfter = false;
+            bool hasMirrorAfter = false;
+            bool hasSweptAfter = false;
+            Dictionary<string, object> holeDefinitionsAfter = hasHoleBefore
+                ? TryCaptureSaveAuditDict("hole_after", delegate { return ReadWithUndoMark(reopenedPart, delegate { return F14CapturePersistentHoleDefinitions(reopenedPart, null); }); }, auditSkippedReasons, out hasHoleAfter)
+                : null;
+            Dictionary<string, object> booleanDefinitionsAfter = hasBooleanBefore
+                ? TryCaptureSaveAuditDict("boolean_after", delegate { return ReadWithUndoMark(reopenedPart, delegate { return F15CaptureDefinitions(reopenedPart, null); }); }, auditSkippedReasons, out hasBooleanAfter)
+                : null;
+            Dictionary<string, object> blendDefinitionsAfter = hasBlendBefore
+                ? TryCaptureSaveAuditDict("edge_blend_after", delegate { return ReadWithUndoMark(reopenedPart, delegate { return F16CaptureDefinitions(reopenedPart, null); }); }, auditSkippedReasons, out hasBlendAfter)
+                : null;
+            Dictionary<string, object> chamferDefinitionsAfter = hasChamferBefore
+                ? TryCaptureSaveAuditDict("chamfer_after", delegate { return ReadWithUndoMark(reopenedPart, delegate { return F17CaptureDefinitions(reopenedPart, null); }); }, auditSkippedReasons, out hasChamferAfter)
+                : null;
+            Dictionary<string, object> patternDefinitionsAfter = hasPatternBefore
+                ? TryCaptureSaveAuditDict("feature_pattern_after", delegate { return F18CaptureDefinitions(reopenedPart, null); }, auditSkippedReasons, out hasPatternAfter)
+                : null;
+            Dictionary<string, object> mirrorDefinitionsAfter = hasMirrorBefore
+                ? TryCaptureSaveAuditDict("feature_mirror_after", delegate { return F19CaptureDefinitions(reopenedPart, null); }, auditSkippedReasons, out hasMirrorAfter)
+                : null;
+            List<object> sweptDefinitionsAfter = hasSweptBefore
+                ? TryCaptureSaveAuditList("swept_after", delegate { return F21PersistentDefinitions(reopenedPart, F21CaptureDefinitions(reopenedPart, null)); }, auditSkippedReasons, out hasSweptAfter)
+                : null;
+
             SnapshotResult after = Capture(binding, state);
             List<object> geometryAfter = CaptureGeometryRecords(reopenedPart, false);
             Dictionary<string, object> checks = BuildSaveCopyChecks(before.Snapshot, after.Snapshot,
                 geometryBefore, geometryAfter);
-            List<object> sweepMappings;
-            bool sweptDefinitionsMatch = F21PersistentDefinitionsMatch(sweptDefinitionsBefore, sweptDefinitionsAfter, out sweepMappings);
-            evidence["native_swept_definitions_before"] = sweptDefinitionsBefore;
-            evidence["native_swept_definitions_after"] = sweptDefinitionsAfter;
-            evidence["native_swept_identity_mappings"] = sweepMappings;
-            if (!sweptDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_SWEPT_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
-            bool mirrorDefinitionsMatch = F19SaveMirrorDefinitionsEqual(mirrorDefinitionsBefore, mirrorDefinitionsAfter);
-            evidence["native_feature_mirror_definitions_before"] = mirrorDefinitionsBefore;
-            evidence["native_feature_mirror_definitions_after"] = mirrorDefinitionsAfter;
-            if (!mirrorDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_FEATURE_MIRROR_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
-            bool patternDefinitionsMatch = F16DefinitionsEqual(patternDefinitionsBefore, patternDefinitionsAfter);
-            evidence["native_feature_pattern_definitions_before"] = patternDefinitionsBefore;
-            evidence["native_feature_pattern_definitions_after"] = patternDefinitionsAfter;
-            if (!patternDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_FEATURE_PATTERN_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
-            bool chamferDefinitionsMatch = F16DefinitionsEqual(chamferDefinitionsBefore, chamferDefinitionsAfter);
-            evidence["native_chamfer_definitions_before"] = chamferDefinitionsBefore;
-            evidence["native_chamfer_definitions_after"] = chamferDefinitionsAfter;
-            if (!chamferDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_CHAMFER_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
-            bool blendDefinitionsMatch = F16DefinitionsEqual(blendDefinitionsBefore, blendDefinitionsAfter);
-            evidence["native_edge_blend_definitions_before"] = blendDefinitionsBefore;
-            evidence["native_edge_blend_definitions_after"] = blendDefinitionsAfter;
-            if (!blendDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_EDGE_BLEND_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
-            bool booleanDefinitionsMatch = F15DefinitionsEqual(booleanDefinitionsBefore, booleanDefinitionsAfter);
-            evidence["native_boolean_definitions_before"] = booleanDefinitionsBefore;
-            evidence["native_boolean_definitions_after"] = booleanDefinitionsAfter;
-            if (!booleanDefinitionsMatch)
-                checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_BOOLEAN_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
-            bool holeDefinitionsMatch = F14PersistentHoleDefinitionsEqual(holeDefinitionsBefore, holeDefinitionsAfter);
-            evidence["native_hole_definitions_before"] = holeDefinitionsBefore;
-            evidence["native_hole_definitions_after"] = holeDefinitionsAfter;
-            if (!holeDefinitionsMatch)
-                checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object>(StringComparer.Ordinal) {
-                    { "reason", "NATIVE_HOLE_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] },
-                    { "native_hole_definitions_before", holeDefinitionsBefore }, { "native_hole_definitions_after", holeDefinitionsAfter }
-                });
+
+            if (hasSweptBefore && hasSweptAfter)
+            {
+                List<object> sweepMappings;
+                bool sweptDefinitionsMatch = F21PersistentDefinitionsMatch(sweptDefinitionsBefore, sweptDefinitionsAfter, out sweepMappings);
+                evidence["native_swept_definitions_before"] = sweptDefinitionsBefore;
+                evidence["native_swept_definitions_after"] = sweptDefinitionsAfter;
+                evidence["native_swept_identity_mappings"] = sweepMappings;
+                if (!sweptDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_SWEPT_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
+            }
+            else if (hasSweptBefore && !hasSweptAfter)
+                RecordLostReopenFamilyAudit(checks, "NATIVE_SWEPT_READBACK_LOST_AFTER_REOPEN");
+
+            if (hasMirrorBefore && hasMirrorAfter)
+            {
+                bool mirrorDefinitionsMatch = F19SaveMirrorDefinitionsEqual(mirrorDefinitionsBefore, mirrorDefinitionsAfter);
+                evidence["native_feature_mirror_definitions_before"] = mirrorDefinitionsBefore;
+                evidence["native_feature_mirror_definitions_after"] = mirrorDefinitionsAfter;
+                if (!mirrorDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_FEATURE_MIRROR_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
+            }
+            else if (hasMirrorBefore && !hasMirrorAfter)
+                RecordLostReopenFamilyAudit(checks, "NATIVE_FEATURE_MIRROR_READBACK_LOST_AFTER_REOPEN");
+
+            if (hasPatternBefore && hasPatternAfter)
+            {
+                bool patternDefinitionsMatch = F16DefinitionsEqual(patternDefinitionsBefore, patternDefinitionsAfter);
+                evidence["native_feature_pattern_definitions_before"] = patternDefinitionsBefore;
+                evidence["native_feature_pattern_definitions_after"] = patternDefinitionsAfter;
+                if (!patternDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_FEATURE_PATTERN_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
+            }
+            else if (hasPatternBefore && !hasPatternAfter)
+                RecordLostReopenFamilyAudit(checks, "NATIVE_FEATURE_PATTERN_READBACK_LOST_AFTER_REOPEN");
+
+            if (hasChamferBefore && hasChamferAfter)
+            {
+                bool chamferDefinitionsMatch = F16DefinitionsEqual(chamferDefinitionsBefore, chamferDefinitionsAfter);
+                evidence["native_chamfer_definitions_before"] = chamferDefinitionsBefore;
+                evidence["native_chamfer_definitions_after"] = chamferDefinitionsAfter;
+                if (!chamferDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_CHAMFER_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
+            }
+            else if (hasChamferBefore && !hasChamferAfter)
+                RecordLostReopenFamilyAudit(checks, "NATIVE_CHAMFER_READBACK_LOST_AFTER_REOPEN");
+
+            if (hasBlendBefore && hasBlendAfter)
+            {
+                bool blendDefinitionsMatch = F16DefinitionsEqual(blendDefinitionsBefore, blendDefinitionsAfter);
+                evidence["native_edge_blend_definitions_before"] = blendDefinitionsBefore;
+                evidence["native_edge_blend_definitions_after"] = blendDefinitionsAfter;
+                if (!blendDefinitionsMatch) checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_EDGE_BLEND_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
+            }
+            else if (hasBlendBefore && !hasBlendAfter)
+                RecordLostReopenFamilyAudit(checks, "NATIVE_EDGE_BLEND_READBACK_LOST_AFTER_REOPEN");
+
+            if (hasBooleanBefore && hasBooleanAfter)
+            {
+                bool booleanDefinitionsMatch = F15DefinitionsEqual(booleanDefinitionsBefore, booleanDefinitionsAfter);
+                evidence["native_boolean_definitions_before"] = booleanDefinitionsBefore;
+                evidence["native_boolean_definitions_after"] = booleanDefinitionsAfter;
+                if (!booleanDefinitionsMatch)
+                    checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object> { { "reason", "NATIVE_BOOLEAN_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] } });
+            }
+            else if (hasBooleanBefore && !hasBooleanAfter)
+                RecordLostReopenFamilyAudit(checks, "NATIVE_BOOLEAN_READBACK_LOST_AFTER_REOPEN");
+
+            if (hasHoleBefore && hasHoleAfter)
+            {
+                bool holeDefinitionsMatch = F14PersistentHoleDefinitionsEqual(holeDefinitionsBefore, holeDefinitionsAfter);
+                evidence["native_hole_definitions_before"] = holeDefinitionsBefore;
+                evidence["native_hole_definitions_after"] = holeDefinitionsAfter;
+                if (!holeDefinitionsMatch)
+                    checks["history"] = VerificationCheck("MISMATCH", new Dictionary<string, object>(StringComparer.Ordinal) {
+                        { "reason", "NATIVE_HOLE_DEFINITIONS_CHANGED" }, { "prior_history_check", checks["history"] },
+                        { "native_hole_definitions_before", holeDefinitionsBefore }, { "native_hole_definitions_after", holeDefinitionsAfter }
+                    });
+            }
+            else if (hasHoleBefore && !hasHoleAfter)
+                RecordLostReopenFamilyAudit(checks, "NATIVE_HOLE_READBACK_LOST_AFTER_REOPEN");
+
             Dictionary<string, object> faceAssociationAuditAfter;
             try { faceAssociationAuditAfter = FaceAssociationPersistenceAudit(after.Snapshot); }
             catch (Exception auditException) { faceAssociationAuditAfter = FailedFaceAssociationPersistenceAudit(auditException); }
             evidence["face_association_persistence_after_reopen"] = faceAssociationAuditAfter;
+            AppendAuditSkippedReasons(auditSkippedReasons, faceAssociationAuditAfter);
             if (!String.Equals(Convert.ToString(faceAssociationAuditAfter["status"], CultureInfo.InvariantCulture),
                 "VERIFIED", StringComparison.Ordinal))
             {
@@ -5647,6 +6179,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             evidence["reopened_part_tag"] = state.PartTag;
             evidence["round_trip_checks"] = checks;
             evidence["read_effects_after_reopen"] = after.ReadEffects;
+            if (auditSkippedReasons.Count > 0) evidence["audit_skipped_reasons"] = auditSkippedReasons;
             if (!String.Equals(Convert.ToString(faceAssociationAuditAfter["status"], CultureInfo.InvariantCulture),
                 "VERIFIED", StringComparison.Ordinal))
             {
@@ -5681,8 +6214,106 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         catch (Exception ex)
         {
             AddExceptionEvidence(evidence, "reopen", ex);
-            return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", "NX saved the requested copy but its reopened model state could not be verified.", evidence);
+            return SaveCopyUnknown("SAVE_RESULT_UNKNOWN", "NX saved the requested part but its reopened model state could not be verified.", evidence);
         }
+    }
+
+    private static Dictionary<string, object> TryCaptureSaveAuditDict(string familyName,
+        Func<Dictionary<string, object>> capture, List<object> skippedReasons, out bool captured)
+    {
+        try
+        {
+            Dictionary<string, object> value = capture();
+            captured = true;
+            return value;
+        }
+        catch (M2ModelException ex)
+        {
+            if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal)) throw;
+            captured = false;
+            skippedReasons.Add(familyName + "_audit_skipped: " + ex.Code + ": " + ex.Message);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            captured = false;
+            skippedReasons.Add(familyName + "_audit_skipped: " + ex.GetType().Name + ": " + ex.Message);
+            return null;
+        }
+    }
+
+    private static List<object> TryCaptureSaveAuditList(string familyName,
+        Func<List<object>> capture, List<object> skippedReasons, out bool captured)
+    {
+        try
+        {
+            List<object> value = capture();
+            captured = true;
+            return value;
+        }
+        catch (M2ModelException ex)
+        {
+            if (String.Equals(ex.Code, "M3_ANALYSIS_STATE_UNKNOWN", StringComparison.Ordinal)) throw;
+            captured = false;
+            skippedReasons.Add(familyName + "_audit_skipped: " + ex.Code + ": " + ex.Message);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            captured = false;
+            skippedReasons.Add(familyName + "_audit_skipped: " + ex.GetType().Name + ": " + ex.Message);
+            return null;
+        }
+    }
+
+    private static void RecordLostReopenFamilyAudit(Dictionary<string, object> checks, string reasonCode)
+    {
+        object priorHistory;
+        checks.TryGetValue("history", out priorHistory);
+        Dictionary<string, object> mismatch = new Dictionary<string, object>(StringComparer.Ordinal);
+        mismatch.Add("reason", reasonCode);
+        mismatch.Add("prior_history_check", priorHistory);
+        checks["history"] = VerificationCheck("MISMATCH", mismatch);
+    }
+
+    private static void TryRestoreOverwriteBackup(string backupPath, string fullTarget,
+        bool movedExistingToBackup, Dictionary<string, object> evidence)
+    {
+        if (!movedExistingToBackup || String.IsNullOrEmpty(backupPath)) return;
+        evidence["overwrite_backup_path"] = backupPath;
+        try
+        {
+            if (File.Exists(backupPath))
+            {
+                if (File.Exists(fullTarget))
+                {
+                    string failedTargetPath = fullTarget + ".failed." + Guid.NewGuid().ToString("N");
+                    File.Move(fullTarget, failedTargetPath);
+                    evidence["overwrite_failed_target_path"] = failedTargetPath;
+                }
+                File.Move(backupPath, fullTarget);
+                evidence["overwrite_backup_restored"] = true;
+            }
+            else
+            {
+                evidence["overwrite_backup_restored"] = false;
+            }
+        }
+        catch (Exception ex)
+        {
+            evidence["overwrite_backup_restored"] = false;
+            evidence["overwrite_backup_restore_error"] = ex.GetType().Name + ": " + ex.Message;
+        }
+    }
+
+    private static void AppendAuditSkippedReasons(List<object> target, Dictionary<string, object> audit)
+    {
+        if (target == null || audit == null) return;
+        object reasonsValue;
+        List<object> reasons = audit.TryGetValue("audit_skipped_reasons", out reasonsValue)
+            ? reasonsValue as List<object> : null;
+        if (reasons == null) return;
+        foreach (object item in reasons) target.Add(item);
     }
 
     public void Release(M2ModelBinding binding)
@@ -5985,11 +6616,14 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         }
 
         List<object> faceAssociations = new List<object>();
+        List<object> warnings = new List<object>();
+        List<object> auditSkippedReasons = new List<object>();
         List<object> sketches = SnapshotList(snapshot, "sketches");
         foreach (object sketchValue in sketches)
         {
             Dictionary<string, object> sketch = sketchValue as Dictionary<string, object>;
             if (sketch == null) continue;
+            string sketchId = Convert.ToString(sketch["journal_id"], CultureInfo.InvariantCulture);
             object supportValue;
             Dictionary<string, object> support = sketch.TryGetValue("support_association", out supportValue)
                 ? supportValue as Dictionary<string, object> : null;
@@ -6005,18 +6639,18 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 if (!hasFaceId && !String.Equals(supportKind, "FACE", StringComparison.Ordinal))
                 {
                     if (repeatedFaceJournalIdObserved || faceInventoryUnverified)
-                        AddUnverifiedFaceAssociation(faceAssociations, "SKETCH_SUPPORT",
-                            Convert.ToString(sketch["journal_id"], CultureInfo.InvariantCulture),
+                        AddFaceAssociationWarning(warnings, auditSkippedReasons, "SKETCH_SUPPORT",
+                            sketchId,
                             "SKETCH_SUPPORT_ASSOCIATION_UNAVAILABLE_WHILE_FACE_IDENTITY_IS_AMBIGUOUS");
                     continue;
                 }
                 AppendFaceAssociationPersistenceRecord(faceAssociations, faceCountsByBody, ambiguousBodyIds,
-                    "SKETCH_SUPPORT", Convert.ToString(sketch["journal_id"], CultureInfo.InvariantCulture),
+                    "SKETCH_SUPPORT", sketchId,
                     support, "support_face_id", "support_body_id", "body_id");
             }
             else if (repeatedFaceJournalIdObserved || faceInventoryUnverified)
-                AddUnverifiedFaceAssociation(faceAssociations, "SKETCH_SUPPORT",
-                    Convert.ToString(sketch["journal_id"], CultureInfo.InvariantCulture),
+                AddFaceAssociationWarning(warnings, auditSkippedReasons, "SKETCH_SUPPORT",
+                    sketchId,
                     "SKETCH_SUPPORT_ASSOCIATION_MISSING_WHILE_FACE_IDENTITY_IS_AMBIGUOUS");
         }
 
@@ -6025,6 +6659,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         {
             Dictionary<string, object> feature = featureValue as Dictionary<string, object>;
             if (feature == null) continue;
+            string featureId = Convert.ToString(feature["journal_id"], CultureInfo.InvariantCulture);
             object datumValue;
             Dictionary<string, object> datum = feature.TryGetValue("datum_plane", out datumValue)
                 ? datumValue as Dictionary<string, object> : null;
@@ -6041,19 +6676,19 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                         !String.Equals(supportKind, "DATUM_PLANE", StringComparison.Ordinal) &&
                         !String.Equals(supportKind, "WORLD_FRAME", StringComparison.Ordinal) &&
                         !IsVerifiedTwoLineDatumPlane(datum))
-                        AddUnverifiedFaceAssociation(faceAssociations, "DATUM_PLANE_SUPPORT",
-                            Convert.ToString(feature["journal_id"], CultureInfo.InvariantCulture),
+                        AddFaceAssociationWarning(warnings, auditSkippedReasons, "DATUM_PLANE_SUPPORT",
+                            featureId,
                             "DATUM_PLANE_SUPPORT_ASSOCIATION_UNAVAILABLE_WHILE_FACE_IDENTITY_IS_AMBIGUOUS");
                     continue;
                 }
                 AppendFaceAssociationPersistenceRecord(faceAssociations, faceCountsByBody, ambiguousBodyIds,
-                    "DATUM_PLANE_SUPPORT", Convert.ToString(feature["journal_id"], CultureInfo.InvariantCulture),
+                    "DATUM_PLANE_SUPPORT", featureId,
                     datum, "support_face_id", "support_body_id", "body_id");
             }
             else if (String.Equals(Convert.ToString(feature["feature_type"], CultureInfo.InvariantCulture),
                 "DATUM_PLANE", StringComparison.Ordinal) && (repeatedFaceJournalIdObserved || faceInventoryUnverified))
-                AddUnverifiedFaceAssociation(faceAssociations, "DATUM_PLANE_SUPPORT",
-                    Convert.ToString(feature["journal_id"], CultureInfo.InvariantCulture),
+                AddFaceAssociationWarning(warnings, auditSkippedReasons, "DATUM_PLANE_SUPPORT",
+                    featureId,
                     "DATUM_PLANE_DEFINITION_UNAVAILABLE_WHILE_FACE_IDENTITY_IS_AMBIGUOUS");
         }
 
@@ -6068,9 +6703,24 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         result.Add("status", unverified == 0 ? "VERIFIED" : "MISMATCH");
         result.Add("face_association_count", faceAssociations.Count);
         result.Add("unverified_face_association_count", unverified);
+        result.Add("warning_count", warnings.Count);
         result.Add("identification_method", "face_journal_id multiplicity within body.face_refs; session face_tag is not compared across loads");
         result.Add("associations", faceAssociations);
+        if (warnings.Count > 0) result.Add("warnings", warnings);
+        if (auditSkippedReasons.Count > 0) result.Add("audit_skipped_reasons", auditSkippedReasons);
         return result;
+    }
+
+    private static void AddFaceAssociationWarning(List<object> warnings, List<object> skippedReasons,
+        string associationKind, string associationId, string reason)
+    {
+        Dictionary<string, object> record = new Dictionary<string, object>(StringComparer.Ordinal);
+        record.Add("association_kind", associationKind);
+        record.Add("association_id", associationId);
+        record.Add("status", "WARNING");
+        record.Add("reason", reason);
+        warnings.Add(record);
+        skippedReasons.Add(associationKind + "(" + (associationId ?? "<unknown>") + "): " + reason);
     }
 
     private static bool IsVerifiedTwoLineDatumPlane(Dictionary<string, object> datum)
@@ -6622,6 +7272,223 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             throw new M2ModelException("ASSEMBLY_UNSUPPORTED", "model modification does not support assembly Work Parts");
     }
 
+    private static ParameterTarget ResolvePlanTarget(Part part, ParameterPlanState plan)
+    {
+        if (plan.IsFeatureExpression)
+            return ResolveFeatureExpressionTarget(part, plan.RequestedFeatureId, plan.ExpressionName, plan.UnitSymbol);
+        return ResolveParameterTarget(part, plan.SketchId, plan.ConstraintId);
+    }
+
+    private static bool IsEditableNumericExpression(Expression expression, out string reason)
+    {
+        reason = null;
+        if (expression == null) { reason = "expression is null"; return false; }
+        if (!String.Equals(expression.Type, "Number", StringComparison.OrdinalIgnoreCase))
+        { reason = "expression type is not Number"; return false; }
+        if (expression.IsInterpartExpression)
+        { reason = "interpart expressions are outside the supported edit scope"; return false; }
+        if (expression.IsMeasurementExpression)
+        { reason = "measurement expressions cannot be edited"; return false; }
+        if (expression.IsNoEdit)
+        { reason = "expression is marked IsNoEdit"; return false; }
+        if (expression.IsRightHandSideLockedFromEdit)
+        { reason = "expression right-hand side is locked from edit"; return false; }
+        if (expression.IsUserLocked)
+        { reason = "expression is user-locked"; return false; }
+        return true;
+    }
+
+    private static ParameterTarget ResolveFeatureExpressionTarget(Part part, string featureId,
+        string expressionName, string requestedUnit)
+    {
+        if (part == null)
+            throw new M2ModelException("UNSUPPORTED_PARAMETER", "Work Part is unavailable");
+        string trimmedFeatureId = String.IsNullOrWhiteSpace(featureId) ? null : featureId.Trim();
+        string normalizedExprName = String.IsNullOrWhiteSpace(expressionName)
+            ? null : expressionName.Trim().Normalize(NormalizationForm.FormC);
+        string normalizedReqUnit = String.IsNullOrWhiteSpace(requestedUnit) ? String.Empty : requestedUnit.Trim();
+        if (trimmedFeatureId == null && normalizedExprName == null)
+            throw new M2ModelException("INVALID_REQUEST", "feature_id or expression_name is required");
+
+        Feature selectedFeature = null;
+        Expression selectedExpression = null;
+        if (trimmedFeatureId != null)
+        {
+            Feature[] features = part.Features.GetFeatures();
+            if (features == null) throw new M2ModelException("MODEL_READ_FAILED", "Features.GetFeatures returned null");
+            int featureMatches = 0;
+            foreach (Feature candidate in features)
+            {
+                if (candidate == null) continue;
+                if (String.Equals(RequiredJournalId(candidate, "feature"), trimmedFeatureId, StringComparison.Ordinal))
+                {
+                    selectedFeature = candidate;
+                    featureMatches++;
+                }
+            }
+            if (featureMatches == 0 || selectedFeature == null)
+                throw new M2ModelException("FEATURE_NOT_FOUND", "feature_id does not identify a feature in the bound Work Part");
+            if (featureMatches != 1)
+                throw new M2ModelException("AMBIGUOUS_FEATURE", "feature_id identifies more than one feature in the bound Work Part");
+            if (selectedFeature.IsOccurrence || selectedFeature.OwningPart == null || selectedFeature.OwningPart.Tag != part.Tag)
+                throw new M2ModelException("UNSUPPORTED_PARAMETER", "selected feature is an occurrence or outside the bound Work Part");
+
+            Expression[] featExprs = selectedFeature.GetExpressions();
+            if (featExprs == null) throw new M2ModelException("MODEL_READ_FAILED", "feature.GetExpressions returned null");
+            Dictionary<Tag, Expression> uniqueFeatExprs = new Dictionary<Tag, Expression>();
+            foreach (Expression expr in featExprs)
+            {
+                if (expr == null) continue;
+                if (!uniqueFeatExprs.ContainsKey(expr.Tag)) uniqueFeatExprs.Add(expr.Tag, expr);
+            }
+
+            if (normalizedExprName != null)
+            {
+                int nameMatches = 0;
+                foreach (Expression expr in uniqueFeatExprs.Values)
+                {
+                    if (String.IsNullOrEmpty(expr.Name)) continue;
+                    if (String.Equals(expr.Name.Normalize(NormalizationForm.FormC), normalizedExprName, StringComparison.Ordinal))
+                    {
+                        selectedExpression = expr;
+                        nameMatches++;
+                    }
+                }
+                if (nameMatches == 0 || selectedExpression == null)
+                    throw new M2ModelException("EXPRESSION_NOT_FOUND", "expression_name does not belong to the selected feature");
+                if (nameMatches != 1)
+                    throw new M2ModelException("AMBIGUOUS_PARAMETER", "expression_name matches multiple expressions on the selected feature");
+            }
+            else
+            {
+                List<Expression> editableCandidates = new List<Expression>();
+                foreach (Expression expr in uniqueFeatExprs.Values)
+                {
+                    string ignoredReason;
+                    if (IsEditableNumericExpression(expr, out ignoredReason))
+                        editableCandidates.Add(expr);
+                }
+                if (editableCandidates.Count == 0)
+                    throw new M2ModelException("UNSUPPORTED_PARAMETER", "selected feature has no editable numeric expression");
+                if (editableCandidates.Count > 1)
+                    throw new M2ModelException("AMBIGUOUS_PARAMETER", "selected feature has multiple editable numeric expressions; specify expression_name");
+                selectedExpression = editableCandidates[0];
+            }
+        }
+        else
+        {
+            Expression[] allExprs = part.Expressions.ToArray();
+            if (allExprs == null) throw new M2ModelException("MODEL_READ_FAILED", "Expressions.ToArray returned null");
+            int nameMatches = 0;
+            foreach (Expression expr in allExprs)
+            {
+                if (expr == null || String.IsNullOrEmpty(expr.Name)) continue;
+                if (String.Equals(expr.Name.Normalize(NormalizationForm.FormC), normalizedExprName, StringComparison.Ordinal))
+                {
+                    selectedExpression = expr;
+                    nameMatches++;
+                }
+            }
+            if (nameMatches == 0 || selectedExpression == null)
+                throw new M2ModelException("EXPRESSION_NOT_FOUND", "expression_name does not identify an expression in the bound Work Part");
+            if (nameMatches != 1)
+                throw new M2ModelException("AMBIGUOUS_PARAMETER", "expression_name matches multiple expressions in the bound Work Part");
+        }
+
+        Expression[] partExpressions = part.Expressions.ToArray();
+        if (partExpressions == null) throw new M2ModelException("MODEL_READ_FAILED", "Expressions.ToArray returned null");
+        int tagMatches = 0;
+        Expression partExpression = null;
+        foreach (Expression expr in partExpressions)
+        {
+            if (expr == null) continue;
+            if (expr.Tag == selectedExpression.Tag)
+            {
+                partExpression = expr;
+                tagMatches++;
+            }
+        }
+        if (tagMatches != 1 || partExpression == null ||
+            !String.Equals(partExpression.Name, selectedExpression.Name, StringComparison.Ordinal))
+            throw new M2ModelException("UNSUPPORTED_PARAMETER", "selected expression is not a unique expression in the bound Work Part");
+
+        string editabilityReason;
+        if (!IsEditableNumericExpression(partExpression, out editabilityReason))
+            throw new M2ModelException("UNSUPPORTED_PARAMETER", editabilityReason);
+        string trimmedRhs = partExpression.RightHandSide == null ? null : partExpression.RightHandSide.Trim();
+        if (!IsStrictNumericDecimalLiteral(trimmedRhs))
+            throw new M2ModelException("UNSUPPORTED_FORMULA_EXPRESSION",
+                "selected expression right-hand side is not a plain numeric constant (" + (trimmedRhs ?? "<empty>") + ")");
+
+        Feature[] usingFeatures = partExpression.GetUsingFeatures();
+        if (usingFeatures == null) throw new M2ModelException("MODEL_READ_FAILED", "expression.GetUsingFeatures returned null");
+        List<string> usingFeatureIds = new List<string>();
+        List<Feature> localUsingFeatures = new List<Feature>();
+        HashSet<Tag> seenUsingTags = new HashSet<Tag>();
+        foreach (Feature usingFeature in usingFeatures)
+        {
+            if (usingFeature == null || usingFeature.IsOccurrence ||
+                usingFeature.OwningPart == null || usingFeature.OwningPart.Tag != part.Tag)
+                throw new M2ModelException("UNSUPPORTED_PARAMETER", "selected expression is used by a feature outside the bound Work Part");
+            if (seenUsingTags.Add(usingFeature.Tag))
+            {
+                localUsingFeatures.Add(usingFeature);
+                usingFeatureIds.Add(RequiredJournalId(usingFeature, "using feature"));
+            }
+        }
+        usingFeatureIds.Sort(StringComparer.Ordinal);
+
+        if (selectedFeature == null && localUsingFeatures.Count == 1)
+        {
+            selectedFeature = localUsingFeatures[0];
+            trimmedFeatureId = RequiredJournalId(selectedFeature, "feature");
+        }
+
+        string nativeUnitSymbol = (partExpression.Units == null || String.IsNullOrEmpty(partExpression.Units.Symbol))
+            ? String.Empty : partExpression.Units.Symbol;
+        if (!String.IsNullOrEmpty(normalizedReqUnit) &&
+            !String.Equals(nativeUnitSymbol, normalizedReqUnit, StringComparison.Ordinal))
+            throw new M2ModelException("UNIT_MISMATCH", "requested unit must exactly match the expression unit symbol");
+
+        double exprValue = partExpression.Value;
+        EnsureFinite(exprValue, "expression value");
+
+        List<M3BodyMeasure> bodyMeasures = CaptureM3BodyMeasures(part, M3LegacyMassPropertyAccuracy);
+        List<object> bodyRecords = BodyMeasureRecords(bodyMeasures, null);
+        Dictionary<string, object> readback = new Dictionary<string, object>(StringComparer.Ordinal);
+        readback.Add("kind", selectedFeature != null ? "FEATURE_EXPRESSION" : "PART_EXPRESSION");
+        readback.Add("feature_id", trimmedFeatureId);
+        readback.Add("feature_type", selectedFeature == null ? null : selectedFeature.FeatureType);
+        readback.Add("expression_name", partExpression.Name.Normalize(NormalizationForm.FormC));
+        readback.Add("right_hand_side", partExpression.RightHandSide);
+        readback.Add("expression_value", NumberText(exprValue));
+        readback.Add("unit", nativeUnitSymbol);
+        readback.Add("using_feature_ids", ObjectStrings(usingFeatureIds));
+        readback.Add("bodies", bodyRecords);
+
+        ParameterTarget target = new ParameterTarget();
+        target.IsFeatureExpression = true;
+        target.IsGenericSketchDimension = false;
+        target.ComputedSizeUnitAligned = false;
+        target.Feature = selectedFeature;
+        target.FeatureId = trimmedFeatureId;
+        target.Expression = partExpression;
+        target.Unit = partExpression.Units;
+        target.ExpressionName = partExpression.Name.Normalize(NormalizationForm.FormC);
+        target.ExpressionRightHandSide = partExpression.RightHandSide;
+        target.UnitSymbol = nativeUnitSymbol;
+        target.GeometryKind = selectedFeature != null ? "FEATURE_EXPRESSION" : "PART_EXPRESSION";
+        target.GeometrySignature = (trimmedFeatureId ?? String.Empty) + "|" + partExpression.Tag.ToString() + "|" +
+            String.Join(",", usingFeatureIds.ToArray());
+        target.GeometryRefs = new List<string>();
+        target.UsingFeatureIds = usingFeatureIds;
+        target.BodyMeasurements = bodyRecords;
+        target.ExpressionValue = exprValue;
+        target.GeometryValue = exprValue;
+        target.GeometryReadback = readback;
+        return target;
+    }
+
     private static ParameterTarget ResolveParameterTarget(Part part, string sketchId, string constraintId)
     {
         if (part == null || String.IsNullOrWhiteSpace(sketchId) || String.IsNullOrWhiteSpace(constraintId))
@@ -6687,8 +7554,9 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         if (expressionMatches != 1 || partExpression == null ||
             !String.Equals(partExpression.Name, associated.Name, StringComparison.Ordinal))
             throw new M2ModelException("UNSUPPORTED_PARAMETER", "AssociatedExpression is not a unique expression in the bound Work Part");
-        if (partExpression.IsInterpartExpression)
-            throw new M2ModelException("UNSUPPORTED_PARAMETER", "interpart expressions are outside the supported edit scope");
+        string editabilityReason;
+        if (!IsEditableNumericExpression(partExpression, out editabilityReason))
+            throw new M2ModelException("UNSUPPORTED_PARAMETER", editabilityReason);
         Expression[] referencingExpressions = partExpression.GetReferencingExpressions();
         if (referencingExpressions == null || referencingExpressions.Length != 0)
             throw new M2ModelException("UNSUPPORTED_PARAMETER", "expressions that feed other expressions are outside the supported edit scope");
@@ -6737,7 +7605,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                 throw new M2ModelException("UNSUPPORTED_PARAMETER", "selected dimension contains a null geometry operand");
             if (operand.Geometry.OwningPart == null || operand.Geometry.OwningPart.Tag != part.Tag)
                 throw new M2ModelException("UNSUPPORTED_PARAMETER", "selected dimension references geometry outside the bound Work Part");
-            string geometryId = RequiredJournalId(operand.Geometry, "dimension geometry");
+            string geometryId = OperandJournalIdOrPlaceholder(operand.Geometry);
             string objectType = operand.Geometry.GetType().Name;
             geometryRefs.Add(DimensionReference(operand));
             signatureParts.Add(geometryId + "|" + objectType + "|" + operand.Geometry.Tag.ToString() + "|" +
@@ -6748,15 +7616,22 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         string geometryKind;
         double measured;
         Dictionary<string, object> geometryReadback;
-        MeasureSupportedDimension(selectedSketch, selectedDimension, operands, out geometryKind, out measured, out geometryReadback);
+        bool isGeneric;
+        bool computedSizeUnitAligned;
+        MeasureSupportedDimension(part, selectedSketch, selectedDimension, partExpression, operands, geometryRefs,
+            out geometryKind, out measured, out geometryReadback, out isGeneric, out computedSizeUnitAligned);
 
         ParameterTarget target = new ParameterTarget();
+        target.IsFeatureExpression = false;
+        target.IsGenericSketchDimension = isGeneric;
+        target.ComputedSizeUnitAligned = computedSizeUnitAligned;
         target.Sketch = selectedSketch;
         target.Dimension = selectedDimension;
         target.Expression = partExpression;
         target.Unit = partExpression.Units;
         target.SketchId = sketchId;
         target.ConstraintId = constraintId;
+        target.ExpressionName = partExpression.Name;
         target.ExpressionRightHandSide = partExpression.RightHandSide;
         target.UnitSymbol = partExpression.Units.Symbol;
         target.DimensionType = selectedDimension.ConstraintType.ToString();
@@ -6764,6 +7639,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         target.GeometrySignature = String.Join(";", signatureParts.ToArray());
         target.GeometryKind = geometryKind;
         target.GeometryRefs = geometryRefs;
+        target.UsingFeatureIds = new List<string>();
         target.ExpressionValue = partExpression.Value;
         target.GeometryValue = measured;
         target.GeometryReadback = geometryReadback;
@@ -6772,142 +7648,253 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         return target;
     }
 
-    private static void MeasureSupportedDimension(Sketch sketch, SketchDimensionalConstraint dimension,
-        Sketch.DimensionGeometry[] operands, out string kind, out double value,
-        out Dictionary<string, object> readback)
+    private static bool IsDegreeUnitSymbol(string symbol)
+    {
+        return String.Equals(symbol, "deg", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(symbol, "degrees", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(symbol, "\u00B0", StringComparison.Ordinal);
+    }
+
+    private static bool IsRadianUnitSymbol(string symbol)
+    {
+        return String.Equals(symbol, "rad", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(symbol, "radians", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsPositiveOnlySketchParameter(ParameterTarget target)
+    {
+        if (target == null || target.IsFeatureExpression) return false;
+        if (String.Equals(target.GeometryKind, "DIAMETER_ARC", StringComparison.Ordinal) ||
+            String.Equals(target.GeometryKind, "RADIUS_ARC", StringComparison.Ordinal) ||
+            String.Equals(target.GeometryKind, "HORIZONTAL_LINE_ENDPOINTS", StringComparison.Ordinal) ||
+            String.Equals(target.GeometryKind, "VERTICAL_LINE_ENDPOINTS", StringComparison.Ordinal))
+            return true;
+        return String.Equals(target.DimensionType, "DiameterDim", StringComparison.OrdinalIgnoreCase) ||
+            String.Equals(target.DimensionType, "RadiusDim", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void MeasureSupportedDimension(Part part, Sketch sketch, SketchDimensionalConstraint dimension,
+        Expression expression, Sketch.DimensionGeometry[] operands, List<string> geometryRefs,
+        out string kind, out double value, out Dictionary<string, object> readback,
+        out bool isGeneric, out bool computedSizeUnitAligned)
     {
         kind = null;
         value = 0.0;
+        isGeneric = false;
+        computedSizeUnitAligned = false;
         readback = new Dictionary<string, object>(StringComparer.Ordinal);
         string constraintType = dimension.ConstraintType.ToString();
+        string unitSymbol = expression == null || expression.Units == null ? String.Empty : (expression.Units.Symbol ?? String.Empty);
+        bool legacyMillimeter = part != null && part.PartUnits == BasePart.Units.Millimeters &&
+            String.Equals(unitSymbol, "mm", StringComparison.Ordinal);
 
-        bool diameter = String.Equals(constraintType, "DiameterDim", StringComparison.Ordinal);
-        if ((diameter || String.Equals(constraintType, "RadiusDim", StringComparison.Ordinal)) && operands.Length == 1)
+        if (legacyMillimeter)
         {
-            Arc arc = operands[0].Geometry as Arc;
-            if (arc != null && operands[0].AssocValue == 0)
+            bool diameter = String.Equals(constraintType, "DiameterDim", StringComparison.Ordinal);
+            if ((diameter || String.Equals(constraintType, "RadiusDim", StringComparison.Ordinal)) && operands.Length == 1)
             {
-                double sweep = Math.Abs(arc.EndAngle - arc.StartAngle);
-                double radius = arc.Radius;
-                if (NearlyEqual(sweep, 2.0 * Math.PI) && radius > 0.0)
+                Arc arc = operands[0].Geometry as Arc;
+                if (arc != null && operands[0].AssocValue == 0)
                 {
-                    kind = diameter ? "DIAMETER_ARC" : "RADIUS_ARC";
-                    value = diameter ? 2.0 * radius : radius;
-                    readback.Add("kind", kind);
-                    readback.Add("geometry_id", RequiredJournalId(arc, "dimension arc"));
-                    readback.Add("center", Point(arc.CenterPoint));
-                    readback.Add("radius", NumberText(radius));
-                    readback.Add("measured_value", NumberText(value));
-                    return;
-                }
-            }
-        }
-
-        if (String.Equals(constraintType, "HorizontalDim", StringComparison.Ordinal) && operands.Length == 2)
-        {
-            Arc arc = null;
-            NXOpen.Point point = null;
-            foreach (Sketch.DimensionGeometry operand in operands)
-            {
-                Arc candidateArc = operand.Geometry as Arc;
-                NXOpen.Point candidatePoint = operand.Geometry as NXOpen.Point;
-                if (candidateArc != null && operand.AssocType == Sketch.AssocType.ArcCenter && arc == null)
-                    arc = candidateArc;
-                else if (candidatePoint != null && operand.AssocType == Sketch.AssocType.None && operand.AssocValue == 0 && point == null)
-                    point = candidatePoint;
-                else
-                {
-                    arc = null;
-                    point = null;
-                    break;
-                }
-            }
-            if (arc != null && point != null)
-            {
-                Point3d center = arc.CenterPoint;
-                Point3d reference = point.Coordinates;
-                Matrix3x3 axes = sketch.Orientation.Element;
-                double deltaX;
-                double deltaY;
-                double deltaNormal;
-                ProjectToSketchAxes(center, reference, axes, out deltaX, out deltaY, out deltaNormal);
-                if (NearlyEqual(deltaNormal, 0.0))
-                {
-                    kind = "HORIZONTAL_ARC_CENTER_TO_POINT";
-                    value = Math.Abs(deltaX);
-                    readback.Add("kind", kind);
-                    readback.Add("arc_id", RequiredJournalId(arc, "dimension arc"));
-                    readback.Add("point_id", RequiredJournalId(point, "dimension reference point"));
-                    readback.Add("arc_center", Point(center));
-                    readback.Add("reference_point", Point(reference));
-                    readback.Add("sketch_x_axis", Vector(axes.Xx, axes.Xy, axes.Xz));
-                    readback.Add("projected_y_delta", NumberText(deltaY));
-                    readback.Add("measured_value", NumberText(value));
-                    return;
-                }
-            }
-        }
-
-        if ((String.Equals(constraintType, "HorizontalDim", StringComparison.Ordinal) ||
-            String.Equals(constraintType, "VerticalDim", StringComparison.Ordinal)) && operands.Length == 2)
-        {
-            Line line = operands[0].Geometry as Line;
-            if (line != null && operands[1].Geometry is Line && line.Tag == operands[1].Geometry.Tag)
-            {
-                bool start = false;
-                bool end = false;
-                foreach (Sketch.DimensionGeometry operand in operands)
-                {
-                    if (operand.AssocValue != 0) { start = false; end = false; break; }
-                    if (operand.AssocType == Sketch.AssocType.StartPoint && !start) start = true;
-                    else if (operand.AssocType == Sketch.AssocType.EndPoint && !end) end = true;
-                    else { start = false; end = false; break; }
-                }
-                if (start && end)
-                {
-                    Point3d a = line.StartPoint;
-                    Point3d b = line.EndPoint;
-                    Matrix3x3 axes = sketch.Orientation.Element;
-                    double deltaX;
-                    double deltaY;
-                    double deltaNormal;
-                    ProjectToSketchAxes(a, b, axes, out deltaX, out deltaY, out deltaNormal);
-                    if (String.Equals(constraintType, "HorizontalDim", StringComparison.Ordinal) &&
-                        NearlyEqual(deltaNormal, 0.0))
+                    double sweep = Math.Abs(arc.EndAngle - arc.StartAngle);
+                    double radius = arc.Radius;
+                    if (NearlyEqual(sweep, 2.0 * Math.PI) && radius > 0.0)
                     {
-                        kind = "HORIZONTAL_LINE_ENDPOINTS";
-                        value = Math.Abs(deltaX);
-                    }
-                    else if (String.Equals(constraintType, "VerticalDim", StringComparison.Ordinal) &&
-                        NearlyEqual(deltaNormal, 0.0))
-                    {
-                        kind = "VERTICAL_LINE_ENDPOINTS";
-                        value = Math.Abs(deltaY);
-                    }
-                    if (kind != null)
-                    {
+                        kind = diameter ? "DIAMETER_ARC" : "RADIUS_ARC";
+                        value = diameter ? 2.0 * radius : radius;
                         readback.Add("kind", kind);
-                        readback.Add("line_id", RequiredJournalId(line, "dimension line"));
-                        readback.Add("start", Point(a));
-                        readback.Add("end", Point(b));
-                        readback.Add("sketch_x_axis", Vector(axes.Xx, axes.Xy, axes.Xz));
-                        readback.Add("sketch_y_axis", Vector(axes.Yx, axes.Yy, axes.Yz));
-                        readback.Add("projected_delta_x", NumberText(deltaX));
-                        readback.Add("projected_delta_y", NumberText(deltaY));
-                        readback.Add("measurement_axis", String.Equals(constraintType, "HorizontalDim", StringComparison.Ordinal) ? "x" : "y");
+                        readback.Add("geometry_id", RequiredJournalId(arc, "dimension arc"));
+                        readback.Add("center", Point(arc.CenterPoint));
+                        readback.Add("radius", NumberText(radius));
                         readback.Add("measured_value", NumberText(value));
                         return;
                     }
                 }
             }
+
+            if (String.Equals(constraintType, "HorizontalDim", StringComparison.Ordinal) && operands.Length == 2)
+            {
+                Arc arc = null;
+                NXOpen.Point point = null;
+                foreach (Sketch.DimensionGeometry operand in operands)
+                {
+                    Arc candidateArc = operand.Geometry as Arc;
+                    NXOpen.Point candidatePoint = operand.Geometry as NXOpen.Point;
+                    if (candidateArc != null && operand.AssocType == Sketch.AssocType.ArcCenter && arc == null)
+                        arc = candidateArc;
+                    else if (candidatePoint != null && operand.AssocType == Sketch.AssocType.None && operand.AssocValue == 0 && point == null)
+                        point = candidatePoint;
+                    else
+                    {
+                        arc = null;
+                        point = null;
+                        break;
+                    }
+                }
+                if (arc != null && point != null)
+                {
+                    Point3d center = arc.CenterPoint;
+                    Point3d reference = point.Coordinates;
+                    Matrix3x3 axes = sketch.Orientation.Element;
+                    double deltaX;
+                    double deltaY;
+                    double deltaNormal;
+                    ProjectToSketchAxes(center, reference, axes, out deltaX, out deltaY, out deltaNormal);
+                    if (NearlyEqual(deltaNormal, 0.0))
+                    {
+                        kind = "HORIZONTAL_ARC_CENTER_TO_POINT";
+                        value = Math.Abs(deltaX);
+                        readback.Add("kind", kind);
+                        readback.Add("arc_id", RequiredJournalId(arc, "dimension arc"));
+                        readback.Add("point_id", RequiredJournalId(point, "dimension reference point"));
+                        readback.Add("arc_center", Point(center));
+                        readback.Add("reference_point", Point(reference));
+                        readback.Add("sketch_x_axis", Vector(axes.Xx, axes.Xy, axes.Xz));
+                        readback.Add("projected_y_delta", NumberText(deltaY));
+                        readback.Add("measured_value", NumberText(value));
+                        return;
+                    }
+                }
+            }
+
+            if ((String.Equals(constraintType, "HorizontalDim", StringComparison.Ordinal) ||
+                String.Equals(constraintType, "VerticalDim", StringComparison.Ordinal)) && operands.Length == 2)
+            {
+                Line line = operands[0].Geometry as Line;
+                if (line != null && operands[1].Geometry is Line && line.Tag == operands[1].Geometry.Tag)
+                {
+                    bool start = false;
+                    bool end = false;
+                    foreach (Sketch.DimensionGeometry operand in operands)
+                    {
+                        if (operand.AssocValue != 0) { start = false; end = false; break; }
+                        if (operand.AssocType == Sketch.AssocType.StartPoint && !start) start = true;
+                        else if (operand.AssocType == Sketch.AssocType.EndPoint && !end) end = true;
+                        else { start = false; end = false; break; }
+                    }
+                    if (start && end)
+                    {
+                        Point3d a = line.StartPoint;
+                        Point3d b = line.EndPoint;
+                        Matrix3x3 axes = sketch.Orientation.Element;
+                        double deltaX;
+                        double deltaY;
+                        double deltaNormal;
+                        ProjectToSketchAxes(a, b, axes, out deltaX, out deltaY, out deltaNormal);
+                        if (String.Equals(constraintType, "HorizontalDim", StringComparison.Ordinal) &&
+                            NearlyEqual(deltaNormal, 0.0))
+                        {
+                            kind = "HORIZONTAL_LINE_ENDPOINTS";
+                            value = Math.Abs(deltaX);
+                        }
+                        else if (String.Equals(constraintType, "VerticalDim", StringComparison.Ordinal) &&
+                            NearlyEqual(deltaNormal, 0.0))
+                        {
+                            kind = "VERTICAL_LINE_ENDPOINTS";
+                            value = Math.Abs(deltaY);
+                        }
+                        if (kind != null)
+                        {
+                            readback.Add("kind", kind);
+                            readback.Add("line_id", RequiredJournalId(line, "dimension line"));
+                            readback.Add("start", Point(a));
+                            readback.Add("end", Point(b));
+                            readback.Add("sketch_x_axis", Vector(axes.Xx, axes.Xy, axes.Xz));
+                            readback.Add("sketch_y_axis", Vector(axes.Yx, axes.Yy, axes.Yz));
+                            readback.Add("projected_delta_x", NumberText(deltaX));
+                            readback.Add("projected_delta_y", NumberText(deltaY));
+                            readback.Add("measurement_axis", String.Equals(constraintType, "HorizontalDim", StringComparison.Ordinal) ? "x" : "y");
+                            readback.Add("measured_value", NumberText(value));
+                            return;
+                        }
+                    }
+                }
+            }
         }
 
-        throw new M2ModelException("UNSUPPORTED_PARAMETER", "selected dimension geometry does not match a supported measurable signature");
+        // Generic fallback for any Driving numeric SketchDimensionalConstraint.
+        isGeneric = true;
+        kind = "GENERIC_SKETCH_DIM_" + constraintType;
+        double exprValue = expression.Value;
+        EnsureFinite(exprValue, "expression value");
+        double? rawComputed = null;
+        try
+        {
+            NXOpen.Annotations.Dimension associatedDimension = dimension.AssociatedDimension;
+            if (associatedDimension != null)
+            {
+                double computed = associatedDimension.ComputedSize;
+                if (!Double.IsNaN(computed) && !Double.IsInfinity(computed))
+                    rawComputed = computed;
+            }
+        }
+        catch { rawComputed = null; }
+
+        string alignment = "expression_fallback";
+        value = exprValue;
+        if (rawComputed.HasValue)
+        {
+            if (NearlyEqual(rawComputed.Value, exprValue))
+            {
+                value = rawComputed.Value;
+                computedSizeUnitAligned = true;
+                alignment = "direct";
+            }
+            else if (IsDegreeUnitSymbol(unitSymbol))
+            {
+                double asDeg = rawComputed.Value * 180.0 / Math.PI;
+                if (Math.Abs(asDeg - exprValue) <= Math.Max(1e-4, Math.Abs(exprValue) * 1e-6))
+                {
+                    value = asDeg;
+                    computedSizeUnitAligned = true;
+                    alignment = "rad_to_deg";
+                }
+            }
+            else if (IsRadianUnitSymbol(unitSymbol))
+            {
+                double asRad = rawComputed.Value * Math.PI / 180.0;
+                if (Math.Abs(asRad - exprValue) <= Math.Max(1e-6, Math.Abs(exprValue) * 1e-6))
+                {
+                    value = asRad;
+                    computedSizeUnitAligned = true;
+                    alignment = "deg_to_rad";
+                }
+            }
+        }
+
+        readback.Add("kind", kind);
+        readback.Add("dimension_type", constraintType);
+        readback.Add("geometry_refs", ObjectStrings(geometryRefs));
+        readback.Add("expression_name", expression.Name);
+        readback.Add("right_hand_side", expression.RightHandSide);
+        readback.Add("expression_value", NumberText(exprValue));
+        readback.Add("unit", unitSymbol);
+        readback.Add("computed_size", rawComputed.HasValue ? (object)NumberText(rawComputed.Value) : null);
+        readback.Add("computed_size_unit_aligned", computedSizeUnitAligned);
+        readback.Add("computed_size_alignment", alignment);
+        readback.Add("measured_value", NumberText(value));
     }
 
     private static void RequireSameTarget(ParameterPlanState plan, ParameterTarget target)
     {
-        if (target == null || target.Dimension.Tag != plan.Dimension.Tag || target.Expression.Tag != plan.Expression.Tag ||
+        if (target == null)
+            throw new M2ModelException("STALE_PARAMETER", "selected parameter target could not be resolved after preparation");
+        if (plan.IsFeatureExpression)
+        {
+            if (!target.IsFeatureExpression || target.Expression == null || plan.Expression == null ||
+                target.Expression.Tag != plan.Expression.Tag ||
+                !String.Equals(target.ExpressionName, plan.ExpressionName, StringComparison.Ordinal) ||
+                !String.Equals(target.FeatureId, plan.FeatureId, StringComparison.Ordinal) ||
+                ((plan.Feature == null) != (target.Feature == null)) ||
+                (plan.Feature != null && target.Feature != null && target.Feature.Tag != plan.Feature.Tag) ||
+                !String.Equals(target.UnitSymbol, plan.UnitSymbol, StringComparison.Ordinal) ||
+                !String.Equals(target.GeometryKind, plan.GeometryKind, StringComparison.Ordinal) ||
+                !StringListsEqual(target.UsingFeatureIds, plan.UsingFeatureIds))
+                throw new M2ModelException("STALE_PARAMETER", "selected feature or expression identity, unit, or feature consumers changed after preparation");
+            return;
+        }
+        if (target.IsFeatureExpression || target.Dimension == null || plan.Dimension == null ||
+            target.Dimension.Tag != plan.Dimension.Tag || target.Expression.Tag != plan.Expression.Tag ||
             !String.Equals(target.SketchId, plan.SketchId, StringComparison.Ordinal) ||
             !String.Equals(target.ConstraintId, plan.ConstraintId, StringComparison.Ordinal) ||
             !String.Equals(target.Expression.Name, plan.ExpressionName, StringComparison.Ordinal) ||
@@ -6922,6 +7909,19 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
     private static bool PlanFieldsMatch(M2ParameterPlanSnapshot prepared, ParameterPlanState plan)
     {
+        if (plan.IsFeatureExpression)
+        {
+            string prepUnit = prepared.Unit ?? String.Empty;
+            string planUnit = plan.UnitSymbol ?? String.Empty;
+            return String.Equals(prepared.RevisionId, plan.RevisionId, StringComparison.Ordinal) &&
+                String.IsNullOrEmpty(prepared.SketchId) &&
+                String.IsNullOrEmpty(prepared.ConstraintId) &&
+                String.Equals(prepared.FeatureId, plan.FeatureId, StringComparison.Ordinal) &&
+                String.Equals(prepared.ExpressionName, plan.ExpressionName, StringComparison.Ordinal) &&
+                String.Equals(prepared.ExpressionRightHandSide, plan.ExpressionRightHandSide, StringComparison.Ordinal) &&
+                String.Equals(prepared.CurrentValue, NumberText(plan.CurrentExpressionValue), StringComparison.Ordinal) &&
+                String.Equals(prepUnit, planUnit, StringComparison.Ordinal);
+        }
         return String.Equals(prepared.RevisionId, plan.RevisionId, StringComparison.Ordinal) &&
             String.Equals(prepared.SketchId, plan.SketchId, StringComparison.Ordinal) &&
             String.Equals(prepared.ConstraintId, plan.ConstraintId, StringComparison.Ordinal) &&
@@ -6936,7 +7936,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
     }
 
     private string TryRestoreParameter(M2ModelBinding binding, BindingState state, ParameterPlanState plan,
-        Session.UndoMarkId mark, Dictionary<string, object> evidence)
+        Session.UndoMarkId mark, string undoMarkName, Dictionary<string, object> evidence)
     {
         M2ModelException preUndoUnknown = null;
         try
@@ -6944,13 +7944,20 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             SnapshotResult current = Capture(binding, state);
             string currentSemantic = CanonicalSemanticSnapshot(current.Snapshot);
             string currentGeometry = CaptureFullGeometry(state.WorkPart);
-            ParameterTarget currentTarget = ResolveParameterTarget(state.WorkPart, plan.SketchId, plan.ConstraintId);
+            ParameterTarget currentTarget = ResolvePlanTarget(state.WorkPart, plan);
             RequireSameTarget(plan, currentTarget);
+            Dictionary<string, object> bodyCheck;
+            bool bodiesSame = !plan.IsFeatureExpression ||
+                BodyMeasurementRecordsEqual(plan.BodyMeasurementsBefore, currentTarget.BodyMeasurements, out bodyCheck);
+            bool geomSame = plan.IsFeatureExpression ||
+                (plan.IsGenericSketchDimension && !plan.ComputedSizeUnitAligned) ||
+                NearlyEqual(currentTarget.GeometryValue, plan.GeometryValue);
             bool same = String.Equals(currentSemantic, plan.SemanticSnapshot, StringComparison.Ordinal) &&
                 String.Equals(currentGeometry, plan.FullGeometrySnapshot, StringComparison.Ordinal) &&
+                bodiesSame &&
                 String.Equals(currentTarget.ExpressionRightHandSide, plan.ExpressionRightHandSide, StringComparison.Ordinal) &&
                 NearlyEqual(currentTarget.ExpressionValue, plan.CurrentExpressionValue) &&
-                NearlyEqual(currentTarget.GeometryValue, plan.GeometryValue);
+                geomSame;
             if (same)
             {
                 SetFinalReadbackEvidence(evidence, currentTarget);
@@ -6967,7 +7974,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
 
         try
         {
-            state.Session.UndoToMarkWithStatus(mark, "M2 selected sketch dimension edit");
+            state.Session.UndoToMarkWithStatus(mark, undoMarkName);
             evidence["rollback_performed"] = true;
         }
         catch (Exception ex)
@@ -6979,8 +7986,9 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         int rollbackErrors;
         try
         {
-            rollbackErrors = state.Session.UpdateManager.DoUpdate(mark);
+            rollbackErrors = SimpleFeatureVerification.VerifyUpdate(state.Session, mark);
             evidence["rollback_update_error_count"] = rollbackErrors;
+            SimpleFeatureVerification.RefreshViews(state.WorkPart);
             if (rollbackErrors != 0) return "UNKNOWN";
         }
         catch (Exception ex)
@@ -6994,13 +8002,19 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             SnapshotResult restoredSnapshot = Capture(binding, state);
             string restoredSemantic = CanonicalSemanticSnapshot(restoredSnapshot.Snapshot);
             string restoredGeometry = CaptureFullGeometry(state.WorkPart);
-            ParameterTarget restored = ResolveParameterTarget(state.WorkPart, plan.SketchId, plan.ConstraintId);
+            ParameterTarget restored = ResolvePlanTarget(state.WorkPart, plan);
             RequireSameTarget(plan, restored);
             bool semanticRestored = String.Equals(restoredSemantic, plan.SemanticSnapshot, StringComparison.Ordinal);
             bool fullGeometryRestored = String.Equals(restoredGeometry, plan.FullGeometrySnapshot, StringComparison.Ordinal);
             bool rhsRestored = String.Equals(restored.ExpressionRightHandSide, plan.ExpressionRightHandSide, StringComparison.Ordinal);
             bool valueRestored = NearlyEqual(restored.ExpressionValue, plan.CurrentExpressionValue);
-            bool geometryRestored = NearlyEqual(restored.GeometryValue, plan.GeometryValue);
+            Dictionary<string, object> restoredBodyDiff;
+            bool bodiesRestored = !plan.IsFeatureExpression ||
+                BodyMeasurementRecordsEqual(plan.BodyMeasurementsBefore, restored.BodyMeasurements, out restoredBodyDiff);
+            bool geometryRestored = plan.IsFeatureExpression
+                ? bodiesRestored
+                : ((plan.IsGenericSketchDimension && !plan.ComputedSizeUnitAligned) ||
+                   NearlyEqual(restored.GeometryValue, plan.GeometryValue));
             evidence["rollback_after_rhs"] = restored.ExpressionRightHandSide;
             evidence["rollback_after_value"] = NumberText(restored.ExpressionValue);
             evidence["rollback_after_unit"] = restored.UnitSymbol;
@@ -7012,7 +8026,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             evidence["rollback_semantic_snapshot_verified"] = semanticRestored;
             evidence["rollback_full_geometry_verified"] = fullGeometryRestored;
             bool verified = semanticRestored && fullGeometryRestored && rhsRestored &&
-                valueRestored && geometryRestored;
+                valueRestored && geometryRestored && bodiesRestored;
             evidence["rollback_readback_verified"] = verified;
             if (verified && preUndoUnknown != null)
             {
@@ -7036,11 +8050,25 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         }
     }
 
+    private static Dictionary<string, object> BuildExpressionReadbackRecord(string name, string rhs,
+        double value, string unit, string featureId)
+    {
+        Dictionary<string, object> rec = new Dictionary<string, object>(StringComparer.Ordinal);
+        rec.Add("expression_name", name);
+        rec.Add("right_hand_side", rhs);
+        rec.Add("value", NumberText(value));
+        rec.Add("unit", unit);
+        if (!String.IsNullOrEmpty(featureId)) rec.Add("feature_id", featureId);
+        return rec;
+    }
+
     private static void AddBeforeEvidence(Dictionary<string, object> evidence, ParameterPlanState plan)
     {
         evidence["before_rhs"] = plan.ExpressionRightHandSide;
         evidence["before_value"] = NumberText(plan.CurrentExpressionValue);
         evidence["before_unit"] = plan.UnitSymbol;
+        evidence["expression_before"] = BuildExpressionReadbackRecord(plan.ExpressionName,
+            plan.ExpressionRightHandSide, plan.CurrentExpressionValue, plan.UnitSymbol, plan.FeatureId);
         evidence["geometry_before"] = Clone(plan.GeometryBefore);
     }
 
@@ -7049,6 +8077,8 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         evidence["after_rhs"] = target.ExpressionRightHandSide;
         evidence["after_value"] = NumberText(target.ExpressionValue);
         evidence["after_unit"] = target.UnitSymbol;
+        evidence["expression_after"] = BuildExpressionReadbackRecord(target.ExpressionName,
+            target.ExpressionRightHandSide, target.ExpressionValue, target.UnitSymbol, target.FeatureId);
         evidence["geometry_after"] = target.GeometryReadback;
     }
 
@@ -7071,6 +8101,162 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         result.ErrorCode = errorCode;
         result.ErrorMessage = errorMessage;
         return result;
+    }
+
+    private static bool IsStrictNumericDecimalLiteral(string text)
+    {
+        if (String.IsNullOrEmpty(text)) return false;
+        int i = 0;
+        if (i < text.Length && (text[i] == '+' || text[i] == '-')) i++;
+        if (i >= text.Length) return false;
+        int intStart = i;
+        while (i < text.Length && text[i] >= '0' && text[i] <= '9') i++;
+        int intDigits = i - intStart;
+        int fracDigits = 0;
+        if (i < text.Length && text[i] == '.')
+        {
+            i++;
+            int fracStart = i;
+            while (i < text.Length && text[i] >= '0' && text[i] <= '9') i++;
+            fracDigits = i - fracStart;
+            if (fracDigits == 0) return false;
+        }
+        if (intDigits == 0 && fracDigits == 0) return false;
+        if (i < text.Length && (text[i] == 'e' || text[i] == 'E'))
+        {
+            i++;
+            if (i < text.Length && (text[i] == '+' || text[i] == '-')) i++;
+            int expStart = i;
+            while (i < text.Length && text[i] >= '0' && text[i] <= '9') i++;
+            if (i == expStart) return false;
+        }
+        return i == text.Length;
+    }
+
+    private static double ParseFiniteNumericValue(string text, string field)
+    {
+        string trimmed = text == null ? null : text.Trim();
+        double value;
+        if (String.IsNullOrWhiteSpace(trimmed) ||
+            !IsStrictNumericDecimalLiteral(trimmed) ||
+            !Double.TryParse(trimmed, NumberStyles.Float, CultureInfo.InvariantCulture, out value) ||
+            Double.IsNaN(value) || Double.IsInfinity(value))
+            throw new M2ModelException("INVALID_VALUE", field + " must be a finite plain numeric constant without a unit suffix or formula");
+        return value;
+    }
+
+    private static bool SelectedFeatureHistoryMatches(Part part, Feature feature, string expectedFeatureId,
+        out Dictionary<string, object> evidence)
+    {
+        Feature[] allFeatures = part.Features.GetFeatures();
+        if (allFeatures == null) throw new M2ModelException("MODEL_READ_FAILED", "feature history returned null during verification");
+        string featureId = feature == null ? null : RequiredJournalId(feature, "feature");
+        int matches = 0;
+        foreach (Feature candidate in allFeatures)
+        {
+            if (candidate != null && String.Equals(RequiredJournalId(candidate, "feature history"), featureId, StringComparison.Ordinal))
+                matches++;
+        }
+        List<string> parentIds = feature == null ? new List<string>() : GetJournalIds(feature.GetParents(), "history parent");
+        List<string> childIds = feature == null ? new List<string>() : GetJournalIds(feature.GetChildren(), "history child");
+        Expression[] expressions = feature == null ? new Expression[0] : feature.GetExpressions();
+        if (expressions == null) throw new M2ModelException("MODEL_READ_FAILED", "feature expressions returned null during verification");
+        List<string> expressionNames = GetExpressionIds(expressions, true);
+
+        evidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        evidence.Add("feature_id", featureId);
+        evidence.Add("expected_feature_id", expectedFeatureId);
+        evidence.Add("feature_type", feature == null ? null : feature.FeatureType);
+        evidence.Add("parents", ObjectStrings(parentIds));
+        evidence.Add("children", ObjectStrings(childIds));
+        evidence.Add("expressions", ObjectStrings(expressionNames));
+        evidence.Add("feature_count", allFeatures.Length);
+        evidence.Add("feature_in_part_count", matches);
+        return feature != null && matches == 1 && String.Equals(featureId, expectedFeatureId, StringComparison.Ordinal);
+    }
+
+    private static bool BuildPartExpressionHistoryEvidence(Part part, Expression expression,
+        out Dictionary<string, object> evidence)
+    {
+        Feature[] allFeatures = part.Features.GetFeatures();
+        if (allFeatures == null) throw new M2ModelException("MODEL_READ_FAILED", "feature history returned null during verification");
+        evidence = new Dictionary<string, object>(StringComparer.Ordinal);
+        evidence.Add("feature_id", null);
+        evidence.Add("expression_name", expression == null ? null : expression.Name);
+        evidence.Add("feature_count", allFeatures.Length);
+        return expression != null;
+    }
+
+    private static List<object> FeatureHistoryStructureProjection(Dictionary<string, object> snapshot)
+    {
+        List<object> features = SnapshotList(snapshot, "features");
+        List<object> structuralFeatures = new List<object>();
+        foreach (object value in features)
+        {
+            Dictionary<string, object> feature = value as Dictionary<string, object>;
+            if (feature == null) continue;
+            Dictionary<string, object> item = new Dictionary<string, object>(StringComparer.Ordinal);
+            string[] keys = new string[] { "journal_id", "feature_type", "suppressed", "parent_ids", "child_ids", "expression_ids" };
+            foreach (string key in keys)
+            {
+                object field;
+                if (feature.TryGetValue(key, out field)) item.Add(key, DeepCloneValue(field));
+            }
+            structuralFeatures.Add(item);
+        }
+        List<object> dependencies = DeepCloneValue(SnapshotList(snapshot, "dependencies")) as List<object>;
+        List<object> sketches = SnapshotList(snapshot, "sketches");
+        List<object> sketchFeatures = new List<object>();
+        foreach (object value in sketches)
+        {
+            Dictionary<string, object> sketch = value as Dictionary<string, object>;
+            if (sketch == null) continue;
+            Dictionary<string, object> record = new Dictionary<string, object>(StringComparer.Ordinal);
+            record.Add("journal_id", sketch["journal_id"]);
+            record.Add("feature_journal_id", sketch["feature_journal_id"]);
+            sketchFeatures.Add(record);
+        }
+        List<object> result = new List<object>();
+        result.Add(structuralFeatures);
+        result.Add(dependencies ?? new List<object>());
+        result.Add(sketchFeatures);
+        return result;
+    }
+
+    private static List<object> SketchConstraintAssociationProjection(Dictionary<string, object> snapshot)
+    {
+        List<object> sketches = SnapshotList(snapshot, "sketches");
+        List<object> projected = new List<object>();
+        foreach (object value in sketches)
+        {
+            Dictionary<string, object> sketch = value as Dictionary<string, object>;
+            if (sketch == null) continue;
+            List<object> constraints = sketch["constraints"] as List<object>;
+            List<object> relations = new List<object>();
+            if (constraints != null)
+            {
+                foreach (object constraintValue in constraints)
+                {
+                    Dictionary<string, object> constraint = constraintValue as Dictionary<string, object>;
+                    if (constraint == null) continue;
+                    Dictionary<string, object> relation = new Dictionary<string, object>(StringComparer.Ordinal);
+                    string[] keys = new string[] { "journal_id", "constraint_type", "class", "dimension_state", "is_driving", "expression_name", "geometry_refs" };
+                    foreach (string key in keys)
+                    {
+                        object field;
+                        if (constraint.TryGetValue(key, out field)) relation.Add(key, DeepCloneValue(field));
+                    }
+                    relations.Add(relation);
+                }
+            }
+            Dictionary<string, object> sketchRelations = new Dictionary<string, object>(StringComparer.Ordinal);
+            sketchRelations.Add("sketch_id", sketch["journal_id"]);
+            sketchRelations.Add("constraints", relations);
+            sketchRelations.Add("parent_feature_ids", sketch.ContainsKey("parent_feature_ids")
+                ? DeepCloneValue(sketch["parent_feature_ids"]) : new List<object>());
+            projected.Add(sketchRelations);
+        }
+        return projected;
     }
 
     private static double ParsePositiveMillimeters(string text, string field)
@@ -7581,6 +8767,7 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             if (geometry == null) throw new M2ModelException("MODEL_READ_FAILED", "Sketch.GetAllGeometry returned null during geometry verification");
             Dictionary<string, NXObject> allGeometry = new Dictionary<string, NXObject>(StringComparer.Ordinal);
             HashSet<string> ownedTags = new HashSet<string>(StringComparer.Ordinal);
+            List<Dictionary<string, object>> unsupportedConstraints = new List<Dictionary<string, object>>();
             foreach (NXObject item in geometry) AddFullGeometryObject(allGeometry, ownedTags, item, part.Tag, true);
             foreach (Sketch.ConstraintType type in Enum.GetValues(typeof(Sketch.ConstraintType)))
             {
@@ -7601,7 +8788,22 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                     else
                     {
                         SketchGeometricConstraint geometric = constraint as SketchGeometricConstraint;
-                        if (geometric == null) throw new M2ModelException("UNSUPPORTED_MODEL", "constraint class cannot be included in complete geometry verification");
+                        if (geometric == null)
+                        {
+                            string jid = null;
+                            try { jid = constraint.JournalIdentifier; } catch { }
+                            if (String.IsNullOrEmpty(jid))
+                                jid = includeTag
+                                    ? ("constraint-tag-" + ((uint)constraint.Tag).ToString(CultureInfo.InvariantCulture))
+                                    : ("<no_journal_id>:" + type.ToString() + ":" + constraint.GetType().Name);
+                            Dictionary<string, object> placeholder = new Dictionary<string, object>(StringComparer.Ordinal);
+                            placeholder.Add("journal_id", jid);
+                            placeholder.Add("constraint_type", type.ToString());
+                            placeholder.Add("native_class", constraint.GetType().Name);
+                            placeholder.Add("status", "UNSUPPORTED");
+                            unsupportedConstraints.Add(placeholder);
+                            continue;
+                        }
                         Sketch.ConstraintGeometry[] operands = geometric.GetGeometry();
                         if (operands == null) throw new M2ModelException("MODEL_READ_FAILED", "geometric constraint operands returned null during geometry verification");
                         foreach (Sketch.ConstraintGeometry operand in operands) AddFullGeometryObject(allGeometry, ownedTags, operand.Geometry, part.Tag, false);
@@ -7689,18 +8891,30 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                     record.Add("weights", weights);
                     record.Add("start_parameter", NumberText(native.start_param));
                     record.Add("end_parameter", NumberText(native.end_param));
-                    int interpolationDegree, periodic, interpolationCount;
-                    UFCurve.PtSlopeCrvatr[] interpolationPoints;
-                    double[] interpolationParameters;
-                    UFSession.GetUFSession().Curve.AskSplineThruPts(item.Tag, out interpolationDegree,
-                        out periodic, out interpolationCount, out interpolationPoints, out interpolationParameters);
-                    if (interpolationPoints == null || interpolationPoints.Length != interpolationCount ||
-                        interpolationParameters == null || interpolationParameters.Length != interpolationCount)
-                        throw new M2ModelException("MODEL_READ_FAILED", "spline interpolation conditions are incomplete during geometry verification");
-                    record.Add("interpolation_degree", interpolationDegree);
-                    record.Add("interpolation_periodic", periodic);
-                    record.Add("interpolation_parameters", NumberTextList(interpolationParameters));
-                    record.Add("native_interpolation_conditions", SplineInterpolationConditionRecords(interpolationPoints));
+                    try
+                    {
+                        int interpolationDegree, periodic, interpolationCount;
+                        UFCurve.PtSlopeCrvatr[] interpolationPoints;
+                        double[] interpolationParameters;
+                        UFSession.GetUFSession().Curve.AskSplineThruPts(item.Tag, out interpolationDegree,
+                            out periodic, out interpolationCount, out interpolationPoints, out interpolationParameters);
+                        if (interpolationPoints == null || interpolationPoints.Length != interpolationCount ||
+                            interpolationParameters == null || interpolationParameters.Length != interpolationCount)
+                        {
+                            record.Add("interpolation_readback_status", "UNAVAILABLE");
+                        }
+                        else
+                        {
+                            record.Add("interpolation_degree", interpolationDegree);
+                            record.Add("interpolation_periodic", periodic);
+                            record.Add("interpolation_parameters", NumberTextList(interpolationParameters));
+                            record.Add("native_interpolation_conditions", SplineInterpolationConditionRecords(interpolationPoints));
+                        }
+                    }
+                    catch
+                    {
+                        record.Add("interpolation_readback_status", "UNAVAILABLE");
+                    }
                 }
                 else if (virtualPoint != null)
                 {
@@ -7866,6 +9080,16 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             bool hasSupport = includeSupport && TryReadM3NativeSupport(part, sketch, null, out supportAssociation, out supportFrame);
             sketchRecord.Add("support_association", M3SupportIdentityProjection(hasSupport ? supportAssociation : null));
             sketchRecord.Add("geometry", ToObjectList(geometryRecords));
+            if (unsupportedConstraints.Count > 0)
+            {
+                unsupportedConstraints.Sort(delegate(Dictionary<string, object> left, Dictionary<string, object> right)
+                {
+                    return String.CompareOrdinal(
+                        Convert.ToString(left["journal_id"], CultureInfo.InvariantCulture),
+                        Convert.ToString(right["journal_id"], CultureInfo.InvariantCulture));
+                });
+                sketchRecord.Add("unsupported_constraints", ToObjectList(unsupportedConstraints));
+            }
             sketchRecords.Add(sketchRecord);
         }
         SortRecords(sketchRecords, "journal_id", "sketch");
@@ -11433,6 +12657,33 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         return result;
     }
 
+    private static bool IsExtrudeSubtractOnM4SupportBodies(Part work, Feature feature, HashSet<string> supportBodies)
+    {
+        if (feature == null || !String.Equals(feature.FeatureType, "EXTRUDE", StringComparison.Ordinal)) return false;
+        ExtrudeBuilder builder = null;
+        try
+        {
+            builder = work.Features.CreateExtrudeBuilder(feature);
+            if (builder.BooleanOperation == null || builder.BooleanOperation.Type != NXOpen.GeometricUtilities.BooleanOperation.BooleanType.Subtract)
+                return false;
+            Body[] targets = builder.BooleanOperation.GetTargetBodies();
+            if (targets == null || targets.Length == 0) return false;
+            foreach (Body target in targets)
+                if (target != null && supportBodies.Contains(RequiredJournalId(target, "M4 subtract target body"))) return true;
+            return false;
+        }
+        catch (M2ModelException) { throw; }
+        catch (Exception ex)
+        {
+            throw new M2ModelException("M4_SUBTRACT_CONTOUR_EDIT_UNSUPPORTED",
+                "M4 cannot safely inspect an existing support-body Subtract contour (" + ex.GetType().Name + ")");
+        }
+        finally
+        {
+            if (builder != null) try { builder.Destroy(); } catch { }
+        }
+    }
+
     private static void RequireM4SubtractContourEditSupported(Part work, BindingState state, string editedSketchId)
     {
         if (state.M4SupportTracks.Count == 0) return;
@@ -11444,35 +12695,68 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
         if (features == null) throw new M2ModelException("MODEL_READ_FAILED", "feature history returned null while checking M4 contour edits");
         foreach (Feature feature in features)
         {
-            if (feature == null || !String.Equals(feature.FeatureType, "EXTRUDE", StringComparison.Ordinal)) continue;
-            ExtrudeBuilder builder = null;
-            try
+            if (!IsExtrudeSubtractOnM4SupportBodies(work, feature, supportBodies)) continue;
+            Feature[] parents = feature.GetParents();
+            if (parents == null) throw new M2ModelException("M4_SUBTRACT_CONTOUR_EDIT_UNSUPPORTED", "an existing support-body Subtract has unreadable sketch parents");
+            foreach (Feature parent in parents)
+                if (parent != null && parent.Tag.Equals(editedSketch.Feature.Tag))
+                    throw new M2ModelException("M4_SUBTRACT_CONTOUR_EDIT_UNSUPPORTED",
+                        "M4 permits upstream create/unite support changes, but refuses edits to an existing Subtract profile on the supported body because merged face-domain changes are not verified");
+        }
+    }
+
+    private static void RequireM4FeatureExpressionEditSupported(Part work, BindingState state, ParameterTarget target)
+    {
+        if (state == null || state.M4SupportTracks.Count == 0 || target == null || target.Expression == null) return;
+        HashSet<string> supportBodies = new HashSet<string>(StringComparer.Ordinal);
+        foreach (M4SupportTrack track in state.M4SupportTracks.Values) supportBodies.Add(track.BodyId);
+
+        Dictionary<Tag, Feature> affectedFeatures = new Dictionary<Tag, Feature>();
+        if (target.Feature != null && !affectedFeatures.ContainsKey(target.Feature.Tag))
+            affectedFeatures.Add(target.Feature.Tag, target.Feature);
+
+        Queue<Expression> exprQueue = new Queue<Expression>();
+        HashSet<Tag> visitedExprs = new HashSet<Tag>();
+        exprQueue.Enqueue(target.Expression);
+        visitedExprs.Add(target.Expression.Tag);
+        int safety = 0;
+        while (exprQueue.Count > 0 && ++safety <= 512)
+        {
+            Expression expr = exprQueue.Dequeue();
+            Feature[] usingFeatures = expr.GetUsingFeatures();
+            if (usingFeatures != null)
             {
-                builder = work.Features.CreateExtrudeBuilder(feature);
-                if (builder.BooleanOperation == null || builder.BooleanOperation.Type != NXOpen.GeometricUtilities.BooleanOperation.BooleanType.Subtract)
-                    continue;
-                Body[] targets = builder.BooleanOperation.GetTargetBodies();
-                if (targets == null || targets.Length == 0) continue;
-                bool sameSupportBody = false;
-                foreach (Body target in targets)
-                    if (target != null && supportBodies.Contains(RequiredJournalId(target, "M4 subtract target body"))) sameSupportBody = true;
-                if (!sameSupportBody) continue;
-                Feature[] parents = feature.GetParents();
-                if (parents == null) throw new M2ModelException("M4_SUBTRACT_CONTOUR_EDIT_UNSUPPORTED", "an existing support-body Subtract has unreadable sketch parents");
-                foreach (Feature parent in parents)
-                    if (parent != null && parent.Tag.Equals(editedSketch.Feature.Tag))
-                        throw new M2ModelException("M4_SUBTRACT_CONTOUR_EDIT_UNSUPPORTED",
-                            "M4 permits upstream create/unite support changes, but refuses edits to an existing Subtract profile on the supported body because merged face-domain changes are not verified");
+                foreach (Feature feat in usingFeatures)
+                    if (feat != null && !affectedFeatures.ContainsKey(feat.Tag))
+                        affectedFeatures.Add(feat.Tag, feat);
             }
-            catch (M2ModelException) { throw; }
-            catch (Exception ex)
+            Expression[] referencing = expr.GetReferencingExpressions();
+            if (referencing != null)
+            {
+                foreach (Expression nextExpr in referencing)
+                    if (nextExpr != null && visitedExprs.Add(nextExpr.Tag))
+                        exprQueue.Enqueue(nextExpr);
+            }
+        }
+
+        Sketch[] allSketches = work.Sketches.ToArray();
+        foreach (Feature feat in affectedFeatures.Values)
+        {
+            if (String.Equals(feat.FeatureType, "SKETCH", StringComparison.Ordinal))
+            {
+                if (allSketches == null)
+                    throw new M2ModelException("M4_SUBTRACT_CONTOUR_EDIT_UNSUPPORTED", "could not inspect sketches for M4 subtract contour guard");
+                foreach (Sketch sketch in allSketches)
+                {
+                    if (sketch != null && sketch.Feature != null && sketch.Feature.Tag.Equals(feat.Tag))
+                        RequireM4SubtractContourEditSupported(work, state, RequiredJournalId(sketch, "sketch"));
+                }
+            }
+            else if (String.Equals(feat.FeatureType, "EXTRUDE", StringComparison.Ordinal) &&
+                IsExtrudeSubtractOnM4SupportBodies(work, feat, supportBodies))
             {
                 throw new M2ModelException("M4_SUBTRACT_CONTOUR_EDIT_UNSUPPORTED",
-                    "M4 cannot safely inspect an existing support-body Subtract contour (" + ex.GetType().Name + ")");
-            }
-            finally
-            {
-                if (builder != null) try { builder.Destroy(); } catch { }
+                    "M4 permits upstream create/unite support changes, but refuses edits to an existing Subtract feature on the supported body because merged face-domain changes are not verified");
             }
         }
     }
@@ -11838,7 +13122,10 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
                     Vector3d v = expression.VectorValue;
                     item.Add("value", NumberTextList(new double[] { v.X, v.Y, v.Z }));
                 }
-                else throw new M2ModelException("UNSUPPORTED_MODEL", "expression has an unsupported native data type");
+                else
+                {
+                    item.Add("value", null);
+                }
             }
             item.Add("unit", expression.Units == null ? null : expression.Units.Symbol);
             item.Add("journal_id", expression.JournalIdentifier);
@@ -12286,9 +13573,10 @@ public sealed partial class M2OpenModelAdapter : IM2ModelAdapter, IM2OperationAd
             Tag prior;
             if (ids.TryGetValue(value.Name, out prior))
             {
-                // A V3 line, arc or pole can share one expression across its
-                // coordinate slots. Distinct objects with one name are invalid.
-                if (!sharedCoordinateExpressions || prior != value.Tag)
+                // Shared expressions (e.g. V3 coordinates or multi-slot manual features)
+                // can appear multiple times with the same Tag. Distinct objects with one
+                // name remain invalid.
+                if (prior != value.Tag)
                     throw new M2ModelException("UNSUPPORTED_MODEL", "duplicate feature expression identity " + value.Name);
                 continue;
             }

@@ -6,7 +6,6 @@ claim that the actual reference part has been reconstructed.
 """
 import ast
 import math
-import re
 import time
 import uuid
 
@@ -270,61 +269,3 @@ class Executor:
             self.stopped = True
             if isinstance(exc, ExecutionStopped): raise
             raise ExecutionStopped("reopened block mapping failed") from exc
-
-    def preview_block_binding(self, constraint_ids, value):
-        """Prepare an edit and return its public view; never execute the plan."""
-        try:
-            if self.stopped or self._block is None or self._bound:
-                raise ExecutionStopped("unbound current block required")
-            if not isinstance(constraint_ids, dict) or set(constraint_ids) != {"x", "y", "width", "height"} or any(not isinstance(v, str) or not v for v in constraint_ids.values()) or len(set(constraint_ids.values())) != 4:
-                raise ExecutionStopped("four unique constraint IDs required")
-            if not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", value) or not math.isfinite(float(value)) or float(value) <= 0:
-                raise ExecutionStopped("positive finite decimal required")
-            fields = {**self._block, "action": "edit_width", "value": value}
-            for role in ("x", "y", "width", "height"):
-                fields[role + "_constraint_id"] = constraint_ids[role]
-            result = self._operation("nx_prepare_block_binding", {"ownership_id": self.owner, "binding_epoch": self.epoch, "revision_id": self.revision, "operation_id": self._id(), **fields})
-            plan = result.get("plan")
-            if not isinstance(plan, dict) or not isinstance(plan.get("before"), dict) or not isinstance(plan.get("plan_id"), str) or not plan["plan_id"]:
-                raise ExecutionStopped("native binding preview missing")
-            return plan
-        except Exception as exc:
-            self.stopped = True
-            if isinstance(exc, ExecutionStopped): raise
-            raise ExecutionStopped("binding preview failed") from exc
-
-    def bind_or_edit(self, constraint_ids, action, value=None):
-        """Bind or edit this session's block; constraint IDs must be explicit.
-
-        The native adapter independently revalidates each ID and consumer.
-        """
-        try:
-            if self.stopped or self._block is None:
-                raise ExecutionStopped("a live created block is required")
-            if not isinstance(constraint_ids, dict) or set(constraint_ids) != {"x", "y", "width", "height"}:
-                raise ExecutionStopped("four explicit constraint IDs are required")
-            ids = list(constraint_ids.values())
-            if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != 4:
-                raise ExecutionStopped("constraint IDs must be nonempty and distinct")
-            if action == "bind":
-                if self._bound or value is not None:
-                    raise ExecutionStopped("bind is allowed once without a value")
-            elif action in ("edit_width", "edit_x"):
-                if not self._bound or constraint_ids != self._constraints or not isinstance(value, str) or not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", value) or not math.isfinite(float(value)) or float(value) <= 0:
-                    raise ExecutionStopped("edit requires a positive finite decimal after binding")
-            else:
-                raise ExecutionStopped("unsupported binding action")
-            fields = {**self._block, "action": action}
-            for role in ("x", "y", "width", "height"):
-                fields[role + "_constraint_id"] = constraint_ids[role]
-            if value is not None:
-                fields["value"] = value
-            result = self._transaction("nx_prepare_block_binding", fields)
-            if action == "bind":
-                self._bound = True
-                self._constraints = dict(constraint_ids)
-            return {"revision_id": self.revision, "action": action, "result": result}
-        except Exception as exc:
-            self.stopped = True
-            if isinstance(exc, ExecutionStopped): raise
-            raise ExecutionStopped("binding failed; do not replay") from exc

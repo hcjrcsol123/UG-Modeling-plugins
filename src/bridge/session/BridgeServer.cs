@@ -79,6 +79,7 @@ namespace NxSketchMcp.M2
             internal readonly string RevisionId;
             internal readonly string SketchId;
             internal readonly string ConstraintId;
+            internal readonly string FeatureId;
             internal readonly string DimensionType;
             internal readonly string SketchFeatureId;
             internal readonly string ExpressionName;
@@ -89,13 +90,14 @@ namespace NxSketchMcp.M2
             internal readonly M2ParameterPlanSnapshot AdapterSnapshot;
             internal readonly string RequestedValue;
             internal readonly string RequestedUnit;
+            internal readonly bool IsFeatureExpressionMode;
             internal readonly Dictionary<string, object> PublicView;
             internal readonly M2ModelBinding Binding;
             internal bool Consumed;
 
             internal PreparedParameterPlan(string id, string ownershipId, int bindingEpoch,
                 string sessionEpoch, string loadInstanceId, M2ModelBinding binding, M2ParameterPlanSnapshot adapterSnapshot,
-                string requestedValue, string requestedUnit)
+                string requestedValue, string requestedUnit, bool isFeatureExpressionMode)
             {
                 Id = id;
                 OwnershipId = ownershipId;
@@ -106,17 +108,21 @@ namespace NxSketchMcp.M2
                 RevisionId = adapterSnapshot.RevisionId;
                 SketchId = adapterSnapshot.SketchId;
                 ConstraintId = adapterSnapshot.ConstraintId;
+                FeatureId = !String.IsNullOrEmpty(adapterSnapshot.FeatureId)
+                    ? adapterSnapshot.FeatureId
+                    : (isFeatureExpressionMode ? adapterSnapshot.SketchFeatureId : null);
                 DimensionType = adapterSnapshot.DimensionType;
                 SketchFeatureId = adapterSnapshot.SketchFeatureId;
                 ExpressionName = adapterSnapshot.ExpressionName;
                 ExpressionRightHandSide = adapterSnapshot.ExpressionRightHandSide;
                 CurrentValue = adapterSnapshot.CurrentValue;
-                Unit = adapterSnapshot.Unit;
+                Unit = adapterSnapshot.Unit ?? String.Empty;
                 GeometryRefs = adapterSnapshot.GeometryRefs == null
                     ? new List<string>() : new List<string>(adapterSnapshot.GeometryRefs);
                 AdapterSnapshot = adapterSnapshot;
                 RequestedValue = requestedValue;
-                RequestedUnit = requestedUnit;
+                RequestedUnit = requestedUnit ?? String.Empty;
+                IsFeatureExpressionMode = isFeatureExpressionMode;
                 PublicView = CreatePlanView(this);
             }
         }
@@ -468,6 +474,8 @@ namespace NxSketchMcp.M2
                     (parameterAvailability == null || parameterAvailability.ParameterEditAvailable);
                 bool saveAvailable = _modelAdapter is IM2M27ModelAdapter &&
                     (parameterAvailability == null || parameterAvailability.SaveCopyAvailable);
+                bool saveOptionsAvailable = _modelAdapter is IM2SaveOptionsAdapter &&
+                    (parameterAvailability == null || parameterAvailability.SaveCopyAvailable);
                 result.Add("model_read_available", _ownershipState == "AI_OWNED" && _acceptModelReads);
                 result.Add("model_feature_plan_adapter_available", featureAvailable);
                 result.Add("model_parameter_edit_adapter_available", parameterAvailable);
@@ -478,7 +486,7 @@ namespace NxSketchMcp.M2
                 result.Add("model_face_query_adapter_available", _modelAdapter is IM4FaceQueryAdapter);
                 bool compositionAdapter = _modelAdapter is IV3CompositionAdapter;
                 result.Add("model_v3_composition_adapter_available", compositionAdapter);
-                result.Add("model_v3_composition_write_enabled", compositionAdapter && _modelAdapter is IM3OperationAdapter &&
+                result.Add("model_v3_composition_write_enabled", compositionAdapter &&
                     _ownershipState == "AI_OWNED" && !_writesHalted && _binding != null && !_binding.IsReadOnly);
                 result.Add("model_reference_adapter_available", _modelAdapter is IV3ReferenceAdapter);
                 result.Add("model_reference_detail_adapter_available", _modelAdapter is IV3ReferenceDetailAdapter);
@@ -535,6 +543,7 @@ namespace NxSketchMcp.M2
                 result.Add("model_helical_write_enabled", _modelAdapter is IM7HelicalOperationAdapter &&
                     _ownershipState == "AI_OWNED" && !_writesHalted && _binding != null && !_binding.IsReadOnly);
                 result.Add("model_save_copy_available", saveAvailable);
+                result.Add("model_save_options_adapter_available", saveOptionsAvailable);
                 result.Add("writes_halted", _writesHalted);
                 result.Add("write_halt_reason", _writeHaltReason);
                 if (_writeHaltDiagnostics != null) result.Add("write_halt_diagnostics", Clone(_writeHaltDiagnostics));
@@ -1157,16 +1166,33 @@ namespace NxSketchMcp.M2
 
         private string PrepareParameterOperation(object requestId, Dictionary<string, object> args)
         {
-            RequireExactKeys(args, new string[] { "operation_id", "ownership_id", "binding_epoch", "revision_id", "sketch_id", "constraint_id", "value", "unit" },
-                "operation.prepare params");
+            RequireAllowedKeys(args, new string[] {
+                "operation_id", "ownership_id", "binding_epoch", "revision_id",
+                "sketch_id", "constraint_id", "feature_id", "expression_name",
+                "value", "unit"
+            }, "operation.prepare params");
             string operationId = NormalizeOperationId(RequiredString(args, "operation_id"));
             string owner = NormalizeRequiredString(RequiredString(args, "ownership_id"), "ownership_id", MaxOperationIdChars);
             int epoch = RequiredPositiveInt(args, "binding_epoch");
             string revisionId = NormalizeRequiredString(RequiredString(args, "revision_id"), "revision_id", 128);
-            string sketchId = NormalizeRequiredString(RequiredString(args, "sketch_id"), "sketch_id", 4096);
-            string constraintId = NormalizeRequiredString(RequiredString(args, "constraint_id"), "constraint_id", 4096);
+            string sketchId = OptionalNormalizedString(args, "sketch_id", 4096);
+            string constraintId = OptionalNormalizedString(args, "constraint_id", 4096);
+            string featureId = OptionalNormalizedString(args, "feature_id", 4096);
+            string expressionName = OptionalNormalizedString(args, "expression_name", 512);
+            bool hasSketchId = sketchId.Length > 0;
+            bool hasConstraintId = constraintId.Length > 0;
+            bool hasSketchTarget = hasSketchId || hasConstraintId;
+            bool hasFeatureTarget = featureId.Length > 0 || expressionName.Length > 0;
+            if (hasSketchTarget && hasFeatureTarget)
+                throw new BridgeException("INVALID_REQUEST", "operation.prepare cannot mix sketch_id/constraint_id with feature_id/expression_name");
+            if (!hasSketchTarget && !hasFeatureTarget)
+                throw new BridgeException("INVALID_REQUEST", "operation.prepare requires either sketch_id+constraint_id or feature_id/expression_name");
+            if (hasSketchTarget && (!hasSketchId || !hasConstraintId))
+                throw new BridgeException("INVALID_REQUEST", "sketch mode requires both sketch_id and constraint_id");
             string valueText = NormalizeRequiredString(RequiredString(args, "value"), "value", 128);
-            string unit = NormalizeRequiredString(RequiredString(args, "unit"), "unit", 64);
+            string unit = OptionalNormalizedString(args, "unit", 64);
+            if (hasSketchTarget && unit.Length == 0)
+                throw new BridgeException("INVALID_REQUEST", "unit must be a non-empty string for sketch dimension edits");
             string normalizedValue = NormalizeFiniteDecimal(valueText, "value");
 
             Dictionary<string, object> normalized = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -1175,6 +1201,8 @@ namespace NxSketchMcp.M2
             normalized.Add("revision_id", revisionId);
             normalized.Add("sketch_id", sketchId);
             normalized.Add("constraint_id", constraintId);
+            normalized.Add("feature_id", featureId);
+            normalized.Add("expression_name", expressionName);
             normalized.Add("value", normalizedValue);
             normalized.Add("unit", unit);
             string requestKey = OperationRequestKey("prepare", normalized);
@@ -1185,6 +1213,8 @@ namespace NxSketchMcp.M2
             request.RevisionId = revisionId;
             request.SketchId = sketchId;
             request.ConstraintId = constraintId;
+            request.FeatureId = featureId;
+            request.ExpressionName = expressionName;
             request.ValueText = valueText;
             request.Unit = unit;
 
@@ -5546,26 +5576,34 @@ namespace NxSketchMcp.M2
 
         private string SaveCopy(object requestId, Dictionary<string, object> args)
         {
-            RequireExactKeys(args, new string[] { "operation_id", "ownership_id", "binding_epoch", "target_path", "reopen" },
-                "operation.save_copy params");
+            RequireAllowedKeys(args, new string[] {
+                "operation_id", "ownership_id", "binding_epoch", "target_path",
+                "reopen", "allow_overwrite", "in_place"
+            }, "operation.save_copy params");
             string operationId = NormalizeOperationId(RequiredString(args, "operation_id"));
             string owner = NormalizeRequiredString(RequiredString(args, "ownership_id"), "ownership_id", MaxOperationIdChars);
             int epoch = RequiredPositiveInt(args, "binding_epoch");
-            string targetText = NormalizeRequiredString(RequiredString(args, "target_path"), "target_path", 4096);
-            object reopenValue;
-            if (!args.TryGetValue("reopen", out reopenValue) || !(reopenValue is bool))
-                throw new BridgeException("INVALID_REQUEST", "reopen must be a boolean");
-            bool reopen = (bool)reopenValue;
-            string targetPath;
-            try { targetPath = Path.GetFullPath(targetText); }
-            catch (Exception) { throw new BridgeException("INVALID_TARGET_PATH", "target_path must be a valid absolute .prt path"); }
-            if (!Path.IsPathRooted(targetText) || !String.Equals(Path.GetExtension(targetPath), ".prt", StringComparison.OrdinalIgnoreCase))
-                throw new BridgeException("INVALID_TARGET_PATH", "target_path must be an absolute .prt path");
+            bool reopen = OptionalBool(args, "reopen", true);
+            bool allowOverwrite = OptionalBool(args, "allow_overwrite", false);
+            bool inPlace = OptionalBool(args, "in_place", false);
+            string targetText = OptionalNormalizedString(args, "target_path", 4096);
+            if (!inPlace && targetText.Length == 0)
+                throw new BridgeException("INVALID_REQUEST", "target_path must be a non-empty string when in_place is false");
+            string requestedTargetPath = String.Empty;
+            if (targetText.Length > 0)
+            {
+                try { requestedTargetPath = Path.GetFullPath(targetText); }
+                catch (Exception) { throw new BridgeException("INVALID_TARGET_PATH", "target_path must be a valid absolute .prt path"); }
+                if (!Path.IsPathRooted(targetText) || !String.Equals(Path.GetExtension(requestedTargetPath), ".prt", StringComparison.OrdinalIgnoreCase))
+                    throw new BridgeException("INVALID_TARGET_PATH", "target_path must be an absolute .prt path");
+            }
             Dictionary<string, object> normalized = new Dictionary<string, object>(StringComparer.Ordinal);
             normalized.Add("ownership_id", owner);
             normalized.Add("binding_epoch", epoch);
-            normalized.Add("target_path", targetPath);
+            normalized.Add("target_path", requestedTargetPath);
             normalized.Add("reopen", reopen);
+            normalized.Add("allow_overwrite", allowOverwrite);
+            normalized.Add("in_place", inPlace);
             string requestKey = OperationRequestKey("save_copy", normalized);
             lock (_lifecycle)
             {
@@ -5588,27 +5626,59 @@ namespace NxSketchMcp.M2
                     throw new BridgeException("OPERATION_IN_PROGRESS", "a parameter edit is queued or running; query its operation_id before saving a copy");
                 if (_operations.Count >= MaxOperations)
                     throw new BridgeException("OPERATION_LIMIT_REACHED", "operation record capacity is full for this bridge load");
-                string sourcePath;
                 if (_binding.IsReadOnly)
                     return FailedSaveCopy(requestId, operationId, requestKey, _binding.PartPath ?? String.Empty,
-                        targetPath, "READ_ONLY_PART", "saving is not allowed for a read-only Work Part");
-                if (!String.IsNullOrWhiteSpace(_binding.PartPath) && Path.IsPathRooted(_binding.PartPath))
+                        requestedTargetPath.Length > 0 ? requestedTargetPath : (_binding.PartPath ?? String.Empty),
+                        allowOverwrite, inPlace,
+                        "READ_ONLY_PART", "saving is not allowed for a read-only Work Part");
+                string sourcePath = _binding.PartPath ?? String.Empty;
+                bool hasRootedSource = !String.IsNullOrWhiteSpace(sourcePath) && Path.IsPathRooted(sourcePath);
+                if (hasRootedSource)
                 {
-                    try { sourcePath = Path.GetFullPath(_binding.PartPath); }
+                    try { sourcePath = Path.GetFullPath(sourcePath); }
                     catch (Exception) { throw new BridgeException("MODEL_IDENTITY_UNAVAILABLE", "bound Work Part path is unavailable"); }
-                    if (String.Equals(sourcePath, targetPath, StringComparison.OrdinalIgnoreCase))
-                        return FailedSaveCopy(requestId, operationId, requestKey, sourcePath, targetPath, "TARGET_IS_SOURCE_PART", "target_path cannot overwrite the takeover source part");
+                }
+                string targetPath;
+                if (inPlace)
+                {
+                    if (!hasRootedSource || !String.Equals(Path.GetExtension(sourcePath), ".prt", StringComparison.OrdinalIgnoreCase))
+                        throw new BridgeException("INVALID_TARGET_PATH", "in_place save requires the bound Work Part to have an absolute .prt path");
+                    if (requestedTargetPath.Length > 0 && !String.Equals(sourcePath, requestedTargetPath, StringComparison.OrdinalIgnoreCase))
+                        throw new BridgeException("INVALID_TARGET_PATH", "target_path must match the bound Work Part path when in_place is true");
+                    targetPath = sourcePath;
                 }
                 else
                 {
-                    sourcePath = _binding.PartPath ?? String.Empty;
+                    targetPath = requestedTargetPath;
+                    if (hasRootedSource && String.Equals(sourcePath, targetPath, StringComparison.OrdinalIgnoreCase))
+                        return FailedSaveCopy(requestId, operationId, requestKey, sourcePath, targetPath,
+                            allowOverwrite, inPlace,
+                            "TARGET_IS_SOURCE_PART", "target_path cannot overwrite the takeover source part");
                 }
-                if (!Directory.Exists(Path.GetDirectoryName(targetPath)))
-                    return FailedSaveCopy(requestId, operationId, requestKey, sourcePath, targetPath, "TARGET_DIRECTORY_NOT_FOUND", "target_path directory does not exist");
-                if (File.Exists(targetPath) || Directory.Exists(targetPath))
-                    return FailedSaveCopy(requestId, operationId, requestKey, sourcePath, targetPath, "TARGET_ALREADY_EXISTS", "target_path already exists; save copy never overwrites files");
-                IM2M27ModelAdapter adapter = _modelAdapter as IM2M27ModelAdapter;
-                if (adapter == null) throw new BridgeException("M27_ADAPTER_UNAVAILABLE", "NX save-copy adapter is not loaded");
+                string parentDirectory = Path.GetDirectoryName(targetPath);
+                if (String.IsNullOrEmpty(parentDirectory) || !Directory.Exists(parentDirectory))
+                    return FailedSaveCopy(requestId, operationId, requestKey, sourcePath, targetPath,
+                        allowOverwrite, inPlace,
+                        "TARGET_DIRECTORY_NOT_FOUND", "target_path directory does not exist");
+                if (Directory.Exists(targetPath))
+                    return FailedSaveCopy(requestId, operationId, requestKey, sourcePath, targetPath,
+                        allowOverwrite, inPlace,
+                        (allowOverwrite || inPlace) ? "TARGET_IS_DIRECTORY" : "TARGET_ALREADY_EXISTS",
+                        "target_path cannot be an existing directory");
+                if (!allowOverwrite && !inPlace && File.Exists(targetPath))
+                    return FailedSaveCopy(requestId, operationId, requestKey, sourcePath, targetPath,
+                        allowOverwrite, inPlace,
+                        "TARGET_ALREADY_EXISTS", "target_path already exists; save copy requires allow_overwrite=true to replace an existing file");
+                IM2SaveOptionsAdapter saveOptionsAdapter = _modelAdapter as IM2SaveOptionsAdapter;
+                IM2M27ModelAdapter legacyAdapter = _modelAdapter as IM2M27ModelAdapter;
+                if (saveOptionsAdapter == null)
+                {
+                    if (legacyAdapter == null)
+                        throw new BridgeException("M27_ADAPTER_UNAVAILABLE", "NX save-copy adapter is not loaded");
+                    if (allowOverwrite || inPlace || !reopen)
+                        throw new BridgeException("SAVE_OPTIONS_UNSUPPORTED",
+                            "loaded NX save-copy adapter does not support allow_overwrite, in_place, or reopen=false");
+                }
                 M2ModelBinding binding = _binding;
                 OperationRecord operation = new OperationRecord();
                 operation.Id = operationId;
@@ -5618,7 +5688,9 @@ namespace NxSketchMcp.M2
                 operation.Cancellable = true;
                 operation.Work = new DispatchWork();
                 operation.Work.Operation = operation;
-                operation.Work.Execute = delegate { return PerformSaveCopy(operation, adapter, binding, targetPath, reopen, sourcePath); };
+                operation.Work.Execute = delegate {
+                    return PerformSaveCopy(operation, saveOptionsAdapter, legacyAdapter, binding, targetPath, reopen, allowOverwrite, inPlace, sourcePath);
+                };
                 _operations.Add(operationId, operation);
                 QueueDispatchLocked(operation.Work);
                 return M2Json.ResultEnvelope(requestId, OperationResultLocked(operation));
@@ -5626,7 +5698,8 @@ namespace NxSketchMcp.M2
         }
 
         private string FailedSaveCopy(object requestId, string operationId, string requestKey,
-            string sourcePath, string targetPath, string code, string message)
+            string sourcePath, string targetPath, bool allowOverwrite, bool inPlace,
+            string code, string message)
         {
             OperationRecord operation = new OperationRecord();
             operation.Id = operationId;
@@ -5641,6 +5714,8 @@ namespace NxSketchMcp.M2
                 { "source_path", sourcePath },
                 { "saved_path", targetPath },
                 { "reopened", false },
+                { "in_place", inPlace },
+                { "allow_overwrite", allowOverwrite },
                 { "plans_invalidated", false },
                 { "checks", new Dictionary<string, object>(StringComparer.Ordinal) },
                 { "evidence", new Dictionary<string, object>(StringComparer.Ordinal) { { "save_attempted", false } } }
@@ -5651,17 +5726,27 @@ namespace NxSketchMcp.M2
         }
 
         private Dictionary<string, object> PerformSaveCopy(OperationRecord operation,
-            IM2M27ModelAdapter adapter, M2ModelBinding binding, string targetPath, bool reopen, string sourcePath)
+            IM2SaveOptionsAdapter saveOptionsAdapter, IM2M27ModelAdapter legacyAdapter,
+            M2ModelBinding binding, string targetPath, bool reopen, bool allowOverwrite, bool inPlace, string sourcePath)
         {
             RequireCurrentBinding(binding);
+            string previousPartPath;
+            string previousPartTag;
             lock (_lifecycle)
             {
                 if (_writesHalted || !Object.ReferenceEquals(_binding, binding))
                     throw new BridgeException("OPERATION_OUTCOME_UNKNOWN", "save copy was stopped before its NX call because writes are frozen");
+                previousPartPath = binding.PartPath ?? String.Empty;
+                previousPartTag = binding.PartTag ?? String.Empty;
                 operation.ModelCallStarted = true;
             }
             M2SaveCopyResult saved;
-            try { saved = adapter.SaveCopy(binding, targetPath, reopen); }
+            try
+            {
+                saved = saveOptionsAdapter != null
+                    ? saveOptionsAdapter.SaveCopyWithOptions(binding, targetPath, reopen, allowOverwrite, inPlace)
+                    : legacyAdapter.SaveCopy(binding, targetPath, reopen);
+            }
             catch (Exception ex)
             {
                 Dictionary<string, object> evidence = new Dictionary<string, object>(StringComparer.Ordinal);
@@ -5678,6 +5763,8 @@ namespace NxSketchMcp.M2
                 rejected.Add("source_path", sourcePath);
                 rejected.Add("saved_path", targetPath);
                 rejected.Add("reopened", false);
+                rejected.Add("in_place", inPlace);
+                rejected.Add("allow_overwrite", allowOverwrite);
                 rejected.Add("plans_invalidated", false);
                 rejected.Add("checks", saved.Checks ?? new Dictionary<string, object>(StringComparer.Ordinal));
                 rejected.Add("evidence", saved.Evidence ?? new Dictionary<string, object>(StringComparer.Ordinal));
@@ -5708,15 +5795,34 @@ namespace NxSketchMcp.M2
                 return operation.Result;
             }
             bool checksPassed = !reopen || VerificationChecksPassed(saved.Checks);
+            string savedPath = !String.IsNullOrEmpty(saved.PartPath) ? saved.PartPath : targetPath;
+            string activePartPath = savedPath;
+            if (saved.Identity != null)
+            {
+                object identityPartPath;
+                if (saved.Identity.TryGetValue("part_path", out identityPartPath))
+                {
+                    string identityPathText = identityPartPath as string;
+                    if (!String.IsNullOrEmpty(identityPathText)) activePartPath = identityPathText;
+                }
+            }
+            bool pathChanged = !PathsEqual(previousPartPath, activePartPath);
+            bool tagChanged = !String.Equals(previousPartTag, saved.PartTag ?? String.Empty, StringComparison.Ordinal);
+            bool shouldRotate = reopen || saved.Reopened || pathChanged || tagChanged;
+
             Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
             result.Add("saved", true);
             result.Add("source_path", sourcePath);
-            result.Add("saved_path", saved.PartPath ?? targetPath);
+            result.Add("saved_path", savedPath);
             result.Add("reopened", saved.Reopened);
+            result.Add("in_place", inPlace);
+            result.Add("allow_overwrite", allowOverwrite);
+            result.Add("ownership_id", null);
+            result.Add("binding_epoch", null);
             result.Add("new_ownership_id", null);
             result.Add("new_binding_epoch", null);
             result.Add("revision_id", saved.RevisionId);
-            result.Add("plans_invalidated", true);
+            result.Add("plans_invalidated", shouldRotate);
             result.Add("checks", saved.Checks ?? new Dictionary<string, object>(StringComparer.Ordinal));
             result.Add("evidence", saved.Evidence ?? new Dictionary<string, object>(StringComparer.Ordinal));
             if (reopen && (!saved.Reopened || !checksPassed))
@@ -5745,17 +5851,20 @@ namespace NxSketchMcp.M2
                     SetOperationUnknownLocked(operation, "SAVE_RESULT_UNKNOWN", "saved copy changed the NX Work Part but the bridge binding changed before it could be rotated", result);
                     return operation.Result;
                 }
-                binding.PartPath = saved.PartPath ?? targetPath;
-                binding.PartTag = saved.PartTag ?? binding.PartTag;
-                binding.RevisionId = saved.RevisionId ?? binding.RevisionId;
                 if (saved.PartTag != null && saved.PartTag.Length != 0 && saved.RevisionId != null)
                 {
-                    _bindingEpoch++;
-                    binding.BindingEpoch = _bindingEpoch;
-                    _ownershipId = newOwner;
-                    _plans.Clear();
-                    _m3Plans.Clear();
-                    _v3BlockPlans.Clear();
+                    binding.PartPath = activePartPath;
+                    binding.PartTag = saved.PartTag;
+                    binding.RevisionId = saved.RevisionId;
+                    if (shouldRotate)
+                    {
+                        _bindingEpoch++;
+                        binding.BindingEpoch = _bindingEpoch;
+                        _ownershipId = newOwner;
+                        _plans.Clear();
+                        _m3Plans.Clear();
+                        _v3BlockPlans.Clear();
+                    }
                     binding.Identity = saved.Identity == null
                         ? (binding.Identity == null ? new Dictionary<string, object>(StringComparer.Ordinal) : Clone(binding.Identity))
                         : Clone(saved.Identity);
@@ -5769,8 +5878,11 @@ namespace NxSketchMcp.M2
                     SetOperationUnknownLocked(operation, "SAVE_RESULT_UNKNOWN", "saved copy returned without a refreshed NX binding identity", result);
                     return operation.Result;
                 }
+                result["ownership_id"] = _ownershipId;
+                result["binding_epoch"] = _bindingEpoch;
                 result["new_ownership_id"] = _ownershipId;
                 result["new_binding_epoch"] = _bindingEpoch;
+                result["plans_invalidated"] = shouldRotate;
                 result["revision_id"] = binding.RevisionId;
                 result["binding_identity"] = binding.Identity == null ? null : Clone(binding.Identity);
             }
@@ -5848,19 +5960,40 @@ namespace NxSketchMcp.M2
             RequireCurrentBinding(binding);
             if (!String.Equals(snapshot.RevisionId, request.RevisionId, StringComparison.Ordinal))
                 throw new M2ModelException("STALE_REVISION", "model revision changed while preparing the parameter-edit plan");
-            if (!String.Equals(snapshot.SketchId, request.SketchId, StringComparison.Ordinal) ||
-                !String.Equals(snapshot.ConstraintId, request.ConstraintId, StringComparison.Ordinal))
-                throw new M2ModelException("PLAN_TARGET_MISMATCH", "NX parameter adapter resolved a different sketch or constraint");
-            if (!String.Equals(snapshot.Unit, request.Unit, StringComparison.Ordinal))
-                throw new M2ModelException("UNIT_MISMATCH", "requested unit must exactly match the associated expression unit");
-            if (String.IsNullOrEmpty(snapshot.DimensionType) || String.IsNullOrEmpty(snapshot.ExpressionName) ||
-                !String.Equals(snapshot.DimensionState, "Driving", StringComparison.Ordinal) ||
-                String.IsNullOrEmpty(snapshot.Unit) || snapshot.GeometryRefs == null || snapshot.GeometryRefs.Count == 0 || snapshot.AdapterState == null)
-                throw new M2ModelException("UNSUPPORTED_PARAMETER", "target is not a supported Driving dimension with an explicit expression, unit, and geometry relationship");
+            bool isFeatureMode = !String.IsNullOrEmpty(request.FeatureId) || !String.IsNullOrEmpty(request.ExpressionName);
+            string snapshotUnit = snapshot.Unit ?? String.Empty;
+            if (isFeatureMode)
+            {
+                string resolvedFeatureId = !String.IsNullOrEmpty(snapshot.FeatureId) ? snapshot.FeatureId : snapshot.SketchFeatureId;
+                if (!String.IsNullOrEmpty(request.FeatureId) &&
+                    !String.Equals(resolvedFeatureId, request.FeatureId, StringComparison.Ordinal))
+                    throw new M2ModelException("PLAN_TARGET_MISMATCH", "NX parameter adapter resolved a different feature");
+                if (!String.IsNullOrEmpty(request.ExpressionName) &&
+                    !String.Equals(snapshot.ExpressionName, request.ExpressionName, StringComparison.Ordinal))
+                    throw new M2ModelException("PLAN_TARGET_MISMATCH", "NX parameter adapter resolved a different expression");
+                if (!String.IsNullOrEmpty(request.Unit) &&
+                    !String.Equals(snapshotUnit, request.Unit, StringComparison.Ordinal))
+                    throw new M2ModelException("UNIT_MISMATCH", "requested unit must exactly match the associated expression unit");
+                if (String.IsNullOrEmpty(snapshot.ExpressionName) || snapshot.AdapterState == null)
+                    throw new M2ModelException("UNSUPPORTED_PARAMETER", "target is not a supported feature or expression parameter with an explicit expression");
+            }
+            else
+            {
+                if (!String.Equals(snapshot.SketchId, request.SketchId, StringComparison.Ordinal) ||
+                    !String.Equals(snapshot.ConstraintId, request.ConstraintId, StringComparison.Ordinal))
+                    throw new M2ModelException("PLAN_TARGET_MISMATCH", "NX parameter adapter resolved a different sketch or constraint");
+                if (!String.Equals(snapshotUnit, request.Unit, StringComparison.Ordinal))
+                    throw new M2ModelException("UNIT_MISMATCH", "requested unit must exactly match the associated expression unit");
+                if (String.IsNullOrEmpty(snapshot.DimensionType) || String.IsNullOrEmpty(snapshot.ExpressionName) ||
+                    !String.Equals(snapshot.DimensionState, "Driving", StringComparison.Ordinal) ||
+                    String.IsNullOrEmpty(snapshotUnit) || snapshot.GeometryRefs == null || snapshot.GeometryRefs.Count == 0 || snapshot.AdapterState == null)
+                    throw new M2ModelException("UNSUPPORTED_PARAMETER", "target is not a supported Driving dimension with an explicit expression, unit, and geometry relationship");
+            }
 
+            string effectiveRequestedUnit = String.IsNullOrEmpty(request.Unit) ? snapshotUnit : request.Unit;
             string planId = Guid.NewGuid().ToString("N");
             PreparedParameterPlan plan = new PreparedParameterPlan(planId, owner, binding.BindingEpoch,
-                binding.SessionEpoch, binding.LoadInstanceId, binding, snapshot, request.ValueText, request.Unit);
+                binding.SessionEpoch, binding.LoadInstanceId, binding, snapshot, request.ValueText, effectiveRequestedUnit, isFeatureMode);
             Dictionary<string, object> result = new Dictionary<string, object>(StringComparer.Ordinal);
             result.Add("plan", Clone(plan.PublicView));
             lock (_lifecycle)
@@ -5950,15 +6083,39 @@ namespace NxSketchMcp.M2
                 object verified;
                 object beforeGeometry;
                 object afterGeometry;
-                bool hasVerification = execution.Evidence != null &&
-                    execution.Evidence.TryGetValue("readback_verified", out verified) && verified is bool && (bool)verified &&
+                bool readbackVerified = execution.Evidence != null &&
+                    execution.Evidence.TryGetValue("readback_verified", out verified) && verified is bool && (bool)verified;
+                bool geometryChanged = execution.Evidence != null &&
                     execution.Evidence.TryGetValue("geometry_before", out beforeGeometry) &&
                     execution.Evidence.TryGetValue("geometry_after", out afterGeometry) &&
                     !String.Equals(M2Json.CanonicalText(beforeGeometry), M2Json.CanonicalText(afterGeometry), StringComparison.Ordinal);
+                bool expressionChanged = false;
+                if (execution.Evidence != null)
+                {
+                    Dictionary<string, object> beforeExpr = ReadBeforeAfter(execution.Evidence, "before");
+                    Dictionary<string, object> afterExpr = ReadBeforeAfter(execution.Evidence, "after");
+                    if (beforeExpr != null && afterExpr != null &&
+                        !String.Equals(M2Json.CanonicalText(beforeExpr), M2Json.CanonicalText(afterExpr), StringComparison.Ordinal))
+                    {
+                        expressionChanged = true;
+                    }
+                    else
+                    {
+                        object beforeExprObj;
+                        object afterExprObj;
+                        if (execution.Evidence.TryGetValue("expression_before", out beforeExprObj) &&
+                            execution.Evidence.TryGetValue("expression_after", out afterExprObj) &&
+                            !String.Equals(M2Json.CanonicalText(beforeExprObj), M2Json.CanonicalText(afterExprObj), StringComparison.Ordinal))
+                        {
+                            expressionChanged = true;
+                        }
+                    }
+                }
+                bool hasVerification = readbackVerified && (geometryChanged || expressionChanged);
                 if (!hasVerification)
                 {
                     lock (_lifecycle)
-                        SetOperationUnknownLocked(operation, "READBACK_NOT_VERIFIED", "NX parameter adapter did not prove that the supported geometry changed", operationResult);
+                        SetOperationUnknownLocked(operation, "READBACK_NOT_VERIFIED", "NX parameter adapter did not prove that the expression or supported geometry changed", operationResult);
                     return operation.Result;
                 }
                 if (!String.IsNullOrEmpty(execution.RevisionId)) binding.RevisionId = execution.RevisionId;
@@ -6216,6 +6373,7 @@ namespace NxSketchMcp.M2
             Dictionary<string, object> target = new Dictionary<string, object>(StringComparer.Ordinal);
             target.Add("sketch_id", plan.SketchId);
             target.Add("constraint_id", plan.ConstraintId);
+            if (!String.IsNullOrEmpty(plan.FeatureId)) target.Add("feature_id", plan.FeatureId);
             target.Add("dimension_type", plan.DimensionType);
             target.Add("feature_journal_id", plan.SketchFeatureId);
             target.Add("expression_name", plan.ExpressionName);
@@ -6234,7 +6392,7 @@ namespace NxSketchMcp.M2
             Dictionary<string, object> view = new Dictionary<string, object>(StringComparer.Ordinal);
             view.Add("schema", "m2-parameter-edit-v1");
             view.Add("plan_id", plan.Id);
-            view.Add("plan_kind", "set_driving_dimension_value");
+            view.Add("plan_kind", plan.IsFeatureExpressionMode ? "set_feature_expression_value" : "set_driving_dimension_value");
             view.Add("ownership_id", plan.OwnershipId);
             view.Add("binding_epoch", plan.BindingEpoch);
             view.Add("session_epoch", plan.SessionEpoch);
@@ -6888,6 +7046,58 @@ namespace NxSketchMcp.M2
                 if (!value.ContainsKey(keys[i])) throw new BridgeException("INVALID_REQUEST", subject + " has unsupported or missing fields");
         }
 
+        private static void RequireAllowedKeys(Dictionary<string, object> value, string[] allowedKeys, string subject)
+        {
+            foreach (string key in value.Keys)
+            {
+                bool found = false;
+                for (int i = 0; i < allowedKeys.Length; i++)
+                {
+                    if (String.Equals(key, allowedKeys[i], StringComparison.Ordinal))
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) throw new BridgeException("INVALID_REQUEST", subject + " has unsupported field: " + key);
+            }
+        }
+
+        private static string OptionalNormalizedString(Dictionary<string, object> value, string key, int maxChars)
+        {
+            object item;
+            if (!value.TryGetValue(key, out item) || item == null) return String.Empty;
+            string text = item as string;
+            if (text == null)
+                throw new BridgeException("INVALID_REQUEST", key + " must be a string");
+            if (text.Length == 0) return String.Empty;
+            return NormalizeRequiredString(text, key, maxChars);
+        }
+
+        private static bool OptionalBool(Dictionary<string, object> value, string key, bool defaultValue)
+        {
+            object item;
+            if (!value.TryGetValue(key, out item) || item == null) return defaultValue;
+            if (!(item is bool))
+                throw new BridgeException("INVALID_REQUEST", key + " must be a boolean");
+            return (bool)item;
+        }
+
+        private static bool PathsEqual(string left, string right)
+        {
+            string a = left ?? String.Empty;
+            string b = right ?? String.Empty;
+            if (a.Length > 0 && Path.IsPathRooted(a))
+            {
+                try { a = Path.GetFullPath(a); } catch { }
+            }
+            if (b.Length > 0 && Path.IsPathRooted(b))
+            {
+                try { b = Path.GetFullPath(b); } catch { }
+            }
+            return String.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+
         private static void RequireExactKeysWithOptionalKey(Dictionary<string, object> value, string[] keys, string optionalKey, string subject)
         {
             if (!value.ContainsKey(optionalKey))
@@ -7130,7 +7340,7 @@ namespace NxSketchMcp.M2
             internal static Dictionary<string, object> ParseObject(string text)
             {
                 if (text == null || text.Length == 0 || text.Length > MaxEnvelopeChars) throw new FormatException();
-                return Parse(text, 16, false);
+                return Parse(text, 32, false);
             }
 
             internal static Dictionary<string, object> ParseDetailObject(string text)

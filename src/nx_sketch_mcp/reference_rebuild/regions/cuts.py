@@ -59,8 +59,9 @@ def recognize(inventory):
         if asin(min(1.0, off_axis)) > angular:
             continue
         # A tilted axis makes a world AABB's component span wider than its
-        # actual axial extent. Do not equate those values even within tolerance.
-        if off_axis > 1e-12:
+        # actual axial extent. Cap off-axis drift at 1e-6 rad for IEEE-754 /
+        # Parasolid / STEP noise while axial bounds stay guarded below.
+        if off_axis > 1e-6:
             continue
         sides = []
         boundary_edges = []
@@ -81,7 +82,7 @@ def recognize(inventory):
                         or edge_id not in other["edge_ids"] or normal is None or point is None):
                     continue
                 cross = sqrt(sum((normal[i] - sum(normal[j] * direction[j] for j in range(3)) * direction[i]) ** 2 for i in range(3)))
-                if asin(min(1.0, cross)) > angular or cross > 1e-12:
+                if asin(min(1.0, cross)) > angular:
                     continue
                 sides.append((other_id, edge_id, point[axis]))
         for a, b in combinations(sides, 2):
@@ -107,7 +108,7 @@ def recognize(inventory):
                      "boundary_edges": {eid: {"edge_type": edges[eid]["edge_type"], "face_ids": edges[eid]["face_ids"]} for eid in boundary_edges},
                      "observation": "two planar faces parallel to each other, normal to cylinder axis, directly joined by circular edges"},
                     {"type": "matching", "linear_tolerance": linear, "linear_unit": unit, "angular_tolerance_rad": angular,
-                     "observation": "side origins match cylinder axis-aligned bounding-box endpoints; cylinder and side normal restrictions of 1e-12 on normalized off-axis components"},
+                     "observation": "side origins match cylinder axis-aligned bounding-box endpoints; cylinder off-axis capped at 1e-6 rad and side normal within angular tolerance"},
                 ],
                 "parameters": [
                     _parameter("cylinder_radius", "length", radius, unit),

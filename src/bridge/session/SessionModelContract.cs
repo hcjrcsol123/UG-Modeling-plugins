@@ -150,6 +150,14 @@ namespace NxSketchMcp.M2
         M2SaveCopyResult SaveCopy(M2ModelBinding binding, string targetPath, bool reopen);
     }
 
+    // Optional save extension supporting overwrite, in-place save, and
+    // non-reopen semantics without breaking older IM2M27ModelAdapter fixtures.
+    public interface IM2SaveOptionsAdapter
+    {
+        M2SaveCopyResult SaveCopyWithOptions(M2ModelBinding binding, string targetPath,
+            bool reopen, bool allowOverwrite, bool inPlace);
+    }
+
     public sealed class M2PartVerificationResult
     {
         public bool Verified;
@@ -180,6 +188,8 @@ namespace NxSketchMcp.M2
         public string RevisionId;
         public string SketchId;
         public string ConstraintId;
+        public string FeatureId;
+        public string ExpressionName;
         public string ValueText;
         public string Unit;
     }
@@ -189,6 +199,7 @@ namespace NxSketchMcp.M2
         public string RevisionId;
         public string SketchId;
         public string ConstraintId;
+        public string FeatureId;
         public string DimensionType;
         public string DimensionState;
         public string SketchFeatureId;
